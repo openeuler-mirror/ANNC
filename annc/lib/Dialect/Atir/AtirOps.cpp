@@ -61,7 +61,8 @@ LogicalResult FusedMatMulOp::verify() {
       return emitOpError("requires an opcode string for each epilogue step");
     if (opcode.getValue() == "add" || opcode.getValue() == "mul")
       ++binaryInputCount;
-    else if (opcode.getValue() != "relu" && opcode.getValue() != "sigmoid")
+    else if (opcode.getValue() != "relu" && opcode.getValue() != "sigmoid" &&
+             opcode.getValue() != "swish")
       return emitOpError("has an unsupported epilogue opcode");
   }
   if (getEpilogueInputs().size() != binaryInputCount)

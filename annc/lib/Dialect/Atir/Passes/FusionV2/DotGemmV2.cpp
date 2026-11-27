@@ -116,10 +116,11 @@ static bool hasMatchingLeadingDim(RankedTensorType inputType,
 
 struct EpilogueStep {
   Operation *member;   // stablehlo add/multiply/maximum, cloned into kernel
-  StringRef opcode;    // "add" / "mul" / "relu" (V1 epilogue naming)
+  StringRef opcode;    // "add" / "mul" / "relu" / "swish" (V1 epilogue naming)
   Value external;      // epilogue input value (kernel param); relu: null
   Operation *identityBcast = nullptr;  // chain-side self-shape broadcast
   unsigned inputIndex = 0;  // external operand slot in the binary op (0/1)
+  Operation *extraMember = nullptr;  // swish: logistic feeding the mul
 };
 
 struct EpilogueMatch {
@@ -190,6 +191,71 @@ static bool isShapeScaffold(Operation *op) {
              arith::IndexCastOp, tensor::FromElementsOp, tensor::DimOp>(op);
 }
 
+// Matches the Swish diamond off the chain value: cur feeds logistic(cur)
+// and mul(cur, logistic), and nothing else (shape scaffolding aside). Each
+// diamond edge may pass through an identity dynamic_broadcast_in_dim — the
+// TF Mul legalization wrapper. On success appends the swish step (mul as
+// member, logistic as extra member) and advances cur past the mul.
+static bool matchSwishDiamond(Value &cur, EpilogueMatch &match) {
+  stablehlo::LogisticOp sigmoid;
+  stablehlo::MulOp directMul;
+  stablehlo::DynamicBroadcastInDimOp curBcast;
+  for (Operation *u : cur.getUsers()) {
+    if (isShapeScaffold(u)) continue;
+    if (auto candidate = dyn_cast<stablehlo::LogisticOp>(u)) {
+      if (sigmoid) return false;
+      sigmoid = candidate;
+    } else if (auto candidate = dyn_cast<stablehlo::MulOp>(u)) {
+      if (directMul) return false;
+      directMul = candidate;
+    } else if (auto b = dyn_cast<stablehlo::DynamicBroadcastInDimOp>(u)) {
+      if (curBcast || !isIdentityBroadcast(b) ||
+          !b.getResult().hasOneUse())
+        return false;
+      curBcast = b;
+    } else {
+      return false;
+    }
+  }
+  if (!sigmoid || (directMul && curBcast)) return false;
+
+  stablehlo::MulOp mul = directMul;
+  Value chainSide = cur;
+  if (curBcast) {
+    chainSide = curBcast.getResult();
+    mul = dyn_cast<stablehlo::MulOp>(*chainSide.getUsers().begin());
+  }
+  if (!mul) return false;
+
+  // Sigmoid side: exactly one non-scaffold use — the same mul, either
+  // directly or through an identity broadcast.
+  Value sigmoidSide;
+  for (Operation *u : sigmoid.getResult().getUsers()) {
+    if (isShapeScaffold(u)) continue;
+    Value side;
+    if (u == mul.getOperation()) {
+      side = sigmoid.getResult();
+    } else if (auto b = dyn_cast<stablehlo::DynamicBroadcastInDimOp>(u)) {
+      if (!isIdentityBroadcast(b) || !b.getResult().hasOneUse() ||
+          *b.getResult().getUsers().begin() != mul.getOperation())
+        return false;
+      side = b.getResult();
+    } else {
+      return false;
+    }
+    if (sigmoidSide) return false;
+    sigmoidSide = side;
+  }
+  if (!sigmoidSide) return false;
+  if (!((mul.getLhs() == chainSide && mul.getRhs() == sigmoidSide) ||
+        (mul.getRhs() == chainSide && mul.getLhs() == sigmoidSide)))
+    return false;
+  match.steps.push_back({mul.getOperation(), "swish", Value{}, nullptr, 0,
+                         sigmoid.getOperation()});
+  cur = mul.getResult();
+  return true;
+}
+
 // Walks the single-use epilogue chain off the dot result; multi-user
 // intermediates truncate the chain there (deliberate V2 departure from the
 // V1 all-or-nothing rule). Identity broadcasts are absorbed as members.
@@ -222,6 +288,10 @@ static EpilogueMatch matchEpilogueChain(stablehlo::DotOp dot) {
       }
     }
     if (!user) {
+      // Swish diamond: cur feeds both logistic(cur) and mul(cur, logistic).
+      // Both users form one epilogue step; anything else touching cur
+      // truncates the chain here.
+      if (matchSwishDiamond(cur, match)) continue;
       if (!cur.hasOneUse()) break;
       user = *cur.getUsers().begin();
     }
@@ -272,7 +342,8 @@ static DictionaryAttr buildV2EpilogueCandidate(
     PatternRewriter &rewriter) {
   SmallVector<Attribute> steps;
   for (const EpilogueStep &step : site.steps) {
-    StringRef broadcast = (step.opcode == "relu") ? "scalar" : "n";
+    StringRef broadcast =
+        (step.opcode == "relu" || step.opcode == "swish") ? "scalar" : "n";
     SmallVector<NamedAttribute> encoded;
     encoded.push_back(rewriter.getNamedAttr(
         "opcode", rewriter.getStringAttr(step.opcode)));
@@ -402,6 +473,7 @@ struct DotGemmV2Pattern : public OpRewritePattern<stablehlo::DotOp> {
       SmallVector<Operation *, 16> members = {dot.getOperation()};
       for (const EpilogueStep &step : site.steps) {
         if (step.identityBcast) members.push_back(step.identityBcast);
+        if (step.extraMember) members.push_back(step.extraMember);
         members.push_back(step.member);
       }
 
@@ -494,7 +566,43 @@ struct DotGemmV2Pattern : public OpRewritePattern<stablehlo::DotOp> {
                       rewriter.getDictionaryAttr(metadata));
 
       Operation *lastMember = members.back();
-      rewriter.setInsertionPointAfter(lastMember);
+      // Intermediate results may have surviving shape-scaffold users before
+      // the last member. Re-pointing those users to the call requires the call
+      // to dominate them; being after the last member alone is not sufficient.
+      Operation *firstSurvivingUse = nullptr;
+      for (Operation *member : members) {
+        for (Value result : member->getResults()) {
+          if (result == site.tail) continue;
+          for (OpOperand &use : result.getUses()) {
+            Operation *owner = use.getOwner();
+            if (memberSet.contains(owner) ||
+                owner->getParentOfType<func::FuncOp>() == kernel ||
+                owner->getBlock() != lastMember->getBlock())
+              continue;
+            if (!firstSurvivingUse ||
+                owner->isBeforeInBlock(firstSurvivingUse))
+              firstSurvivingUse = owner;
+          }
+        }
+      }
+      if (firstSurvivingUse &&
+          firstSurvivingUse->isBeforeInBlock(lastMember)) {
+        // The call uses only the original kernel inputs. It may move before
+        // the remaining members iff all those inputs are available here;
+        // otherwise abandon this fusion rather than emit invalid SSA.
+        for (Value input : signatureInputs) {
+          Operation *def = input.getDefiningOp();
+          if (def &&
+              (def->getBlock() != firstSurvivingUse->getBlock() ||
+               !def->isBeforeInBlock(firstSurvivingUse))) {
+            rewriter.eraseOp(kernel);
+            return failure();
+          }
+        }
+        rewriter.setInsertionPoint(firstSurvivingUse);
+      } else {
+        rewriter.setInsertionPointAfter(lastMember);
+      }
       auto call = rewriter.create<func::CallOp>(
           lastMember->getLoc(), kernel, signatureInputs);
       rewriter.replaceAllUsesWith(site.tail, call.getResult(0));

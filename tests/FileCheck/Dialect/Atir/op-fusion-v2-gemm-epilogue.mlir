@@ -79,6 +79,93 @@ module {
     return %mul_s, %shp_s : tensor<?x32xf32>, tensor<2xindex>
   }
 
+  // Swish case: dot -> add(bias) -> x*sigmoid(x). The diamond (logistic +
+  // multiply reading the same value) collapses into one "swish" epilogue
+  // step; both ops are cloned into the kernel as members.
+  // CHECK-LABEL: func.func @main_swish(
+  // CHECK: %[[CSW:.*]] = call @fused_matmul_add_swish_{{[0-9a-fA-F]+}}(%arg1, %arg2, %arg0) : (tensor<64x32xf32>, tensor<32xf32>, tensor<?x64xf32>) -> tensor<?x32xf32>
+  // CHECK: return %[[CSW]] : tensor<?x32xf32>
+  func.func @main_swish(%arg0: tensor<?x64xf32>, %arg1: tensor<64x32xf32>, %arg2: tensor<32xf32>) -> tensor<?x32xf32> attributes {tf.arg_names = ["model/input_w:0", "model/dense_w/kernel:0", "model/dense_w/bias:0"]} {
+    %batch_w = stablehlo.get_dimension_size %arg0, dim = 0 : (tensor<?x64xf32>) -> tensor<i32> loc("model/dense_w/Shape")
+    %bv_w = stablehlo.reshape %batch_w : (tensor<i32>) -> tensor<1xi32> loc("model/dense_w/Shape")
+    %w_w = stablehlo.constant dense<32> : tensor<1xi32> loc("model/dense_w/ShapeConst")
+    %shape_w = stablehlo.concatenate %bv_w, %w_w, dim = 0 : (tensor<1xi32>, tensor<1xi32>) -> tensor<2xi32> loc("model/dense_w/ShapeConcat")
+    %dot_w = stablehlo.dot %arg0, %arg1, precision = [DEFAULT, DEFAULT] : (tensor<?x64xf32>, tensor<64x32xf32>) -> tensor<?x32xf32> loc("model/dense_w/MatMul")
+    %bias_w = stablehlo.dynamic_broadcast_in_dim %arg2, %shape_w, dims = [1] : (tensor<32xf32>, tensor<2xi32>) -> tensor<?x32xf32> loc("model/dense_w/bias_bcast")
+    %add_w = stablehlo.add %dot_w, %bias_w : tensor<?x32xf32> loc("model/dense_w/add")
+    %sig_w = stablehlo.logistic %add_w : tensor<?x32xf32> loc("model/dense_w/sigmoid")
+    %swish_w = stablehlo.multiply %add_w, %sig_w : tensor<?x32xf32> loc("model/dense_w/swish")
+    return %swish_w : tensor<?x32xf32>
+  }
+
+  // A surviving shape_of before the logistic must still be dominated by the
+  // call after its add operand is re-pointed to the call result.
+  // CHECK-LABEL: func.func @main_swish_scaffold_mid(
+  // CHECK: %[[CSM:.*]] = call @fused_matmul_add_swish_{{[0-9a-fA-F]+}}(%arg1, %arg2, %arg0) : (tensor<64x32xf32>, tensor<32xf32>, tensor<?x64xf32>) -> tensor<?x32xf32>
+  // CHECK: %[[SHM:.*]] = shape.shape_of %[[CSM]] : tensor<?x32xf32> -> tensor<2xindex>
+  // CHECK: return %[[CSM]], %[[SHM]] : tensor<?x32xf32>, tensor<2xindex>
+  func.func @main_swish_scaffold_mid(%arg0: tensor<?x64xf32>, %arg1: tensor<64x32xf32>, %arg2: tensor<32xf32>) -> (tensor<?x32xf32>, tensor<2xindex>) attributes {tf.arg_names = ["model/input_m:0", "model/dense_m/kernel:0", "model/dense_m/bias:0"]} {
+    %batch_m = stablehlo.get_dimension_size %arg0, dim = 0 : (tensor<?x64xf32>) -> tensor<i32> loc("model/dense_m/Shape")
+    %bv_m = stablehlo.reshape %batch_m : (tensor<i32>) -> tensor<1xi32> loc("model/dense_m/ShapeReshape")
+    %w_m = stablehlo.constant dense<32> : tensor<1xi32> loc("model/dense_m/ShapeConst")
+    %shape_m = stablehlo.concatenate %bv_m, %w_m, dim = 0 : (tensor<1xi32>, tensor<1xi32>) -> tensor<2xi32> loc("model/dense_m/ShapeConcat")
+    %dot_m = stablehlo.dot %arg0, %arg1, precision = [DEFAULT, DEFAULT] : (tensor<?x64xf32>, tensor<64x32xf32>) -> tensor<?x32xf32> loc("model/dense_m/MatMul")
+    %bias_m = stablehlo.dynamic_broadcast_in_dim %arg2, %shape_m, dims = [1] : (tensor<32xf32>, tensor<2xi32>) -> tensor<?x32xf32> loc("model/dense_m/bias_bcast")
+    %add_m = stablehlo.add %dot_m, %bias_m : tensor<?x32xf32> loc("model/dense_m/add")
+    %shp_m = shape.shape_of %add_m : tensor<?x32xf32> -> tensor<2xindex> loc("model/dense_m/shape")
+    %sig_m = stablehlo.logistic %add_m : tensor<?x32xf32> loc("model/dense_m/sigmoid")
+    %swish_m = stablehlo.multiply %add_m, %sig_m : tensor<?x32xf32> loc("model/dense_m/swish")
+    return %swish_m, %shp_m : tensor<?x32xf32>, tensor<2xindex>
+  }
+
+  // Swish diamond with an extra reader of the sigmoid result: the pattern
+  // must not fire (sigmoid keeps a second user), so only dot+add fuse and
+  // the logistic/multiply stay in main.
+  // CHECK-LABEL: func.func @main_swish_extra_use(
+  // CHECK: %[[CEX:.*]] = call @fused_matmul_add_{{[0-9a-fA-F]+}}(%arg1, %arg2, %arg0) : (tensor<64x32xf32>, tensor<32xf32>, tensor<?x64xf32>) -> tensor<?x32xf32>
+  // CHECK: stablehlo.logistic %[[CEX]]
+  // CHECK: stablehlo.multiply
+  // CHECK: return
+  func.func @main_swish_extra_use(%arg0: tensor<?x64xf32>, %arg1: tensor<64x32xf32>, %arg2: tensor<32xf32>) -> (tensor<?x32xf32>, tensor<?x32xf32>) attributes {tf.arg_names = ["model/input_e:0", "model/dense_e/kernel:0", "model/dense_e/bias:0"]} {
+    %batch_e = stablehlo.get_dimension_size %arg0, dim = 0 : (tensor<?x64xf32>) -> tensor<i32> loc("model/dense_e/Shape")
+    %bv_e = stablehlo.reshape %batch_e : (tensor<i32>) -> tensor<1xi32> loc("model/dense_e/Shape")
+    %w_e = stablehlo.constant dense<32> : tensor<1xi32> loc("model/dense_e/ShapeConst")
+    %shape_e = stablehlo.concatenate %bv_e, %w_e, dim = 0 : (tensor<1xi32>, tensor<1xi32>) -> tensor<2xi32> loc("model/dense_e/ShapeConcat")
+    %dot_e = stablehlo.dot %arg0, %arg1, precision = [DEFAULT, DEFAULT] : (tensor<?x64xf32>, tensor<64x32xf32>) -> tensor<?x32xf32> loc("model/dense_e/MatMul")
+    %bias_e = stablehlo.dynamic_broadcast_in_dim %arg2, %shape_e, dims = [1] : (tensor<32xf32>, tensor<2xi32>) -> tensor<?x32xf32> loc("model/dense_e/bias_bcast")
+    %add_e = stablehlo.add %dot_e, %bias_e : tensor<?x32xf32> loc("model/dense_e/add")
+    %sig_e = stablehlo.logistic %add_e : tensor<?x32xf32> loc("model/dense_e/sigmoid")
+    %swish_e = stablehlo.multiply %add_e, %sig_e : tensor<?x32xf32> loc("model/dense_e/swish")
+    return %swish_e, %sig_e : tensor<?x32xf32>, tensor<?x32xf32>
+  }
+
+  // Legalized swish diamond (the real pb2stablehlo shape): both multiply
+  // operands pass through identity dynamic_broadcast_in_dim wrappers and
+  // shape scaffolding co-references the diamond values; the diamond still
+  // collapses into one swish step.
+  // CHECK-LABEL: func.func @main_swish_legalized(
+  // CHECK: %[[CLG:.*]] = call @fused_matmul_add_swish_{{[0-9a-fA-F]+}}(%arg1, %arg2, %arg0) : (tensor<64x32xf32>, tensor<32xf32>, tensor<?x64xf32>) -> tensor<?x32xf32>
+  // CHECK: return %[[CLG]] : tensor<?x32xf32>
+  func.func @main_swish_legalized(%arg0: tensor<?x64xf32>, %arg1: tensor<64x32xf32>, %arg2: tensor<32xf32>) -> tensor<?x32xf32> attributes {tf.arg_names = ["model/input_l:0", "model/dense_l/kernel:0", "model/dense_l/bias:0"]} {
+    %batch_l = stablehlo.get_dimension_size %arg0, dim = 0 : (tensor<?x64xf32>) -> tensor<i32> loc("model/dense_l/Shape")
+    %bv_l = stablehlo.reshape %batch_l : (tensor<i32>) -> tensor<1xi32> loc("model/dense_l/Shape")
+    %w_l = stablehlo.constant dense<32> : tensor<1xi32> loc("model/dense_l/ShapeConst")
+    %shape_l = stablehlo.concatenate %bv_l, %w_l, dim = 0 : (tensor<1xi32>, tensor<1xi32>) -> tensor<2xi32> loc("model/dense_l/ShapeConcat")
+    %dot_l = stablehlo.dot %arg0, %arg1, precision = [DEFAULT, DEFAULT] : (tensor<?x64xf32>, tensor<64x32xf32>) -> tensor<?x32xf32> loc("model/dense_l/MatMul")
+    %bias_l = stablehlo.dynamic_broadcast_in_dim %arg2, %shape_l, dims = [1] : (tensor<32xf32>, tensor<2xi32>) -> tensor<?x32xf32> loc("model/dense_l/bias_bcast")
+    %add_l = stablehlo.add %dot_l, %bias_l : tensor<?x32xf32> loc("model/dense_l/add")
+    %sig_l = stablehlo.logistic %add_l : tensor<?x32xf32> loc("model/dense_l/sigmoid")
+    %shp_a = shape.shape_of %add_l : tensor<?x32xf32> -> tensor<2xindex> loc("model/dense_l/shape_a")
+    %shp_s = shape.shape_of %sig_l : tensor<?x32xf32> -> tensor<2xindex> loc("model/dense_l/shape_s")
+    %cast_a = arith.index_cast %shp_a : tensor<2xindex> to tensor<2xi32> loc("model/dense_l/cast_a")
+    %cast_s = arith.index_cast %shp_s : tensor<2xindex> to tensor<2xi32> loc("model/dense_l/cast_s")
+    %bc_a = stablehlo.dynamic_broadcast_in_dim %add_l, %cast_a, dims = [0, 1] : (tensor<?x32xf32>, tensor<2xi32>) -> tensor<?x32xf32> loc("model/dense_l/bc_a")
+    %bc_s = stablehlo.dynamic_broadcast_in_dim %sig_l, %cast_s, dims = [0, 1] : (tensor<?x32xf32>, tensor<2xi32>) -> tensor<?x32xf32> loc("model/dense_l/bc_s")
+    %swish_l = stablehlo.multiply %bc_a, %bc_s : tensor<?x32xf32> loc("model/dense_l/swish")
+    return %swish_l : tensor<?x32xf32>
+  }
+
+
   // Main kernel: signature (rhs, bias, scale, shift, dynamic lhs) -> relu output;
   // aux (shape chain / three weight broadcasts / relu zero) and members
   // (dot/add/mul/add/maximum) all live in the kernel; context v3 contract:
@@ -121,6 +208,28 @@ module {
   // The truncated-site dot carries a single-step candidate (add).
   // CHECK: stablehlo.dot %{{.*}}, %{{.*}}, precision = [DEFAULT, DEFAULT] {annc.gemm.epilogue.candidate = {output_role = "main_d", steps = [{broadcast = "n", input = 1 : i64, opcode = "add"}], terminal_view = "identity", version = 1 : i64}} : (tensor<?x64xf32>, tensor<64x32xf32>) -> tensor<?x32xf32>
   // CHECK: stablehlo.add
+  // CHECK: return
+
+  // Swish kernel: dot + add + swish members; the candidate carries the add
+  // step (broadcast n) followed by the unary swish step (broadcast scalar);
+  // the logistic and multiply are cloned into the kernel body.
+  // CHECK: func.func private @fused_matmul_add_swish_{{[0-9a-fA-F]+}}(%{{.*}}: tensor<64x32xf32>, %{{.*}}: tensor<32xf32>, %{{.*}}: tensor<?x64xf32>) -> tensor<?x32xf32> attributes {annc.execution_mode = "jit", annc.kernel,
+  // CHECK-SAME: fusion.pattern = "matmul_add_swish"
+  // CHECK: stablehlo.dot %{{.*}}, %{{.*}}, precision = [DEFAULT, DEFAULT] {annc.gemm.epilogue.candidate = {output_role = "main_d", steps = [{broadcast = "n", input = 1 : i64, opcode = "add"}, {broadcast = "scalar", input = 0 : i64, opcode = "swish"}], terminal_view = "identity", version = 1 : i64}} : (tensor<?x64xf32>, tensor<64x32xf32>) -> tensor<?x32xf32>
+  // CHECK: stablehlo.add
+  // CHECK: stablehlo.logistic
+  // CHECK: stablehlo.multiply
+  // CHECK: return
+
+  // Legalized swish kernel: same candidate plan; the identity broadcasts
+  // and their shape scaffolding are cloned into the kernel as aux ops.
+  // CHECK: func.func private @fused_matmul_add_swish_{{[0-9a-fA-F]+}}
+  // CHECK-SAME: fusion.pattern = "matmul_add_swish"
+  // CHECK: stablehlo.dot %{{.*}}, %{{.*}}, precision = [DEFAULT, DEFAULT] {annc.gemm.epilogue.candidate = {output_role = "main_d", steps = [{broadcast = "n", input = 1 : i64, opcode = "add"}, {broadcast = "scalar", input = 0 : i64, opcode = "swish"}], terminal_view = "identity", version = 1 : i64}}
+  // CHECK: stablehlo.add
+  // CHECK: stablehlo.logistic
+  // CHECK: stablehlo.dynamic_broadcast_in_dim
+  // CHECK: stablehlo.multiply
   // CHECK: return
 
   // basic (ANNC_GEMM=1): bare dot only; the tail consumes the call result.
