@@ -7,6 +7,7 @@
 - 本项目面向 TensorFlow 2.20 SavedModel，提供多目标切分、独立校验、默认 `AnncRemoteCall` 通信插入与可审计产物；不保留 Placeholder-only 或 legacy 外置 callee 产物路径。
 - 当前输入为单个 `saved_model.pb`；通信计划与 caller/callee 图变换已经实现，只有静态证据时必须保持 `deployable=false`。公开接口自动选择 `serving_default` 或唯一 SignatureDef；零签名模型可使用 PartitionSpec v5 的 `model.interface` 内联声明，已有签名时不可覆盖，仍不接受独立接口映射文件。
 - 首版运行时只引入 gRPC 请求/响应、`AnncRemoteCall` C++ 算子与两个容器所需的最小运行时；静态规划提供 scope 启发式，不引入运行时 profiling、编译后端、插件系统或隐式外部服务调用。
+- 仓库提交只包含开源模型相关内容：提交信息、代码、测试、示例与文档统一使用公开开源模型，任何客户相关模型信息均不进入仓库。
 
 ## 核心架构
 
