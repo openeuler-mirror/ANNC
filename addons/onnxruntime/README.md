@@ -191,6 +191,8 @@ masked_mul 在 AArch64 显式使用 NEON，保持既有输入归约顺序、真�
 
 ## 运行
 
+Python 程序的插件注册、首次示例和执行验证见[ONNX Runtime 用户指南](../../docs/getting-started/quickstart-onnx-runtime.md)。
+
 ```shell
 export ANNC_EP_PIPELINE=/abs/path/bin/annc-onnx-pipeline   # 缺省：本 .so 同目录 → ../bin → PATH
 export ANNC_EP_CACHE_DIR=/abs/path/cache                    # 缺省：$XDG_CACHE_HOME/annc-ep

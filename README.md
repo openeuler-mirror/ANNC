@@ -4,7 +4,7 @@
 
 - **统一中间表示 ATIR**：把 CPU 微架构优化（算子融合、多级 tiling、数据打包、向量化）从推理框架中解耦，一次优化、多框架复用。
 - **AOT 原生 kernel**：编译期产出 `.so`；TensorFlow GEMM 融合另支持运行时 JIT 特化。
-- **回接成本因框架而异**：TensorFlow 由 Grappler 插件在优化期自动重写图，业务代码无需改动；ONNX Runtime 需注册 EP 插件并把它的执行设备加入会话选项（一行注册代码，见下）。
+- **回接成本因框架而异**：TensorFlow 由 Grappler 插件在优化期自动重写图，业务代码无需改动；ONNX Runtime 需注册 EP 插件，并在创建推理会话时指定 ANNC。
 
 ## 项目简介
 
@@ -24,50 +24,27 @@ ANNC 面向 CPU 推理场景，重点解决搜索/推荐/广告（搜推广）�
 | 平台              | openEuler-24.03-LTS-SP4（系统 `llvm-toolset-20`）/ openEuler-22.03-LTS-SP4（自建 LLVM/MLIR 20/21）+ 鲲鹏 920X（AArch64）；其他平台组合未声明支持 |
 | 框架              | TensorFlow（GraphDef / SavedModel）；ONNX Runtime 1.26.0                                            |
 | 加速范围            | 命中 ANNC fusion pattern 的子图；未命中区域原样保留，继续由原框架 / CPU EP 执行                                          |
-| TensorFlow 接入   | 会话启用 Grappler 插件 `ANNCOptimizer` 并加载 `ANNCFused` Op（均由本仓库构建）；模型与业务代码无需改动                         |
-| ONNX Runtime 接入 | 注册 `libannc_ep.so` 并把其执行设备加入 `SessionOptions`（见[注册示例](addons/onnxruntime/README.md#运行)）；模型文件无需改动 |
+| TensorFlow 接入   | 通过 Grappler 为 SavedModel 启用优化，或编译已有 GraphDef 并在 Python 程序中加载融合算子插件                         |
+| ONNX Runtime 接入 | 注册 `libannc_ep.so` 并在创建会话时指定 ANNC，见[ONNX Runtime 用户指南](docs/getting-started/quickstart-onnx-runtime.md) |
 
 判定依据与验收范围见 [ONNX 支持整体方案](docs/design/onnx-support/overall.md) 与 [addons/onnxruntime/README.md](addons/onnxruntime/README.md)。
 
 ## 快速开始
 
-环境要求与依赖安装见[安装 ANNC](docs/getting-started/installation.md)。
+按[安装 ANNC](docs/getting-started/installation.md)准备源码和系统依赖，再选择对应框架的指南构建插件、运行示例。
 
-```shell
-# 1. 获取源码
-git clone https://gitcode.com/openeuler/ANNC.git --branch dev
-cd ANNC
+- [TensorFlow 1.15 / 2.20](docs/getting-started/quickstart-tf.md)。
+- [ONNX Runtime 1.26.0](docs/getting-started/quickstart-onnx-runtime.md)。
 
-# 2. 安装依赖（详见「安装 ANNC」）
-pip3 install -r requirements.txt
-sudo yum install -y cmake ninja-build gcc gcc-c++ python3-devel gtest-devel unzip rpm cpio
-sudo yum install -y protobuf-devel protobuf-compiler
-#    openEuler 24.03 使用系统 llvm-toolset-20；22.03 无该 toolset，需自建 LLVM/MLIR 20/21（见「安装 ANNC」步骤 4）
-sudo yum install -y llvm-toolset-20-llvm llvm-toolset-20-llvm-devel \
-  llvm-toolset-20-llvm-libs llvm-toolset-20-llvm-static \
-  llvm-toolset-20-llvm-mlir llvm-toolset-20-llvm-mlir-devel \
-  llvm-toolset-20-llvm-mlir-static llvm-toolset-20-python3-mlir \
-  llvm-toolset-20-clang
-
-# 3. 一键构建（LLVM/MLIR 使用系统 llvm-toolset-20 或 22.03 自建工具链；nlohmann/json 由 CMake FetchContent 获取）
-#    安装到无写权限前缀时请改用有权限的目录，或确保当前用户可写
-./build.sh --install-prefix "$HOME/ANNC" --build-type Debug
-
-# 4. 验证
-export PATH="$HOME/ANNC/bin:$PATH"
-which annc-opt annc-asm
-python3 -m pytest tests/
-```
-
-全部构建选项、CMake 选项、C++ 单元测试与覆盖率流程见[从源码构建](docs/guides/build-from-source.md)。
+自定义构建选项、CMake 参数与开发测试见[从源码构建](docs/guides/build-from-source.md)。
 
 ## 从哪里开始
 
 | 你是              | 入口                                                                                                                                                                                                        |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 第一次接触 ANNC      | [安装 ANNC](docs/getting-started/installation.md) → [从源码构建](docs/guides/build-from-source.md) → [CLI 工作流](docs/guides/cli-workflows.md)                                                                     |
-| TensorFlow 用户   | [端到端 GraphDef 重写](docs/guides/cli-workflows.md#端到端-graphdef-重写) → [运行时接入（Grappler / ANNCFused）](docs/architecture/runtime-integration.md)                                                                 |
-| ONNX Runtime 用户 | [addons/onnxruntime/README.md](addons/onnxruntime/README.md)：`--enable-ort`（别名 `--enable-ort-ep`）构建 → 注册 EP → 端到端验证（真实示例 `tests/e2e/kernel_context/ftdmm_context_e2e.py`）→ [EP 接入设计](docs/design/onnx-support/ep-design.md) |
+| 第一次接触 ANNC      | [ANNC 用户指南](docs/getting-started/README.md)                                                                     |
+| TensorFlow 用户   | [TensorFlow 用户指南](docs/getting-started/quickstart-tf.md)                                                                 |
+| ONNX Runtime 用户 | [ONNX Runtime 用户指南](docs/getting-started/quickstart-onnx-runtime.md) |
 | 编译器开发者          | [AGENTS.md](AGENTS.md)（工作原则与导航）→ [总体架构](docs/architecture/overview.md) → [特性与模块设计](docs/design/README.md) → [文档索引](docs/README.md)                                                                     |
 
 完整文档索引（按分区组织）见 [docs/README.md](docs/README.md)。

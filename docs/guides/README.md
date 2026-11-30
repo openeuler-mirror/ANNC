@@ -1,6 +1,6 @@
 # 操作指南
 
-面向已入门的用户，回答「这个具体任务怎么做」。与教学的区别：这里假设你已跑通一次，聚焦单点任务。
+面向已入门的用户，回答「这个具体任务怎么做」。与教学的区别：这里假设你已跑通一次，聚焦单点任务。首次使用时，按[用户指南](../getting-started/README.md)准备环境并运行示例。
 
 ## 现有文档
 
@@ -17,4 +17,4 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| `onnx-runtime-ep.md` | ANNC EP 的注册、配置与缓存目录（当前见 [../design/onnx-support/ep-design.md](../design/onnx-support/ep-design.md)） |
+| `onnx-runtime-ep.md` | 配置与缓存目录参考。当前注册及推理步骤见[ONNX Runtime 用户指南](../getting-started/quickstart-onnx-runtime.md)，原理见[EP 设计](../design/onnx-support/ep-design.md) |
