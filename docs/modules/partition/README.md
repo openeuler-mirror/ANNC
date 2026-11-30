@@ -1,0 +1,108 @@
+---
+title: partition 模块
+type: module
+status: active
+owner: "@li-yancheng"
+created: 2026-11-30
+updated: 2026-11-30
+tags: [module, partition]
+related:
+  - ../README.md
+  - scope.md
+  - ../validate.md
+  - ../spec.md
+---
+
+# partition 模块
+
+## 1. 职责与边界
+
+`partition/` 把 PartitionSpec 解析为完整、互斥的节点归属，生成静态边界与指标，并提供启发式入口与管线组合接口。它输出候选与计划，合法性由 `validate` 独立判定。
+
+- 输入：`SavedModelFile`、PartitionSpec 或 `Heuristic`、`prune_dead` 开关。
+- 输出：`CutCandidate`、`PartitionPlan`、`ValidatedPlan`、`HeuristicResult`。
+- 边界：本模块执行归属展开、剪枝与边界重算；合法性与部署结论由下游判定。
+
+## 2. 目录与关键文件
+
+| 文件 | 角色 |
+|---|---|
+| `partition/partition.py` | 解析器、候选结构、`GraphPartitioner`、`Heuristic` 协议与 `ScopeHeuristic` 入口。 |
+| `partition/prune.py` | `prune_dead_nodes()`：按公开接口活性删除不可达节点，保留变量与元数据闭包。 |
+| `partition/spec.py` | 重导出 `spec/` 的 PartitionSpec 契约。 |
+| `partition/scope/` | 模拟硬件、scope 分析与自动配置生成，见 [scope.md](scope.md)。 |
+| `partition/__init__.py` | 导出公共类型、`BUILTIN_HEURISTICS` 与加载函数。 |
+
+## 3. 公共接口
+
+### 3.1 数据结构
+
+| 结构 | 关键字段 | 语义 |
+|---|---|---|
+| `SideAssignment` | `id`、`nodes` | 一个目标的计算节点集合。 |
+| `BoundaryEdge` | `tensor`、`source/target`、`source_side/target_side`、`index`、`control`、`dtype`、`shape`、`evidence` | 从原图依赖重算的跨目标边。 |
+| `StaticMetrics` | 边界张量/边计数、已知字节、未知 shape 数、侧节点数、共享节点数 | 确定性静态指标。 |
+| `CutCandidate` | `spec`、`sides`、`boundary_edges`、`expansion_notes`、`metrics`、`shared_infrastructure_nodes` | 完整互斥归属，携带静态证据。 |
+| `PartitionPlan` | `candidate`、`view`、`graph_sha256`、`tags`、`model`、`pruned_nodes`、`resolved_interface` | 未校验的解析结果。 |
+| `ValidatedPlan` | `candidate`、`report`、`graph_sha256`、`tags`、`model`、`pruned_nodes`、`resolved_interface` | 仅在没有 error 时存在；由 `PartitionPlan.validated(report)` 构造，`view` 只保留在 `PartitionPlan`。 |
+| `HeuristicResult` | `heuristic_id`、`spec`、`candidate`、`plan`、`report`、`error` | 单次启发式评估结果。 |
+
+### 3.2 `GraphPartitioner`
+
+| 方法 | 行为 |
+|---|---|
+| `plan(model, config_path=..., heuristic=..., prune_dead=False)` | 解析唯一候选来源，可选剪枝，返回 `PartitionPlan`；本方法不做独立校验。 |
+| `resolve(...)` | `plan()` 的别名，语义保持“只解析、不断言合法”。 |
+| `design(...)` | `plan()` 后执行 `PartitionValidator`，存在 error 时抛 `PartitionValidationError`。 |
+| `validate(model, resolved)` | 校验已有候选并返回 `ValidatedPlan`。 |
+| `evaluate(model, heuristics=[...])` | 按同一路径批量评估多个启发式，失败以 `HeuristicResult.error` 返回。 |
+
+`config_path` 与 `heuristic` 恰好提供一个。CLI 固定使用 `prune_dead=True`；库调用方可以解析未剪枝候选用于静态分析。
+
+### 3.3 推理活性剪枝
+
+`prune_dead_nodes(model, spec, resolved_interface=...)` 的处理顺序：
+
+1. 构造 `GraphView`，建立生产者索引。
+2. 按显式接口或 SignatureDef 计算活性闭包；无可用签名时返回原模型。
+3. 叠加共享基础设施与序列化 VariableDef 引用的元数据根，并保留其生产者闭包。
+4. 删除闭包外节点，过滤空 `node_list` collection 与空 collection。
+5. 从原始字节重新序列化，返回新 `SavedModelFile` 与排序后的删除名单；源模型保持不变。
+
+对象图存在时保留完整图并记录 warning，避免破坏加载所需结构。
+
+## 4. 不变量与跨模块约束
+
+- 归属展开遵循 `node` 优先于 `scope`、深 scope 优先于浅 scope、同特异性冲突报错。
+- 控制流区域由解析器扩展为原子单元，新增节点记入 `expansion_notes`；colocation 组要求配置显式归入同一目标，跨目标组由独立校验器以 `colocation_cut` 拒绝。
+- 共享基础设施从计算归属中剥离，双方保留同一闭包。
+- 候选至少包含两个非空目标；空侧与未覆盖节点在解析阶段报错。
+- 边界边从原图依赖重算，`evidence` 取 `observed` 或 `unknown`；unknown shape 与 dtype 保持空值。
+- `ValidatedPlan` 的构造断言报告无 error，避免未校验计划流入通信与输出。
+- 剪枝只修改独立副本，`SavedModelFile.path` 与 `sha256` 维持源身份。
+
+## 5. 修改与扩展指引
+
+- 新增启发式：实现 `id` 与 `propose(model)`，注册到 `BUILTIN_HEURISTICS`；CLI 选项自动生效。
+- 扩展归属单元：同步 `spec/loader.py` 的单元校验、`_expand_units()` 与 [spec.md](../spec.md)。
+- 调整剪枝：保持“源不变、副本可重建、变量与 SaverDef 闭包保留”的契约，补 `tests/test_prune.py` 分支。
+- 调整候选指标：`StaticMetrics` 字段同步 manifest、查看器与测试夹具，保持序列化稳定。
+
+## 6. 测试与验证
+
+| 测试文件 | 覆盖内容 |
+|---|---|
+| `tests/test_partition.py` | 归属展开、特异性、原子区域、unassigned、边界重算、指标、空侧、分层接口。 |
+| `tests/test_prune.py` | 签名/显式接口剪枝、元数据闭包、对象图分支。 |
+| `tests/test_scope_planner.py`、`tests/test_scope_cli.py` | 自动 scope 与配置重放，见 [scope.md](scope.md)。 |
+
+```bash
+python -m unittest tests.test_partition tests.test_prune -v
+```
+
+## 7. 关联项
+
+- 配置契约：[spec.md](../spec.md)。
+- 独立校验与诊断码：[validate.md](../validate.md)。
+- 系统数据流：[架构设计](../../architecture.md) §2–§4。
+- 自动规划细节：[scope.md](scope.md)。
