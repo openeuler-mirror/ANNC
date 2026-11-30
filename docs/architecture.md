@@ -1,4 +1,20 @@
+---
+title: 系统架构
+type: architecture
+status: active
+owner: "@li-yancheng"
+created: 2026-10-16
+updated: 2026-11-30
+tags: [architecture]
+related:
+  - README.md
+  - modules/README.md
+  - design/README.md
+---
+
 # annc_partition 架构设计
+
+本页描述系统叙事与跨模块契约；字段级参考、错误语义与修改指引见 [模块地图](modules/README.md)。
 
 ## 1. 目标与边界
 
@@ -173,3 +189,4 @@ manifest 的顶层 `interface` 记录接口来源、签名名和规范化映射�
 |---|---|---|
 | 建立多目标切分、默认通信、gRPC 运行时与可复现审计架构；移除 legacy、手工接口与 Placeholder-only 路径；默认通信适配 schema v4 与自动 scope | 2026-11 | @li-yancheng |
 | 新增 schema v5 零签名显式接口：前置图绑定、显式活性剪枝、通信独立复核与 manifest 接口审计 | 2026-11-27 | @li-yancheng |
+| 补充文档 frontmatter、模块地图入口与门户链接 | 2026-11-30 | @li-yancheng |
