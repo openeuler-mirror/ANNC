@@ -21,7 +21,7 @@ module {
 }
 
 // CHECK-LABEL: func.func @main
-// CHECK: atir.fused_matmul %{{.*}}, %{{.*}}, %arg2, %arg3
+// CHECK: atir.fused_matmul %{{[^,]+}}, %{{[^,]+}}, %arg2, %arg3 {
 // CHECK-SAME: annc.gemm.epilogue = {output_role = "main_d", steps = [{broadcast = "n", input = 1 : i64, opcode = "add"}, {broadcast = "n", input = 0 : i64, opcode = "mul"}]
 // CHECK: return %{{.*}} : tensor<2x4xf32>
 // CHECK-NOT: stablehlo.dot
@@ -67,13 +67,97 @@ module {
 // The Swish diamond (logistic + multiply on the same value) commits as one
 // unary "swish" step; only the add keeps an epilogue input.
 // CHECK-LABEL: func.func @matmul_bias_swish
-// CHECK: atir.fused_matmul %{{.*}}, %{{.*}}, %arg2
+// CHECK: atir.fused_matmul %{{[^,]+}}, %{{[^,]+}}, %arg2 {
 // CHECK-SAME: annc.gemm.epilogue = {output_role = "main_d", steps = [{broadcast = "n", input = 1 : i64, opcode = "add"}, {broadcast = "scalar", input = 0 : i64, opcode = "swish"}]
 // CHECK-NOT: stablehlo.dot
 // CHECK-NOT: stablehlo.add
 // CHECK-NOT: stablehlo.logistic
 // CHECK-NOT: stablehlo.multiply
 // CHECK: return %{{.*}} : tensor<2x4xf32>
+
+// -----
+
+module {
+  func.func @bare_swish(%lhs: tensor<2x3xf32>, %rhs: tensor<3x4xf32>)
+      -> tensor<2x4xf32> {
+    %dot = stablehlo.dot %lhs, %rhs, precision = [DEFAULT, DEFAULT]
+        : (tensor<2x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>
+    %sig = stablehlo.logistic %dot : tensor<2x4xf32>
+    %swish = stablehlo.multiply %dot, %sig : tensor<2x4xf32>
+    return %swish : tensor<2x4xf32>
+  }
+}
+
+// A bare Swish has an epilogue plan but no epilogue inputs.
+// CHECK-LABEL: func.func @bare_swish
+// CHECK: atir.fused_matmul %{{[^,]+}}, %{{[^ ]+}} {
+// CHECK-SAME: annc.gemm.epilogue = {output_role = "main_d", steps = [{broadcast = "scalar", input = 0 : i64, opcode = "swish"}]
+// CHECK-NOT: stablehlo.dot
+// CHECK-NOT: stablehlo.logistic
+// CHECK-NOT: stablehlo.multiply
+// CHECK: return %{{.*}} : tensor<2x4xf32>
+
+// -----
+
+module {
+  func.func @swish_proven_identity(%lhs: tensor<?x3xf32>,
+                                   %rhs: tensor<3x4xf32>) -> tensor<?x4xf32> {
+    %dot = stablehlo.dot %lhs, %rhs, precision = [DEFAULT, DEFAULT]
+        : (tensor<?x3xf32>, tensor<3x4xf32>) -> tensor<?x4xf32>
+    %shape_dot = shape.shape_of %dot : tensor<?x4xf32> -> tensor<2xindex>
+    %dims_dot = arith.index_cast %shape_dot : tensor<2xindex> to tensor<2xi32>
+    %sig = stablehlo.logistic %dot : tensor<?x4xf32>
+    %shape_sig = shape.shape_of %sig : tensor<?x4xf32> -> tensor<2xindex>
+    %dims_sig = arith.index_cast %shape_sig : tensor<2xindex> to tensor<2xi32>
+    %dot_view = stablehlo.dynamic_broadcast_in_dim %dot, %dims_dot, dims = [0, 1]
+        : (tensor<?x4xf32>, tensor<2xi32>) -> tensor<?x4xf32>
+    %sig_view = stablehlo.dynamic_broadcast_in_dim %sig, %dims_sig, dims = [0, 1]
+        : (tensor<?x4xf32>, tensor<2xi32>) -> tensor<?x4xf32>
+    %swish = stablehlo.multiply %dot_view, %sig_view : tensor<?x4xf32>
+    return %swish : tensor<?x4xf32>
+  }
+}
+
+// Both output dimensions are derived from the corresponding input runtime
+// shape, so these wrappers are identities and the bare Swish can be folded.
+// CHECK-LABEL: func.func @swish_proven_identity
+// CHECK: atir.fused_matmul %{{[^,]+}}, %{{[^ ]+}} {
+// CHECK-SAME: annc.gemm.epilogue = {output_role = "main_d", steps = [{broadcast = "scalar", input = 0 : i64, opcode = "swish"}]
+// CHECK-NOT: stablehlo.dot
+// CHECK-NOT: stablehlo.logistic
+// CHECK-NOT: stablehlo.dynamic_broadcast_in_dim
+// CHECK-NOT: stablehlo.multiply
+// CHECK: return %{{.*}} : tensor<?x4xf32>
+
+// -----
+
+module {
+  func.func @swish_runtime_expansion(%lhs: tensor<?x3xf32>,
+                                     %rhs: tensor<3x4xf32>) -> tensor<?x4xf32> {
+    %dot = stablehlo.dot %lhs, %rhs, precision = [DEFAULT, DEFAULT]
+        : (tensor<?x3xf32>, tensor<3x4xf32>) -> tensor<?x4xf32>
+    %target = stablehlo.constant dense<[2, 4]> : tensor<2xi32>
+    %sig = stablehlo.logistic %dot : tensor<?x4xf32>
+    %dot_view = stablehlo.dynamic_broadcast_in_dim %dot, %target, dims = [0, 1]
+        : (tensor<?x4xf32>, tensor<2xi32>) -> tensor<?x4xf32>
+    %sig_view = stablehlo.dynamic_broadcast_in_dim %sig, %target, dims = [0, 1]
+        : (tensor<?x4xf32>, tensor<2xi32>) -> tensor<?x4xf32>
+    %swish = stablehlo.multiply %dot_view, %sig_view : tensor<?x4xf32>
+    return %swish : tensor<?x4xf32>
+  }
+}
+
+// At runtime the dot/sigmoid shapes may be 1x4 while both wrappers expand them
+// to 2x4. Equal dynamic tensor types do not prove identity, so only the bare
+// dot commits and the expanding Swish graph must remain intact.
+// CHECK-LABEL: func.func @swish_runtime_expansion
+// CHECK: atir.fused_matmul %{{.*}}, %{{.*}}
+// CHECK-NOT: annc.gemm.epilogue
+// CHECK: stablehlo.logistic
+// CHECK: stablehlo.dynamic_broadcast_in_dim
+// CHECK: stablehlo.dynamic_broadcast_in_dim
+// CHECK: stablehlo.multiply
+// CHECK: return %{{.*}} : tensor<?x4xf32>
 
 // -----
 

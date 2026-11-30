@@ -121,6 +121,7 @@ struct EpilogueStep {
   Operation *identityBcast = nullptr;  // chain-side self-shape broadcast
   unsigned inputIndex = 0;  // external operand slot in the binary op (0/1)
   Operation *extraMember = nullptr;  // swish: logistic feeding the mul
+  Operation *extraIdentityBcast = nullptr;  // swish: sigmoid-side wrapper
 };
 
 struct EpilogueMatch {
@@ -165,41 +166,134 @@ static stablehlo::DynamicBroadcastInDimOp weightBroadcast(Value v) {
   return bcast;
 }
 
-// Identity broadcast: full-rank dimension mapping with a shape-compatible
-// output — the legalization wrapper TF AddV2/Mul puts around tensor values
-// before the elementwise epilogue op (dims = [0, 1, ...]).
-static bool isIdentityBroadcast(stablehlo::DynamicBroadcastInDimOp bcast) {
-  auto inType = dyn_cast<RankedTensorType>(bcast.getOperand().getType());
-  auto outType = dyn_cast<RankedTensorType>(bcast.getType());
-  if (!inType || !outType || inType.getRank() != outType.getRank())
-    return false;
-  auto dims = bcast.getBroadcastDimensions();
-  if (static_cast<int64_t>(dims.size()) != inType.getRank()) return false;
-  for (int64_t axis = 0; axis < inType.getRank(); ++axis) {
-    if (dims[axis] != axis) return false;
-    if (inType.getShape()[axis] != outType.getShape()[axis]) return false;
-  }
-  return true;
-}
-
 // Shape-only scaffolding ops (legalization side chains); a chain value
-// may be co-referenced by these without breaking the single-value contract
-// of the site.
+// may be co-referenced by these without breaking the single-value contract.
 static bool isShapeScaffold(Operation *op) {
   return isa<shape::ShapeOfOp, shape::BroadcastOp, shape::ConstShapeOp,
              shape::ConcatOp, shape::SplitAtOp, shape::ToExtentTensorOp,
              arith::IndexCastOp, tensor::FromElementsOp, tensor::DimOp>(op);
 }
 
+// The single non-scaffold user of a value, or nullptr when there is none or
+// more than one.
+static Operation *singleRealUser(Value value) {
+  Operation *found = nullptr;
+  for (Operation *user : value.getUsers()) {
+    if (isShapeScaffold(user)) continue;
+    if (found) return nullptr;
+    found = user;
+  }
+  return found;
+}
+
+static bool hasSameRuntimeShape(Value value, Value original) {
+  if (value == original) return true;
+  if (auto logistic = value.getDefiningOp<stablehlo::LogisticOp>())
+    return logistic.getOperand() == original;
+  if (auto logistic = original.getDefiningOp<stablehlo::LogisticOp>())
+    return logistic.getOperand() == value;
+  return false;
+}
+
+// A constant shape participates in shape.broadcast without expanding the
+// original tensor when every non-one extent matches a static original extent.
+static bool isNonExpandingConstShape(Value shapeValue,
+                                     RankedTensorType originalType) {
+  auto constant = shapeValue.getDefiningOp<shape::ConstShapeOp>();
+  if (!constant) return false;
+  auto extents = constant.getShape().getValues<APInt>();
+  size_t rank = constant.getShape().size();
+  if (rank > static_cast<size_t>(originalType.getRank())) return false;
+  size_t offset = originalType.getRank() - rank;
+  size_t index = 0;
+  for (APInt extentValue : extents) {
+    int64_t extent = extentValue.getSExtValue();
+    size_t axis = offset + index++;
+    if (extent < 0) return false;
+    if (extent == 1) continue;
+    if (originalType.isDynamicDim(axis) ||
+        originalType.getDimSize(axis) != extent)
+      return false;
+  }
+  return true;
+}
+
+// Proves that a shape expression denotes the runtime shape of `original`.
+// This deliberately recognizes only the small shape dialect fragment emitted
+// by legalization; unknown expressions are not assumed to be identities.
+static bool isProvenShapeOf(Value shapeValue, Value original,
+                            unsigned depth = 0) {
+  if (depth > 64) return false;
+  Operation *op = shapeValue.getDefiningOp();
+  if (!op) return false;
+  if (isa<arith::IndexCastOp, shape::ToExtentTensorOp>(op))
+    return isProvenShapeOf(op->getOperand(0), original, depth + 1);
+  if (auto shapeOf = dyn_cast<shape::ShapeOfOp>(op))
+    return hasSameRuntimeShape(shapeOf.getOperand(), original);
+  if (auto broadcast = dyn_cast<shape::BroadcastOp>(op)) {
+    auto originalType = dyn_cast<RankedTensorType>(original.getType());
+    if (!originalType) return false;
+    bool hasOriginalShape = false;
+    for (Value operand : broadcast->getOperands()) {
+      if (isProvenShapeOf(operand, original, depth + 1)) {
+        hasOriginalShape = true;
+      } else if (!isNonExpandingConstShape(operand, originalType)) {
+        return false;
+      }
+    }
+    return hasOriginalShape;
+  }
+  return false;
+}
+
+// Identity broadcast: full-rank dimension mapping with an unchanged tensor
+// type. A dynamic broadcast additionally needs proof that output_dimensions
+// are the input's runtime shape; matching tensor<?x...> types are insufficient.
+static Value identityBroadcastSource(Operation *op) {
+  Value operand;
+  ArrayRef<int64_t> dims;
+  Type resultType;
+  if (auto broadcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
+    operand = broadcast.getOperand();
+    dims = broadcast.getBroadcastDimensions();
+    resultType = broadcast.getType();
+  } else if (auto broadcast =
+                 dyn_cast<stablehlo::DynamicBroadcastInDimOp>(op)) {
+    operand = broadcast.getOperand();
+    dims = broadcast.getBroadcastDimensions();
+    resultType = broadcast.getType();
+  } else {
+    return {};
+  }
+  auto inputType = dyn_cast<RankedTensorType>(operand.getType());
+  auto outputType = dyn_cast<RankedTensorType>(resultType);
+  if (!inputType || !outputType ||
+      inputType.getShape() != outputType.getShape() ||
+      dims.size() != static_cast<size_t>(inputType.getRank()))
+    return {};
+  for (int64_t axis = 0; axis < inputType.getRank(); ++axis)
+    if (dims[axis] != axis) return {};
+  // broadcast_in_dim has no independent runtime output shape: a dynamic
+  // result extent mapped from the operand is carried from that operand.
+  // dynamic_broadcast_in_dim does have one, so require explicit shape proof.
+  if (auto broadcast =
+          dyn_cast<stablehlo::DynamicBroadcastInDimOp>(op)) {
+    if (!inputType.hasStaticShape() &&
+        !isProvenShapeOf(broadcast.getOutputDimensions(), operand))
+      return {};
+  }
+  return operand;
+}
+
 // Matches the Swish diamond off the chain value: cur feeds logistic(cur)
 // and mul(cur, logistic), and nothing else (shape scaffolding aside). Each
-// diamond edge may pass through an identity dynamic_broadcast_in_dim — the
-// TF Mul legalization wrapper. On success appends the swish step (mul as
-// member, logistic as extra member) and advances cur past the mul.
+// diamond edge may pass through a static or dynamic identity broadcast. On
+// success appends the swish step and advances cur past the mul.
 static bool matchSwishDiamond(Value &cur, EpilogueMatch &match) {
   stablehlo::LogisticOp sigmoid;
   stablehlo::MulOp directMul;
-  stablehlo::DynamicBroadcastInDimOp curBcast;
+  Operation *curBcast = nullptr;
+  Operation *sigmoidBcast = nullptr;
   for (Operation *u : cur.getUsers()) {
     if (isShapeScaffold(u)) continue;
     if (auto candidate = dyn_cast<stablehlo::LogisticOp>(u)) {
@@ -208,11 +302,9 @@ static bool matchSwishDiamond(Value &cur, EpilogueMatch &match) {
     } else if (auto candidate = dyn_cast<stablehlo::MulOp>(u)) {
       if (directMul) return false;
       directMul = candidate;
-    } else if (auto b = dyn_cast<stablehlo::DynamicBroadcastInDimOp>(u)) {
-      if (curBcast || !isIdentityBroadcast(b) ||
-          !b.getResult().hasOneUse())
-        return false;
-      curBcast = b;
+    } else if (identityBroadcastSource(u) == cur) {
+      if (curBcast || !singleRealUser(u->getResult(0))) return false;
+      curBcast = u;
     } else {
       return false;
     }
@@ -222,8 +314,8 @@ static bool matchSwishDiamond(Value &cur, EpilogueMatch &match) {
   stablehlo::MulOp mul = directMul;
   Value chainSide = cur;
   if (curBcast) {
-    chainSide = curBcast.getResult();
-    mul = dyn_cast<stablehlo::MulOp>(*chainSide.getUsers().begin());
+    chainSide = curBcast->getResult(0);
+    mul = dyn_cast<stablehlo::MulOp>(singleRealUser(chainSide));
   }
   if (!mul) return false;
 
@@ -235,11 +327,11 @@ static bool matchSwishDiamond(Value &cur, EpilogueMatch &match) {
     Value side;
     if (u == mul.getOperation()) {
       side = sigmoid.getResult();
-    } else if (auto b = dyn_cast<stablehlo::DynamicBroadcastInDimOp>(u)) {
-      if (!isIdentityBroadcast(b) || !b.getResult().hasOneUse() ||
-          *b.getResult().getUsers().begin() != mul.getOperation())
+    } else if (identityBroadcastSource(u) == sigmoid.getResult()) {
+      if (singleRealUser(u->getResult(0)) != mul.getOperation())
         return false;
-      side = b.getResult();
+      side = u->getResult(0);
+      sigmoidBcast = u;
     } else {
       return false;
     }
@@ -250,8 +342,8 @@ static bool matchSwishDiamond(Value &cur, EpilogueMatch &match) {
   if (!((mul.getLhs() == chainSide && mul.getRhs() == sigmoidSide) ||
         (mul.getRhs() == chainSide && mul.getLhs() == sigmoidSide)))
     return false;
-  match.steps.push_back({mul.getOperation(), "swish", Value{}, nullptr, 0,
-                         sigmoid.getOperation()});
+  match.steps.push_back({mul.getOperation(), "swish", Value{}, curBcast, 0,
+                         sigmoid.getOperation(), sigmoidBcast});
   cur = mul.getResult();
   return true;
 }
@@ -271,12 +363,11 @@ static EpilogueMatch matchEpilogueChain(stablehlo::DotOp dot) {
       return true;
     };
     for (Operation *u : cur.getUsers()) {
-      auto b = dyn_cast<stablehlo::DynamicBroadcastInDimOp>(u);
-      if (!b || !isIdentityBroadcast(b)) continue;
-      if (!u->getResult(0).hasOneUse()) continue;
-      if (!coRefsScaffoldOnly(u)) continue;
+      if (identityBroadcastSource(u) != cur) continue;
+      Operation *realUser = singleRealUser(u->getResult(0));
+      if (!realUser || !coRefsScaffoldOnly(u)) continue;
       identity = u;
-      user = *u->getResult(0).getUsers().begin();
+      user = realUser;
       break;
     }
     if (!user) {
@@ -474,6 +565,7 @@ struct DotGemmV2Pattern : public OpRewritePattern<stablehlo::DotOp> {
       for (const EpilogueStep &step : site.steps) {
         if (step.identityBcast) members.push_back(step.identityBcast);
         if (step.extraMember) members.push_back(step.extraMember);
+        if (step.extraIdentityBcast) members.push_back(step.extraIdentityBcast);
         members.push_back(step.member);
       }
 
@@ -566,9 +658,13 @@ struct DotGemmV2Pattern : public OpRewritePattern<stablehlo::DotOp> {
                       rewriter.getDictionaryAttr(metadata));
 
       Operation *lastMember = members.back();
+      auto enclosingOpInBlock = [](Operation *op, Block *block) -> Operation * {
+        while (op && op->getBlock() != block) op = op->getParentOp();
+        return op;
+      };
       // Intermediate results may have surviving shape-scaffold users before
-      // the last member. Re-pointing those users to the call requires the call
-      // to dominate them; being after the last member alone is not sufficient.
+      // the last member, including users nested in a region. Re-pointing those
+      // users to the call requires the call to dominate their enclosing op.
       Operation *firstSurvivingUse = nullptr;
       for (Operation *member : members) {
         for (Value result : member->getResults()) {
@@ -576,12 +672,20 @@ struct DotGemmV2Pattern : public OpRewritePattern<stablehlo::DotOp> {
           for (OpOperand &use : result.getUses()) {
             Operation *owner = use.getOwner();
             if (memberSet.contains(owner) ||
-                owner->getParentOfType<func::FuncOp>() == kernel ||
-                owner->getBlock() != lastMember->getBlock())
+                owner->getParentOfType<func::FuncOp>() == kernel)
               continue;
+            Operation *anchor =
+                enclosingOpInBlock(owner, lastMember->getBlock());
+            if (!anchor) {
+              // The replacement below must never reach a use that the call
+              // cannot be proven to dominate.
+              rewriter.eraseOp(kernel);
+              return failure();
+            }
+            if (memberSet.contains(anchor)) continue;
             if (!firstSurvivingUse ||
-                owner->isBeforeInBlock(firstSurvivingUse))
-              firstSurvivingUse = owner;
+                anchor->isBeforeInBlock(firstSurvivingUse))
+              firstSurvivingUse = anchor;
           }
         }
       }
@@ -613,8 +717,13 @@ struct DotGemmV2Pattern : public OpRewritePattern<stablehlo::DotOp> {
         for (Value r : member->getResults())
           if (r != site.tail)
             r.replaceUsesWithIf(call.getResult(0), [&](OpOperand &use) {
-              return use.getOwner()->getParentOfType<func::FuncOp>() !=
-                     kernel;
+              Operation *owner = use.getOwner();
+              if (memberSet.contains(owner) ||
+                  owner->getParentOfType<func::FuncOp>() == kernel)
+                return false;
+              Operation *anchor =
+                  enclosingOpInBlock(owner, lastMember->getBlock());
+              return anchor && !memberSet.contains(anchor);
             });
       for (Operation *member : llvm::reverse(members))
         rewriter.eraseOp(member);

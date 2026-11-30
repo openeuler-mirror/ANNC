@@ -118,6 +118,38 @@ module {
     return %swish_m, %shp_m : tensor<?x32xf32>, tensor<2xindex>
   }
 
+  // A nested-region shape user must also be dominated by the call. The
+  // insertion point is the enclosing stablehlo.reduce, not the nested op.
+  // CHECK-LABEL: func.func @main_swish_scaffold_region(
+  // CHECK: %[[CSR:.*]] = call @fused_matmul_add_swish_{{[0-9a-fA-F]+}}(%arg1, %arg2, %arg0) : (tensor<64x32xf32>, tensor<32xf32>, tensor<?x64xf32>) -> tensor<?x32xf32>
+  // CHECK: %[[SHR:.*]] = stablehlo.reduce(%arg0 init: %{{.*}}) across dimensions = [1]
+  // CHECK: shape.shape_of %[[CSR]] : tensor<?x32xf32> -> tensor<2xindex>
+  // CHECK: return %[[CSR]], %[[SHR]] : tensor<?x32xf32>, tensor<?xf32>
+  func.func @main_swish_scaffold_region(%arg0: tensor<?x64xf32>, %arg1: tensor<64x32xf32>, %arg2: tensor<32xf32>) -> (tensor<?x32xf32>, tensor<?xf32>) attributes {tf.arg_names = ["model/input_r:0", "model/dense_r/kernel:0", "model/dense_r/bias:0"]} {
+    %batch_r = stablehlo.get_dimension_size %arg0, dim = 0 : (tensor<?x64xf32>) -> tensor<i32> loc("model/dense_r/Shape")
+    %bv_r = stablehlo.reshape %batch_r : (tensor<i32>) -> tensor<1xi32> loc("model/dense_r/ShapeReshape")
+    %w_r = stablehlo.constant dense<32> : tensor<1xi32> loc("model/dense_r/ShapeConst")
+    %shape_r = stablehlo.concatenate %bv_r, %w_r, dim = 0 : (tensor<1xi32>, tensor<1xi32>) -> tensor<2xi32> loc("model/dense_r/ShapeConcat")
+    %dot_r = stablehlo.dot %arg0, %arg1, precision = [DEFAULT, DEFAULT] : (tensor<?x64xf32>, tensor<64x32xf32>) -> tensor<?x32xf32> loc("model/dense_r/MatMul")
+    %bias_r = stablehlo.dynamic_broadcast_in_dim %arg2, %shape_r, dims = [1] : (tensor<32xf32>, tensor<2xi32>) -> tensor<?x32xf32> loc("model/dense_r/bias_bcast")
+    %add_r = stablehlo.add %dot_r, %bias_r : tensor<?x32xf32> loc("model/dense_r/add")
+    %zero_r = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+    %sum_r = stablehlo.reduce(%arg0 init: %zero_r) across dimensions = [1] : (tensor<?x64xf32>, tensor<f32>) -> tensor<?xf32> reducer(%lhs_r: tensor<f32>, %rhs_r: tensor<f32>) {
+      %nested_r = shape.shape_of %add_r : tensor<?x32xf32> -> tensor<2xindex>
+      %c0_r = arith.constant 0 : index
+      %batch_nested_r = tensor.extract %nested_r[%c0_r] : tensor<2xindex>
+      %batch_i32_r = arith.index_cast %batch_nested_r : index to i32
+      %batch_f32_r = arith.sitofp %batch_i32_r : i32 to f32
+      %batch_tensor_r = tensor.from_elements %batch_f32_r : tensor<f32>
+      %sum_inner_r = stablehlo.add %lhs_r, %rhs_r : tensor<f32>
+      %sum_with_shape_r = stablehlo.add %sum_inner_r, %batch_tensor_r : tensor<f32>
+      stablehlo.return %sum_with_shape_r : tensor<f32>
+    } loc("model/dense_r/shape")
+    %sig_r = stablehlo.logistic %add_r : tensor<?x32xf32> loc("model/dense_r/sigmoid")
+    %swish_r = stablehlo.multiply %add_r, %sig_r : tensor<?x32xf32> loc("model/dense_r/swish")
+    return %swish_r, %sum_r : tensor<?x32xf32>, tensor<?xf32>
+  }
+
   // Swish diamond with an extra reader of the sigmoid result: the pattern
   // must not fire (sigmoid keeps a second user), so only dot+add fuse and
   // the logistic/multiply stay in main.
@@ -165,6 +197,51 @@ module {
     return %swish_l : tensor<?x32xf32>
   }
 
+  // Static identity wrappers are equivalent to the legalized dynamic form.
+  // Their shape users survive and are re-pointed to the call before erase.
+  // CHECK-LABEL: func.func @main_swish_static_wrappers(
+  // CHECK: %[[CST:.*]] = call @fused_matmul_add_swish_{{[0-9a-fA-F]+}}(%arg1, %arg2, %arg0) : (tensor<64x32xf32>, tensor<32xf32>, tensor<2x64xf32>) -> tensor<2x32xf32>
+  // CHECK: %[[SHA:.*]] = shape.shape_of %[[CST]] : tensor<2x32xf32> -> tensor<2xindex>
+  // CHECK: %[[SHS:.*]] = shape.shape_of %[[CST]] : tensor<2x32xf32> -> tensor<2xindex>
+  // CHECK: return %[[CST]], %[[SHA]], %[[SHS]] : tensor<2x32xf32>, tensor<2xindex>, tensor<2xindex>
+  func.func @main_swish_static_wrappers(%arg0: tensor<2x64xf32>, %arg1: tensor<64x32xf32>, %arg2: tensor<32xf32>) -> (tensor<2x32xf32>, tensor<2xindex>, tensor<2xindex>) attributes {tf.arg_names = ["model/input_q:0", "model/dense_q/kernel:0", "model/dense_q/bias:0"]} {
+    %shape_q = stablehlo.constant dense<[2, 32]> : tensor<2xi32> loc("model/dense_q/Shape")
+    %dot_q = stablehlo.dot %arg0, %arg1, precision = [DEFAULT, DEFAULT] : (tensor<2x64xf32>, tensor<64x32xf32>) -> tensor<2x32xf32> loc("model/dense_q/MatMul")
+    %bias_q = stablehlo.dynamic_broadcast_in_dim %arg2, %shape_q, dims = [1] : (tensor<32xf32>, tensor<2xi32>) -> tensor<2x32xf32> loc("model/dense_q/bias_bcast")
+    %add_q = stablehlo.add %dot_q, %bias_q : tensor<2x32xf32> loc("model/dense_q/add")
+    %sig_q = stablehlo.logistic %add_q : tensor<2x32xf32> loc("model/dense_q/sigmoid")
+    %bc_a_q = stablehlo.broadcast_in_dim %add_q, dims = [0, 1] : (tensor<2x32xf32>) -> tensor<2x32xf32> loc("model/dense_q/bc_a")
+    %shp_a_q = shape.shape_of %bc_a_q : tensor<2x32xf32> -> tensor<2xindex> loc("model/dense_q/shape_a")
+    %bc_s_q = stablehlo.broadcast_in_dim %sig_q, dims = [0, 1] : (tensor<2x32xf32>) -> tensor<2x32xf32> loc("model/dense_q/bc_s")
+    %shp_s_q = shape.shape_of %bc_s_q : tensor<2x32xf32> -> tensor<2xindex> loc("model/dense_q/shape_s")
+    %swish_q = stablehlo.multiply %bc_a_q, %bc_s_q : tensor<2x32xf32> loc("model/dense_q/swish")
+    return %swish_q, %shp_a_q, %shp_s_q : tensor<2x32xf32>, tensor<2xindex>, tensor<2xindex>
+  }
+
+  // The same dynamic types can hide a real runtime expansion. The independent
+  // [2, 32] output shape is not an identity proof, so only dot+add may fuse.
+  // CHECK-LABEL: func.func @main_swish_runtime_expansion(
+  // CHECK: %[[CXP:.*]] = call @fused_matmul_add_{{[0-9a-fA-F]+}}(%arg1, %arg2, %arg0) : (tensor<64x32xf32>, tensor<32xf32>, tensor<?x64xf32>) -> tensor<?x32xf32>
+  // CHECK: stablehlo.logistic %[[CXP]]
+  // CHECK: stablehlo.dynamic_broadcast_in_dim %[[CXP]], %{{.*}}, dims = [0, 1]
+  // CHECK: stablehlo.dynamic_broadcast_in_dim
+  // CHECK: stablehlo.multiply
+  // CHECK: return
+  func.func @main_swish_runtime_expansion(%arg0: tensor<?x64xf32>, %arg1: tensor<64x32xf32>, %arg2: tensor<32xf32>) -> tensor<?x32xf32> attributes {tf.arg_names = ["model/input_xp:0", "model/dense_xp/kernel:0", "model/dense_xp/bias:0"]} {
+    %batch_xp = stablehlo.get_dimension_size %arg0, dim = 0 : (tensor<?x64xf32>) -> tensor<i32> loc("model/dense_xp/Shape")
+    %bv_xp = stablehlo.reshape %batch_xp : (tensor<i32>) -> tensor<1xi32> loc("model/dense_xp/ShapeReshape")
+    %w_xp = stablehlo.constant dense<32> : tensor<1xi32> loc("model/dense_xp/ShapeConst")
+    %shape_xp = stablehlo.concatenate %bv_xp, %w_xp, dim = 0 : (tensor<1xi32>, tensor<1xi32>) -> tensor<2xi32> loc("model/dense_xp/ShapeConcat")
+    %dot_xp = stablehlo.dot %arg0, %arg1, precision = [DEFAULT, DEFAULT] : (tensor<?x64xf32>, tensor<64x32xf32>) -> tensor<?x32xf32> loc("model/dense_xp/MatMul")
+    %bias_xp = stablehlo.dynamic_broadcast_in_dim %arg2, %shape_xp, dims = [1] : (tensor<32xf32>, tensor<2xi32>) -> tensor<?x32xf32> loc("model/dense_xp/bias_bcast")
+    %add_xp = stablehlo.add %dot_xp, %bias_xp : tensor<?x32xf32> loc("model/dense_xp/add")
+    %target_xp = stablehlo.constant dense<[2, 32]> : tensor<2xi32>
+    %sig_xp = stablehlo.logistic %add_xp : tensor<?x32xf32> loc("model/dense_xp/sigmoid")
+    %bc_a_xp = stablehlo.dynamic_broadcast_in_dim %add_xp, %target_xp, dims = [0, 1] : (tensor<?x32xf32>, tensor<2xi32>) -> tensor<?x32xf32> loc("model/dense_xp/bc_a")
+    %bc_s_xp = stablehlo.dynamic_broadcast_in_dim %sig_xp, %target_xp, dims = [0, 1] : (tensor<?x32xf32>, tensor<2xi32>) -> tensor<?x32xf32> loc("model/dense_xp/bc_s")
+    %swish_xp = stablehlo.multiply %bc_a_xp, %bc_s_xp : tensor<?x32xf32> loc("model/dense_xp/swish")
+    return %swish_xp : tensor<?x32xf32>
+  }
 
   // Main kernel: signature (rhs, bias, scale, shift, dynamic lhs) -> relu output;
   // aux (shape chain / three weight broadcasts / relu zero) and members
