@@ -1,0 +1,120 @@
+"""Pipeline entry point: parse options, read model, design, validate, output.
+
+Keep this module as thin orchestration: wire the stages together and map their
+outcomes to exit codes. Stage logic, validation and diagnostics belong to the
+module that owns them.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from typing import Any
+
+from annc_partition.cli import Cli
+from annc_partition.common import log
+from annc_partition.common.errors import (
+    CommunicationCapabilityError,
+    CommunicationContractError,
+    CommunicationTransformError,
+    CommunicationValidationError,
+    PartitionResolveError,
+    PartitionSpecError,
+    PartitionValidationError,
+)
+from annc_partition.communication import CommunicationInserter
+from annc_partition.output import OutputError, write_partitioned_model
+from annc_partition.partition import GraphPartitioner, ScopeHeuristic
+from annc_partition.reader import ModelReadError, SavedModelReader
+from annc_partition.validate import PartitionValidator
+
+EXIT_OK = 0
+EXIT_ERROR = 2
+
+NOTICE = (
+    "split design and communication validated (deployable=false); runtime "
+    "execution and numeric comparison are not verified"
+)
+
+logger = logging.getLogger(__name__)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run one split-design pass; domain failures exit 2 with a diagnosis."""
+    # Step 1: parse CLI options (model path, --config/--heuristic, required -o).
+    cli = Cli().parse(argv)
+    log.configure(cli.verbosity)
+
+    # Step 2: read the SavedModel protobuf statically; no graph execution.
+    try:
+        model = SavedModelReader().read(cli.get_model_path())
+    except ModelReadError as exc:
+        return _fail(str(exc), verbosity=cli.verbosity)
+
+    # Step 3: resolve the manual or heuristic PartitionSpec into one candidate;
+    # assignment and control-flow failures exit before validation.
+    try:
+        heuristic = cli.get_heuristic()
+        if heuristic == "scope":
+            heuristic = ScopeHeuristic(
+                hardware=cli.get_hardware(),
+                op_affinity=cli.get_op_affinity(),
+            )
+        draft = GraphPartitioner().plan(
+            model,
+            config_path=cli.get_config(),
+            heuristic=heuristic,
+            prune_dead=True,
+        )
+    except (PartitionSpecError, PartitionResolveError) as exc:
+        return _fail(str(exc), verbosity=cli.verbosity)
+
+    # Step 4: re-validate the candidate independently; only a plan bound to a
+    # clean report may reach communication and output.
+    report = PartitionValidator().validate(
+        draft.candidate,
+        draft.view,
+        draft.model.graph_def,
+        draft.model.meta_graph,
+    )
+    if report.errors:
+        return _fail(
+            str(PartitionValidationError(report)),
+            report=report,
+            verbosity=cli.verbosity,
+        )
+    plan = draft.validated(report)
+    model = draft.model
+
+    # Step 5: lower the plan into remote calls, rewrite independent caller/callee
+    # copies and validate the result independently.
+    try:
+        connected = CommunicationInserter().insert(model, plan)
+    except (
+        CommunicationContractError,
+        CommunicationCapabilityError,
+        CommunicationTransformError,
+        CommunicationValidationError,
+    ) as exc:
+        return _fail(
+            str(exc),
+            report=getattr(exc, "report", None),
+            verbosity=cli.verbosity,
+        )
+
+    # Step 6: write each connected target plus spec, reports, communication plan
+    # and manifest; the directory is built atomically.
+    output = cli.get_output()
+    try:
+        write_partitioned_model(model, plan, output, connected=connected)
+    except (OutputError, OSError) as exc:
+        return _fail(str(exc), verbosity=cli.verbosity)
+    log.emit_result(NOTICE)
+    return EXIT_OK
+
+
+def _fail(message: str, report: Any = None, verbosity: int = 0) -> int:
+    logger.error("%s", message)
+    if verbosity >= 1 and report is not None:
+        logger.info("%s", report.serialize().decode("utf-8").rstrip())
+    return EXIT_ERROR

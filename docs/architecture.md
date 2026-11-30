@@ -1,0 +1,175 @@
+# annc_partition 架构设计
+
+## 1. 目标与边界
+
+annc_partition 将一份 TensorFlow 2.20 SavedModel 转换为可独立加载的 caller/callee 模型对。caller 保留原公开推理接口，callee 承载远程计算区域，双方通过图内 `AnncRemoteCall` 与可替换传输协作。DLRM 是首个真实样本：CPU 执行输入处理与 Embedding，GPU callee 执行稠密 MLP 和输出层。
+
+当前约束：
+
+- 输入是单个 `saved_model.pb`；源文件与资源不可变。
+- CLI 的唯一产物路径是通信模型对，不再提供 Placeholder-only 纯静态输出。
+- 通信支持两个目标。三目标的 PartitionSpec、解析和独立校验保留用于后续多 callee 扩展，当前不写三目标模型。
+- 公开接口自动选择 `serving_default` 或唯一 SignatureDef；没有独立接口配置，也不猜测公开输入输出。
+- 不支持 legacy 远程调用桩、`partition.remote`、外置 callee 或人工跨图绑定。
+- 静态证据固定 `deployable=false`，部署与数值结论必须来自绑定同一产物哈希的真实执行报告。
+
+## 2. 处理管线
+
+```text
+SavedModelFile + PartitionSpec
+        │
+        ▼
+reader：字节身份、MetaGraph、GraphView
+        │
+        ▼
+partition：签名活性剪枝、目标解析、共享基础设施、静态边界
+        │
+        ▼
+validate：独立重算切分合法性与调用区域 DAG
+        │
+        ▼
+communication：自动接口、区域契约、图重写、独立通信复核
+        │
+        ▼
+output：原子写出 caller/callee 与审计文件
+        │
+        ▼
+runtime：分别恢复变量、握手、gRPC 请求/响应、数值验收
+```
+
+`main.py` 只负责编排与错误映射。人工配置和 `-g scope --hardware PATH` 都进入同一管线，`GraphPartitioner` 同时保留 `resolve()/validate()` 分层接口与 `plan()/design()` 组合接口。任何切分或通信错误都在写出前终止，输出目录通过临时目录原子发布；成功结果由 `emit_result()` 写 stdout NOTICE，进度、警告和错误由统一日志写 stderr。
+
+## 3. 核心数据结构
+
+| 结构 | 位置 | 职责 |
+|---|---|---|
+| `SavedModelFile` | `reader/reader.py` | 原始文件身份、选中 MetaGraph、GraphDef 与原始字节。 |
+| `GraphView` | `reader/graph.py` | 节点、数据/控制边、scope、设备、函数与共享基础设施事实。 |
+| `CutCandidate` | `partition/partition.py` | 完整互斥的目标节点集合、跨目标边和静态指标。 |
+| `ValidatedPlan` | `partition/partition.py` | 零 error 的候选、图身份及剪枝后模型绑定。 |
+| `CommunicationPlan` | `communication/plan.py` | schema v2 的公开接口、区域、调用契约和 callee 身份。 |
+| `ConnectedPlan` | `communication/transform.py` | 通信计划、独立 caller/callee 字节与复核报告。 |
+
+各结构使用不可变 dataclass。通信和输出优先消费 `ValidatedPlan.model`，确保剪枝、分区、图重写与写出使用同一模型副本。
+
+## 4. 切分与共享基础设施
+
+PartitionSpec v5 通过 `targets` 声明目标及 `node`/`scope` 单元，由 `spec/` 契约包解析、规范化和哈希；v3/v4 配置只需升级版本号。`node` 优先于 `scope`，深 scope 优先于浅 scope；同特异性冲突直接报错。`unassigned` 指定剩余计算节点去向或拒绝。零签名模型可在 `model.interface` 中内联声明公开输入输出；已有签名时该字段非法，工具继续自动选择 `serving_default` 或唯一签名。
+
+共享基础设施包括变量、必要变量读取、初始化与 save/restore 闭包。它们从计算归属中剥离并在双方保留，资源目录按同源快照复制。该机制只支持只读推理恢复，不表示训练状态或可变状态会在请求间同步。
+
+### 4.1 推理活性剪枝
+
+CLI 在分区前始终执行推理活性剪枝：
+
+- 有签名时从公开签名输入/输出计算活性闭包；零签名时从 `model.interface` 解析后的显式输入/输出计算；
+- 显式接口在剪枝前完成图绑定，未知张量、非法端口、非 Placeholder 输入、dtype 冲突和已知 shape 冲突提前报错；
+- 删除不可达训练更新、失效初始化与空 collection；
+- 保留变量读取、SaverDef、初始化根和序列化 VariableDef 的生产者闭包；
+- 只修改独立副本，保留源文件身份和资源不变；
+- 在 manifest 的 `pruning` 中记录删除数量与哈希。
+
+DLRM 的 BatchNorm 训练更新若不剪除，会把在线激活链错误拉入共享基础设施，因此该步骤是默认通信管线的必要部分。显式接口不注入合成 SignatureDef；caller 仍由通信转换器根据 `CommunicationPlan.interface` 重建 `serving_default`，callee 只保留调用签名。库 API 仍可生成未剪枝候选，供静态分析和后续扩展使用。
+
+### 4.2 自动 scope 规划
+
+scope 入口由 `hardware`、`affinity`、`analysis`、`placement` 和 `specification` 组成：读取模拟设备与算子偏好，选择完整 scope，按数据拓扑补全亲和性，再执行约束闭包、稳定放置与合法合并。它只生成 PartitionSpec，不替代独立校验。
+
+为适配两目标通信，公开 Placeholder 通过 `host_required` 固定在 caller，配置适配层再把同一物理设备上的分区合并为一个部署目标。底层放置 API 仍可表达多目标；只要最终存在多个非 host 设备目标，通信阶段就明确失败，不生成静态替代模型。自动配置的 origin 只保留最终设备映射和必要能力状态，不导出内部分析明细。
+
+## 5. 独立切分校验
+
+校验器不信任 resolver 的成功返回，独立重算：
+
+- 目标覆盖、互斥、空目标与共享闭包；
+- 悬挂引用、控制流和 colocation 原子性；
+- 跨目标数据边、控制边、resource/variant 与自定义算子约束；
+- 边界 dtype、shape 和端口证据；
+- 调用区域 DAG。`host 前处理 → device → host 后处理` 是合法链，只有真实区域依赖成环才拒绝。
+
+任何 error 都阻止通信和写出，warning 保留为可审计诊断。
+
+## 6. 通信计划（schema v2）
+
+### 6.1 自动公开接口
+
+接口选择规则固定：
+
+1. 存在 `serving_default` 时选择它；
+2. 否则只有一个 SignatureDef 时选择该签名；
+3. 零签名或多个非默认签名直接报错。
+
+签名输入必须指向 Placeholder 或 PlaceholderWithDefault。输入输出按键排序形成稳定契约，张量引用规范化为显式 `:port`。节点属性缺少 dtype/shape 时可以使用签名中的证据；未知秩和未知维度保持 `null`，不得伪造为 0 或空列表。
+
+### 6.2 调用区域与契约
+
+非 host 目标按内部数据边形成弱连通调用区域。每个区域生成一次 `RemoteCallSpec`：
+
+- 稳定 call id、caller、callee、来源 anchor；
+- caller 算子节点名和 callee 签名名；
+- 有序输入、输出及消费者映射；
+- caller/callee 张量身份、dtype、shape 与证据来源。
+
+区域输入来自 host→区域边和区域需要的公开输入；区域输出来自区域→host 边和区域产生的公开输出。相同源张量只传一次，非零端口和 fan-out 保留映射。控制边界、resource/variant 句柄和未知 dtype 在首版拒绝。
+
+计划只绑定模型与 PartitionSpec 哈希，不包含 endpoint、凭证、超时或传输名称。schema v2 删除 legacy `origin.kind`、`origin.node` 和 external callee 字段。
+
+## 7. 图重写与独立复核
+
+### 7.1 caller
+
+- 保留 host 计算与共享基础设施，删除 callee 计算；
+- 每个区域插入一个 stateful `AnncRemoteCall`；
+- 按契约顺序连接输入，以算子输出端口替换原跨目标消费者；
+- 需要时在 host 重建公开输入 Placeholder；
+- 重建原公开签名，远程公开输出直接指向调用端口。
+
+除通信所需的新节点与引用外，保留原 NodeDef.device，不批量绑定 GPU。
+
+### 7.2 callee
+
+- 保留目标计算与共享基础设施；
+- 为区域输入生成显式 Placeholder，并按消费者下标和端口重写；
+- 为输出生成稳定 Identity 别名；
+- 为每次调用重建独立签名，移除原公开 serving 签名；
+- 保留必要函数库、资源快照和初始化闭包。
+
+### 7.3 通信复核
+
+独立复核重新检查区域覆盖、区域 DAG、每条边界映射、输入输出顺序、dtype/shape、调用节点属性、签名与图引用完整性。callee 不得包含 host 计算，caller 不得保留跨目标占位符，计划哈希与模型身份必须一致。
+
+## 8. 运行时
+
+运行时分为三层：
+
+1. `CommunicationPlan` 提供部署无关契约；
+2. `AnncRemoteCall` C++ kernel 提供同步、stateful 的图内调用；
+3. `RemoteCallTransport` 提供可替换传输，首版为 gRPC。
+
+callee 启动时加载模型、恢复变量、建立 call id 到 feed/fetch 的不可变映射，然后监听。caller 先加载 ABI 匹配的算子库，注册 endpoint、超时与消息上限，完成 `GetCapabilities` 后再导入 caller。
+
+每次请求携带计划哈希、call id、request id 和有序 TensorProto。callee 校验输入后执行自己的 `Session.run` 并校验输出；caller 再校验响应身份、数量、dtype 和已知 shape。失败不本地回退、不返回部分输出。endpoint 与凭证只存在于部署配置。
+
+## 9. 产物与后续扩展
+
+```text
+output/
+├── cpu/saved_model.pb
+├── gpu/saved_model.pb
+├── communication-plan.json
+├── partition-spec.json
+├── validation-report.json
+├── partition-graph.json
+└── output-manifest.json
+```
+
+manifest 的顶层 `interface` 记录接口来源、签名名和规范化映射哈希；有签名模型为 `source=signature`，零签名模型为 `source=explicit`。`communication.states` 区分 `partition_validated`、`communication_validated`、`runtime_ready` 与 `numerically_validated`。静态阶段后两者固定为 false，因此 `deployable=false`。真实执行报告必须绑定同一模型、计划、输入摘要和比较规则。
+
+三目标及更多目标沿用现有 PartitionSpec 与区域 DAG 数据基础，后续扩展需要增加多 callee 部署单元、调用级 endpoint、嵌套调用和对应数值验收。未完成这些能力前，CLI 明确拒绝，不生成静态替代品。
+
+## Changelog
+
+| 变更总结 | 时间 | 修改人 |
+|---|---|---|
+| 建立多目标切分、默认通信、gRPC 运行时与可复现审计架构；移除 legacy、手工接口与 Placeholder-only 路径；默认通信适配 schema v4 与自动 scope | 2026-11 | @li-yancheng |
+| 新增 schema v5 零签名显式接口：前置图绑定、显式活性剪枝、通信独立复核与 manifest 接口审计 | 2026-11-27 | @li-yancheng |

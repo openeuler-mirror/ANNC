@@ -1,0 +1,251 @@
+"""Materialized connected SavedModel output checks."""
+
+import hashlib
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from annc_partition.communication import CommunicationInserter
+from annc_partition.output import OutputError, write_partitioned_model
+from annc_partition.partition import GraphPartitioner, ScopeHeuristic
+from annc_partition.reader import SavedModelReader
+
+try:
+    import tensorflow  # noqa: F401
+
+    HAS_TF = True
+except ImportError:
+    HAS_TF = False
+
+if HAS_TF:
+    from tensorflow.core.protobuf import saved_model_pb2
+
+    try:
+        from tests.helpers import ACYCLIC_PIPELINE, build_model, write_inference_model
+    except ImportError:
+        from helpers import ACYCLIC_PIPELINE, build_model, write_inference_model
+
+
+def _nodes(path: Path) -> dict:
+    saved_model = saved_model_pb2.SavedModel()
+    saved_model.ParseFromString(path.read_bytes())
+    return {node.name: node for node in saved_model.meta_graphs[0].graph_def.node}
+
+
+def _write_connected(model, plan, output):
+    connected = CommunicationInserter().insert(model, plan)
+    return write_partitioned_model(model, plan, output, connected=connected)
+
+
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
+class OutputTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.directory = Path(self._tmp.name)
+
+    def test_writes_two_connected_saved_models(self):
+        model = SavedModelReader().read(
+            write_inference_model(self.directory, ACYCLIC_PIPELINE)
+        )
+        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        output = _write_connected(model, plan, self.directory / "out")
+
+        cpu = _nodes(output / "cpu" / "saved_model.pb")
+        gpu = _nodes(output / "gpu" / "saved_model.pb")
+        self.assertIn("cpu/out", cpu)
+        self.assertNotIn("gpu/gemm", cpu)
+        self.assertIn("gpu/gemm", gpu)
+        self.assertIn("gpu/out", gpu)
+        self.assertEqual(
+            [node.op for node in cpu.values() if node.op == "AnncRemoteCall"],
+            ["AnncRemoteCall"],
+        )
+        self.assertTrue(
+            any(node.op == "Placeholder" for node in gpu.values())
+        )
+        for nodes in (cpu, gpu):
+            names = set(nodes)
+            for node in nodes.values():
+                for ref in node.input:
+                    self.assertIn(ref.lstrip("^").rsplit(":", 1)[0], names)
+
+        manifest = json.loads((output / "output-manifest.json").read_text())
+        self.assertFalse(manifest["deployable"])
+        self.assertTrue(manifest["communication"]["validated"])
+        self.assertEqual(manifest["communication"]["call_count"], 1)
+        self.assertEqual(manifest["sides"]["cpu"]["boundary_inputs"], [])
+        self.assertEqual(len(manifest["sides"]["gpu"]["boundary_inputs"]), 1)
+        self.assertTrue((output / "communication-plan.json").is_file())
+        self.assertTrue((output / "partition-spec.json").is_file())
+        self.assertTrue((output / "validation-report.json").is_file())
+        graph_path = output / "partition-graph.json"
+        graph = json.loads(graph_path.read_text())
+        self.assertEqual(len(graph["nodes"]), 4)
+        self.assertEqual(len(graph["edges"]), 4)
+        self.assertNotIn("remote_boundaries", graph)
+        self.assertEqual(
+            manifest["partition_graph_sha256"],
+            hashlib.sha256(graph_path.read_bytes()).hexdigest(),
+        )
+
+    def test_shared_infrastructure_is_kept_on_both_sides(self):
+        nodes = [
+            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
+            {"name": "gpu/v", "op": "VariableV2",
+             "attrs": {"dtype": 1, "_class": [b"loc:@gpu/v"]}},
+            {"name": "gpu/v/init", "op": "Const", "attrs": {"dtype": 1}},
+            {"name": "gpu/v/Assign", "op": "Assign",
+             "inputs": ["gpu/v", "gpu/v/init"],
+             "attrs": {"T": 1, "_class": [b"loc:@gpu/v"]}},
+            {"name": "gpu/v/read", "op": "Identity", "inputs": ["gpu/v"],
+             "attrs": {"T": 1, "_class": [b"loc:@gpu/v"]}},
+            {"name": "gpu/mm", "op": "MatMul",
+             "inputs": ["gpu/v/read", "gpu/v/read"], "attrs": {"T": 1}},
+            {"name": "cpu/out", "op": "Identity", "inputs": ["input"],
+             "attrs": {"T": 1}},
+        ]
+        model = SavedModelReader().read(
+            write_inference_model(self.directory, nodes, name="infra.pb")
+        )
+        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        output = _write_connected(model, plan, self.directory / "infra-out")
+
+        cpu = _nodes(output / "cpu" / "saved_model.pb")
+        gpu = _nodes(output / "gpu" / "saved_model.pb")
+        infrastructure = {"gpu/v", "gpu/v/init", "gpu/v/Assign", "gpu/v/read"}
+        self.assertTrue(infrastructure <= set(cpu))
+        self.assertTrue(infrastructure <= set(gpu))
+        self.assertNotIn("gpu/mm", cpu)
+        self.assertIn("gpu/mm", gpu)
+
+    def test_callee_signature_and_collection_removals_are_reported(self):
+        saved_model = saved_model_pb2.SavedModel()
+        saved_model.ParseFromString(build_model(ACYCLIC_PIPELINE))
+        meta = saved_model.meta_graphs[0]
+        signature = meta.signature_def["serving_default"]
+        signature.inputs["x"].name = "input:0"
+        signature.inputs["x"].dtype = 1
+        signature.outputs["y"].name = "cpu/out:0"
+        signature.outputs["y"].dtype = 1
+        signature.outputs["score"].name = "gpu/out:0"
+        signature.outputs["score"].dtype = 1
+        meta.collection_def["dangling"].node_list.value.append("missing:0")
+        path = self.directory / "signature.pb"
+        path.write_bytes(saved_model.SerializeToString())
+
+        model = SavedModelReader().read(str(path))
+        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        with self.assertLogs("annc_partition.output", level="WARNING") as captured:
+            output = _write_connected(model, plan, self.directory / "signature-out")
+
+        manifest = json.loads((output / "output-manifest.json").read_text())
+        self.assertEqual(manifest["sides"]["cpu"]["signatures_removed"], [])
+        self.assertEqual(
+            manifest["sides"]["gpu"]["signatures_removed"], ["serving_default"]
+        )
+        self.assertEqual(manifest["sides"]["cpu"]["collections_removed"], ["dangling"])
+        messages = "\n".join(captured.output)
+        self.assertIn("SignatureDef", messages)
+        self.assertIn("collection", messages)
+
+    def test_pruned_plan_uses_its_bound_model(self):
+        nodes = [
+            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
+            {"name": "cpu/prep", "op": "Identity", "inputs": ["input"],
+             "attrs": {"T": 1}},
+            {"name": "gpu/out", "op": "Identity", "inputs": ["cpu/prep"],
+             "attrs": {"T": 1}},
+            {"name": "dead/out", "op": "Identity", "inputs": ["input"],
+             "attrs": {"T": 1}},
+        ]
+        signature = {
+            "inputs": {"x": ("input:0", 1)},
+            "outputs": {"y": ("gpu/out:0", 1)},
+        }
+        model = SavedModelReader().read(
+            write_inference_model(
+                self.directory, nodes, name="pruned-output.pb", signature=signature
+            )
+        )
+        config = self.directory / "pruned-output.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "schema_version": 5,
+                    "model": {"graph_sha256": model.sha256, "tags": ["serve"]},
+                    "partition": {
+                        "targets": [
+                            {"id": "cpu", "units": []},
+                            {"id": "gpu", "units": [
+                                {"kind": "node", "id": "gpu/out"},
+                            ]},
+                        ],
+                        "host": "cpu",
+                        "unassigned": "cpu",
+                    },
+                }
+            )
+        )
+        plan = GraphPartitioner().design(model, config_path=config, prune_dead=True)
+        output = _write_connected(model, plan, self.directory / "pruned-output")
+        cpu = _nodes(output / "cpu" / "saved_model.pb")
+        gpu = _nodes(output / "gpu" / "saved_model.pb")
+        self.assertIn("input", cpu)
+        self.assertIn("gpu/out", gpu)
+        self.assertNotIn("dead/out", cpu)
+        self.assertNotIn("dead/out", gpu)
+
+    def test_repeated_writes_are_byte_stable(self):
+        model = SavedModelReader().read(
+            write_inference_model(self.directory, ACYCLIC_PIPELINE, name="stable.pb")
+        )
+        first_plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        second_plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        first = _write_connected(model, first_plan, self.directory / "stable-one")
+        second = _write_connected(model, second_plan, self.directory / "stable-two")
+        for name in (
+            "communication-plan.json",
+            "partition-spec.json",
+            "validation-report.json",
+            "partition-graph.json",
+            "output-manifest.json",
+        ):
+            self.assertEqual((first / name).read_bytes(), (second / name).read_bytes(), name)
+        for target in ("cpu", "gpu"):
+            self.assertEqual(
+                (first / target / "saved_model.pb").read_bytes(),
+                (second / target / "saved_model.pb").read_bytes(),
+                target,
+            )
+
+    def test_unsafe_target_id_is_rejected_before_writing(self):
+        model = SavedModelReader().read(
+            write_inference_model(self.directory, ACYCLIC_PIPELINE, name="unsafe.pb")
+        )
+        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        connected = CommunicationInserter().insert(model, plan)
+        unsafe = replace(connected.models[0], target="../escape")
+        connected = replace(
+            connected, models=(unsafe,) + tuple(connected.models[1:])
+        )
+        with self.assertRaisesRegex(OutputError, "safe output"):
+            write_partitioned_model(
+                model, plan, self.directory / "unsafe-out", connected=connected
+            )
+        self.assertFalse((self.directory / "unsafe-out").exists())
+
+    def test_existing_non_empty_output_is_rejected(self):
+        model = SavedModelReader().read(
+            write_inference_model(self.directory, ACYCLIC_PIPELINE, name="occupied.pb")
+        )
+        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        connected = CommunicationInserter().insert(model, plan)
+        output = self.directory / "occupied-out"
+        output.mkdir()
+        (output / "keep").write_text("keep")
+        with self.assertRaisesRegex(OutputError, "non-empty"):
+            write_partitioned_model(model, plan, output, connected=connected)
+        self.assertEqual((output / "keep").read_text(), "keep")

@@ -1,0 +1,8 @@
+{
+  "init_collections": [
+    "legacy_init_op",
+    "saved_model_main_op",
+    "serving_init_op",
+    "table_initializer"
+  ]
+}

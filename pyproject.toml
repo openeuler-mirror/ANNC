@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "annc-partition"
+version = "0.1.0.dev0"
+description = "Spike tooling for automatic TensorFlow graph splitting"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.optional-dependencies]
+tf = ["tensorflow>=2.20,<2.21"]
+remote = ["grpcio>=1.60"]
+
+[project.scripts]
+annc-partition = "annc_partition.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+annc_partition = ["py.typed"]
+"annc_partition.common" = ["infrastructure.json"]
+"annc_partition.partition.scope" = ["op-affinity.json"]
+"annc_partition.communication.proto" = [
+  "*.proto",
+  "vendor/tensorflow/core/framework/*.proto",
+]
