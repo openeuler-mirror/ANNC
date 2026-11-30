@@ -1,0 +1,476 @@
+"""CLI behavior checks for the minimal split-design spike."""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import annc_partition
+from annc_partition.cli import Cli
+from annc_partition.main import main
+
+try:
+    import tensorflow  # noqa: F401
+
+    HAS_TF = True
+except ImportError:
+    HAS_TF = False
+
+if HAS_TF:
+    try:
+        from tests.helpers import ACYCLIC_PIPELINE, write_inference_model, write_model
+    except ImportError:  # discovered as top-level modules
+        from helpers import ACYCLIC_PIPELINE, write_inference_model, write_model
+
+
+class CliRunnerMixin:
+    def run_cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-m", "annc_partition", *args],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            env={
+                **os.environ,
+                "TF_CPP_MIN_LOG_LEVEL": "2",
+                "CUDA_VISIBLE_DEVICES": "",
+            },
+        )
+
+
+class CliTests(CliRunnerMixin, unittest.TestCase):
+    def test_help_and_version(self):
+        result = self.run_cli("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SAVED_MODEL", result.stdout)
+        self.assertIn("--config", result.stdout)
+        self.assertIn("--heuristic", result.stdout)
+        self.assertIn("partition-graph.json", result.stdout)
+        self.assertNotIn("--communication", result.stdout)
+        self.assertNotIn("--interface", result.stdout)
+
+        result = self.run_cli("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), annc_partition.__version__)
+
+    def test_model_and_source_are_required(self):
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage:", result.stderr)
+        self.assertIn("[annc] error:", result.stderr)
+
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_cli(
+                "/definitely/missing/model.pb", "-o", directory
+            )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("one of the arguments", result.stderr)
+
+        result = self.run_cli(
+            "/definitely/missing/model.pb", "--heuristic", "scope"
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("-o/--output", result.stderr)
+
+    def test_unknown_option_fails_with_help(self):
+        result = self.run_cli(
+            "/definitely/missing/model.pb", "--config", "x", "-o", "out",
+            "--compare",
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unrecognized arguments", result.stderr)
+
+    def test_missing_file_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_cli(
+                "/definitely/missing/model.pb", "--heuristic", "scope",
+                "-o", directory,
+            )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("[annc] error: main:", result.stderr)
+        self.assertIn("file not found", result.stderr)
+
+    def test_unknown_heuristic_id_fails_at_parse(self):
+        result = self.run_cli(
+            "/definitely/missing/model.pb", "--heuristic", "magic", "-o", "out"
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("invalid choice", result.stderr)
+
+    def test_option_accessors(self):
+        cli = Cli().parse(["model.pb", "-g", "scope", "-o", "out-g"])
+        self.assertFalse(cli.verbose)
+        self.assertEqual(cli.get_model_path(), "model.pb")
+        self.assertEqual(cli._options["output"], "out-g")
+
+        cli = Cli().parse(
+            ["model.pb", "-c", "spec.json", "-o", "out", "-v"]
+        )
+        self.assertTrue(cli.verbose)
+        self.assertEqual(cli.verbosity, 1)
+        self.assertEqual(cli._options["config"], "spec.json")
+        self.assertEqual(cli._options["output"], "out")
+
+        cli = Cli().parse(["model.pb", "-g", "scope", "-o", "out-vv", "-vv"])
+        self.assertTrue(cli.verbose)
+        self.assertEqual(cli.verbosity, 2)
+
+    def test_in_process_main_maps_domain_errors(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = main(
+                [
+                    "/definitely/missing/model.pb",
+                    "--heuristic",
+                    "scope",
+                    "-o",
+                    "unused",
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("[annc] error: main:", stderr.getvalue())
+
+
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
+class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.directory = Path(self._tmp.name)
+        self.model_path = write_inference_model(self.directory, ACYCLIC_PIPELINE)
+
+    def _write_default_spec(self, model_path=None) -> Path:
+        from annc_partition.reader import SavedModelReader
+
+        model = SavedModelReader().read(model_path or self.model_path)
+        spec_path = self.directory / "default-spec.json"
+        spec_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 5,
+                    "model": {"graph_sha256": model.sha256},
+                    "partition": {
+                        "targets": [
+                            {"id": "cpu", "units": []},
+                            {"id": "gpu", "units": [
+                                {"kind": "scope", "id": "gpu"}
+                            ]},
+                        ],
+                        "host": "cpu",
+                        "unassigned": "cpu",
+                    },
+                }
+            )
+        )
+        return spec_path
+
+    def test_scope_defaults_to_cpu_only_diagnostic(self):
+        output = self.directory / "out-scope"
+        result = self.run_cli(
+            self.model_path, "--heuristic", "scope", "--output", str(output)
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("CPU-only", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_unresolvable_assignment_exits_with_domain_error(self):
+        from annc_partition.reader import SavedModelReader
+
+        model = SavedModelReader().read(self.model_path)
+        spec_path = self.directory / "empty-host.json"
+        spec_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 5,
+                    "model": {"graph_sha256": model.sha256},
+                    "partition": {
+                        "targets": [
+                            {"id": "cpu", "units": []},
+                            {"id": "gpu", "units": [
+                                {"kind": "scope", "id": "gpu"}
+                            ]},
+                        ],
+                        "host": "cpu",
+                        "unassigned": "gpu",
+                    },
+                }
+            )
+        )
+        output = self.directory / "out-empty-host"
+        result = self.run_cli(
+            self.model_path, "--config", str(spec_path), "--output", str(output)
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("host target 'cpu' is empty", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_config_design_roundtrip(self):
+        from annc_partition.reader import SavedModelReader
+
+        model = SavedModelReader().read(self.model_path)
+        spec_path = self.directory / "spec.json"
+        spec_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 5,
+                    "model": {"graph_sha256": model.sha256},
+                    "partition": {
+                        "targets": [
+                            {"id": "cpu", "units": []},
+                            {"id": "gpu", "units": [
+                                {"kind": "scope", "id": "gpu"}
+                            ]},
+                        ],
+                        "host": "cpu",
+                        "unassigned": "cpu",
+                    },
+                }
+            )
+        )
+        output = self.directory / "out-config"
+        result = self.run_cli(
+            self.model_path, "--config", str(spec_path), "--output", str(output)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("deployable=false", result.stdout)
+        self.assertIn(
+            "[annc] warning: communication: communication plan validated "
+            "(deployable=false); runtime execution and numeric comparison are "
+            "not verified",
+            result.stderr,
+        )
+        self.assertTrue((output / "communication-plan.json").is_file())
+        self.assertTrue((output / "cpu" / "saved_model.pb").is_file())
+        self.assertTrue((output / "gpu" / "saved_model.pb").is_file())
+        self.assertTrue((output / "partition-spec.json").is_file())
+        self.assertTrue((output / "partition-graph.json").is_file())
+        manifest = json.loads((output / "output-manifest.json").read_text())
+        self.assertFalse(manifest["deployable"])
+        report = json.loads((output / "validation-report.json").read_text())
+        sides = {side["id"]: side["nodes"] for side in report["sides"]}
+        self.assertEqual(sides["gpu"], ["gpu/gemm", "gpu/out"])
+
+    def test_default_pipeline_writes_connected_plan_and_manifest(self):
+        spec_path = self._write_default_spec()
+        output = self.directory / "out-communication"
+        result = self.run_cli(
+            self.model_path,
+            "--config",
+            str(spec_path),
+            "--output",
+            str(output),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("deployable=false", result.stdout)
+        self.assertIn(
+            "[annc] warning: communication: communication plan validated "
+            "(deployable=false); runtime execution and numeric comparison are "
+            "not verified",
+            result.stderr,
+        )
+        self.assertTrue((output / "communication-plan.json").is_file())
+        plan = json.loads((output / "communication-plan.json").read_text())
+        self.assertEqual(plan["schema_version"], 2)
+        self.assertEqual(plan["interface"]["signature_name"], "serving_default")
+        self.assertNotIn("kind", plan["calls"][0]["origin"])
+        self.assertNotIn("external", plan["callees"][0])
+        manifest = json.loads((output / "output-manifest.json").read_text())
+        self.assertTrue(manifest["communication"]["validated"])
+        self.assertFalse(manifest["deployable"])
+
+    def test_missing_signature_fails_before_output(self):
+        model_path = write_model(
+            self.directory, ACYCLIC_PIPELINE, name="unsigned.pb"
+        )
+        spec_path = self._write_default_spec(model_path)
+        output = self.directory / "out-unsigned"
+        result = self.run_cli(
+            model_path,
+            "--config",
+            str(spec_path),
+            "--output",
+            str(output),
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("requires serving_default or exactly one SignatureDef", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_removed_communication_option_is_rejected(self):
+        spec_path = self._write_default_spec()
+        output = self.directory / "out-old-option"
+        result = self.run_cli(
+            self.model_path,
+            "--config",
+            str(spec_path),
+            "--communication",
+            str(self.directory / "old-communication.json"),
+            "--output",
+            str(output),
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unrecognized arguments", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_config_success_verbose_logs(self):
+        spec_path = self._write_default_spec()
+        output = self.directory / "out-config-verbose"
+        result = self.run_cli(
+            self.model_path, "--config", str(spec_path), "--output", str(output), "-v"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[annc] info: reader.reader: read ", result.stderr)
+        self.assertIn("[annc] info: partition.partition: plan:", result.stderr)
+        self.assertIn(
+            "[annc] info: output.output: wrote connected SavedModels to ",
+            result.stderr,
+        )
+
+    def test_three_target_config_is_deferred_without_static_fallback(self):
+        from annc_partition.reader import SavedModelReader
+
+        nodes = [
+            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
+            {"name": "cpu/x", "op": "Identity", "inputs": ["input"],
+             "attrs": {"T": 1}},
+            {"name": "gpu/y", "op": "Identity", "inputs": ["cpu/x"],
+             "attrs": {"T": 1}},
+            {"name": "npu/z", "op": "Identity", "inputs": ["gpu/y"],
+             "attrs": {"T": 1}},
+        ]
+        model_path = write_inference_model(self.directory, nodes, name="three.pb")
+        model = SavedModelReader().read(model_path)
+        spec_path = self.directory / "three.json"
+        spec_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 5,
+                    "model": {"graph_sha256": model.sha256, "tags": ["serve"]},
+                    "partition": {
+                        "targets": [
+                            {"id": "cpu", "units": [
+                                {"kind": "scope", "id": "cpu"}
+                            ]},
+                            {"id": "gpu", "units": [
+                                {"kind": "scope", "id": "gpu"}
+                            ]},
+                            {"id": "npu", "units": [
+                                {"kind": "scope", "id": "npu"}
+                            ]},
+                        ],
+                        "host": "cpu",
+                        "unassigned": "cpu",
+                    },
+                }
+            )
+        )
+        output = self.directory / "out-three"
+        result = self.run_cli(
+            model_path, "--config", str(spec_path), "--output", str(output)
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("supports exactly two targets", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_debug_level_adds_module_details(self):
+        output = self.directory / "out-debug"
+        spec_path = self._write_default_spec()
+        result = self.run_cli(
+            self.model_path, "--config", str(spec_path), "--output", str(output), "-vv"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for module in ("reader.reader", "partition.partition", "validate.validator", "output.output"):
+            self.assertIn(f"[annc] debug: {module}:", result.stderr)
+        self.assertTrue(
+            all(
+                line.startswith("[annc] ")
+                for line in result.stderr.splitlines()
+                if line
+            )
+        )
+
+    def test_legacy_remote_spec_is_rejected(self):
+        spec_path = self._write_default_spec()
+        payload = json.loads(spec_path.read_text())
+        payload["partition"]["remote"] = ["device/compute"]
+        spec_path.write_text(json.dumps(payload))
+        output = self.directory / "out-remote"
+        result = self.run_cli(
+            self.model_path,
+            "--config",
+            str(spec_path),
+            "--output",
+            str(output),
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unknown partition fields", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_existing_non_empty_output_refuses(self):
+        output = self.directory / "out-full"
+        output.mkdir()
+        (output / "keep.txt").write_text("keep")
+        spec_path = self._write_default_spec()
+        result = self.run_cli(
+            self.model_path, "--config", str(spec_path), "--output", str(output)
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("non-empty", result.stderr)
+
+    def test_invalid_candidate_reports_validation_errors(self):
+        from annc_partition.reader import SavedModelReader
+
+        nodes = [
+            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
+            {"name": "cpu/a1", "op": "Identity", "inputs": ["input"],
+             "attrs": {"T": 1}},
+            {"name": "cpu/a2", "op": "AddV2", "inputs": ["cpu/a1", "gpu/b2"],
+             "attrs": {"T": 1}},
+            {"name": "gpu/b1", "op": "Identity", "inputs": ["cpu/a1"],
+             "attrs": {"T": 1}},
+            {"name": "gpu/b2", "op": "Identity", "inputs": ["gpu/b1"],
+             "attrs": {"T": 1}},
+        ]
+        cyclic = write_inference_model(self.directory, nodes, name="cycle.pb")
+        model = SavedModelReader().read(cyclic)
+        spec_path = self.directory / "cycle-spec.json"
+        spec_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 5,
+                    "model": {"graph_sha256": model.sha256},
+                    "partition": {
+                        "targets": [
+                            {"id": "cpu", "units": []},
+                            {"id": "gpu", "units": [
+                                {"kind": "scope", "id": "gpu"}
+                            ]},
+                        ],
+                        "host": "cpu",
+                        "unassigned": "cpu",
+                    },
+                }
+            )
+        )
+        result = self.run_cli(
+            cyclic, "--config", str(spec_path), "-o", str(self.directory / "cycle-out"), "-v"
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("[annc] error: main:", result.stderr)
+        self.assertIn("quotient_cycle", result.stderr)
+        self.assertIn("[annc] info: main: {", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,61 @@
+// Versioned wire protocol for one remote invocation region.
+//
+// List position is the authoritative argument order; names are diagnostic and
+// must match the communication plan. TensorProto keeps the runtime dtype and
+// shape; static plan shapes are not rewritten by runtime values.
+
+syntax = "proto3";
+
+package annc.remote.v1;
+
+import "tensorflow/core/framework/tensor.proto";
+
+message InputTensor {
+  string name = 1;
+  tensorflow.TensorProto tensor = 2;
+}
+
+message OutputTensor {
+  string name = 1;
+  tensorflow.TensorProto tensor = 2;
+}
+
+message GetCapabilitiesRequest {
+  uint32 protocol_version = 1;
+  string communication_plan_sha256 = 2;
+}
+
+message GetCapabilitiesResponse {
+  uint32 protocol_version = 1;
+  string communication_plan_sha256 = 2;
+  string model_sha256 = 3;
+  repeated string call_ids = 4;
+  repeated string dtypes = 5;
+  bool supports_unknown_shape = 6;
+  bool supports_cancel = 7;
+  uint64 max_message_bytes = 8;
+  bool real_remote = 9;
+}
+
+message InvokeRequest {
+  uint32 protocol_version = 1;
+  string communication_plan_sha256 = 2;
+  string call_id = 3;
+  string request_id = 4;
+  int64 deadline_unix_nanos = 5;
+  repeated InputTensor inputs = 6;
+}
+
+message InvokeResponse {
+  uint32 protocol_version = 1;
+  string communication_plan_sha256 = 2;
+  string call_id = 3;
+  string request_id = 4;
+  repeated OutputTensor outputs = 5;
+}
+
+service RemoteExecution {
+  rpc GetCapabilities(GetCapabilitiesRequest)
+      returns (GetCapabilitiesResponse);
+  rpc Invoke(InvokeRequest) returns (InvokeResponse);
+}

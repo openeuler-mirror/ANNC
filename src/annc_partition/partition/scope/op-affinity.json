@@ -1,0 +1,4 @@
+{
+  "cpu": ["GatherV2", "ResourceGather", "LookupTableFindV2"],
+  "gpu": ["MatMul", "BatchMatMulV2", "Conv2D"]
+}

@@ -1,0 +1,38 @@
+{
+  "schema_version": 5,
+  "model": {
+    "graph_sha256": "b1169e99a834b937feb91e438212acee88305da187224168558c36fa058c43b6",
+    "tags": ["serve"]
+  },
+  "partition": {
+    "targets": [
+      {
+        "id": "cpu",
+        "units": [
+          {"kind": "scope", "id": "input_layer"}
+        ]
+      },
+      {
+        "id": "gpu",
+        "units": [
+          {"kind": "scope", "id": "mlp_bot_layer"},
+          {"kind": "scope", "id": "concat"},
+          {"kind": "scope", "id": "mlp_top_layer"},
+          {"kind": "scope", "id": "logits"}
+        ]
+      }
+    ],
+    "host": "cpu",
+    "unassigned": "cpu"
+  },
+  "infrastructure": {
+    "init_collections": [
+      "saved_model_main_op"
+    ]
+  },
+  "origin": {
+    "kind": "manual",
+    "id": "dlrm-mlp-gpu",
+    "note": "DLRM sample: embedding lookups stay on CPU, dense MLP on GPU; the 26 root-level compute nodes are filled to CPU; variable init/save nodes are shared infrastructure retained on both sides"
+  }
+}

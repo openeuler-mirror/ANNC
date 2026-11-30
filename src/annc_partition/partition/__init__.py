@@ -1,0 +1,51 @@
+"""Partition design block (pipeline step 3): spec, resolution, heuristics."""
+
+from annc_partition.partition.partition import (
+    BUILTIN_HEURISTICS,
+    BoundaryEdge,
+    CutCandidate,
+    GraphPartitioner,
+    Heuristic,
+    HeuristicResult,
+    PartitionPlan,
+    PartitionSpecResolver,
+    ResolvedCandidate,
+    ScopeHeuristic,
+    SideAssignment,
+    StaticMetrics,
+    ValidatedPlan,
+)
+from annc_partition.partition.spec import (
+    ExplicitInterfaceSpec,
+    ExplicitTensorSpec,
+    PartitionSpec,
+    PartitionUnitSpec,
+    TargetSpec,
+    load_partition_spec,
+    spec_from_payload,
+    spec_sha256,
+)
+
+__all__ = [
+    "BUILTIN_HEURISTICS",
+    "BoundaryEdge",
+    "CutCandidate",
+    "ExplicitInterfaceSpec",
+    "ExplicitTensorSpec",
+    "GraphPartitioner",
+    "Heuristic",
+    "HeuristicResult",
+    "PartitionPlan",
+    "PartitionSpec",
+    "PartitionSpecResolver",
+    "PartitionUnitSpec",
+    "ResolvedCandidate",
+    "ScopeHeuristic",
+    "SideAssignment",
+    "StaticMetrics",
+    "TargetSpec",
+    "ValidatedPlan",
+    "load_partition_spec",
+    "spec_from_payload",
+    "spec_sha256",
+]
