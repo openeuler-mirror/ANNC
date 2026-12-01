@@ -234,7 +234,7 @@ while [[ $# -gt 0 ]]; do
       echo "                                annc-stablehlo-sink, annc-tf-pipeline-v2; default OFF;"
       echo "                                requires the LLVM/MLIR 20.1.8 toolchain,"
       echo "                                third_party/stablehlo (v1.9.7) and the"
-      echo "                                TensorFlow frontend (--enable-tf)"
+      echo "                                TensorFlow frontend with its addon (--enable-tf)"
       echo "  --disable-tf2atir-v2          Disable the TF stablehlo V2 route (default)"
       echo "  --dry-run                     Print the resolved framework switches and exit"
       echo "                                (no configure/build; useful for CI checks)"
@@ -317,12 +317,6 @@ if [ "${ENABLE_ONNX_STABLEHLO}" == "ON" ] && [ "${ENABLE_ONNX}" != "ON" ]; then
   echo "ERROR: --enable-onnx-stablehlo requires the ONNX frontend." >&2
   exit 1
 fi
-if [ "${ENABLE_TF2ATIR_V2}" = "ON" ] && [ "${ENABLE_TENSORFLOW}" != "ON" ]; then
-  echo "ERROR: --enable-tf2atir-v2 requires the TensorFlow frontend/addon:" >&2
-  echo "ERROR: annc-converter-v2 reads ANNC_TENSORFLOW_CXX11_ABI from that" >&2
-  echo "ERROR: subtree, so configure fails without it." >&2
-  exit 1
-fi
 
 # The ORT EP always uses the MLAS-backed kernel path: enabling the EP enables
 # the kernel MLAS backend automatically.  TF-only builds keep it off.
@@ -334,6 +328,18 @@ fi
 # set explicitly; --disable-tensorflow already forces it off.
 if [ -z "${ENABLE_TENSORFLOW_ADDON}" ]; then
   ENABLE_TENSORFLOW_ADDON="${ENABLE_TENSORFLOW}"
+fi
+
+# The V2 route takes the TensorFlow ABI and headers from the addon subtree
+# (addons/tensorflow owns the TensorFlow lookup); without it nothing detects
+# the ABI and configure fails.
+if [ "${ENABLE_TF2ATIR_V2}" = "ON" ] &&
+   { [ "${ENABLE_TENSORFLOW}" != "ON" ] || [ "${ENABLE_TENSORFLOW_ADDON}" != "ON" ]; }; then
+  echo "ERROR: --enable-tf2atir-v2 requires the TensorFlow frontend and addon:" >&2
+  echo "ERROR: that subtree owns the TensorFlow lookup, and annc-converter-v2" >&2
+  echo "ERROR: takes ANNC_TENSORFLOW_CXX11_ABI and the headers from it, so" >&2
+  echo "ERROR: configure fails without it." >&2
+  exit 1
 fi
 
 if [ "${DRY_RUN}" == "YES" ]; then

@@ -8,8 +8,9 @@
 #       的最强验收
 #   B1. kill-switch：ANNC_NO_STRING_UNWRAP=1 保留失败三明治的 i8 形态（A/B）
 #
-# 前置：ANNC_ENABLE_TF_TRANSFORM=ON 构建的 build/bin/pb2stablehlo；缺则整
-# 文件 skip。失败站点选 StridedSlice（实测本轮 odml 无其 pattern，数值域同
+# Prerequisite: pb2stablehlo built with ANNC_ENABLE_TF2ATIR_V2=ON; the whole file
+# skips otherwise.
+# 失败站点选 StridedSlice（实测本轮 odml 无其 pattern，数值域同
 # 样缺失——legalize_tf.cc:3671 要求输入输出全静态，动态行宽下不满足）。
 import os
 import subprocess
@@ -20,11 +21,12 @@ import pytest
 tf = pytest.importorskip("tensorflow")
 
 REPO = Path(__file__).resolve().parents[3]
-EXE = REPO / "build" / "bin" / "pb2stablehlo"
+BUILD = Path(os.environ.get("ANNC_BUILD_DIR", REPO / "build")).resolve()
+EXE = BUILD / "bin" / "pb2stablehlo"
 
 pytestmark = pytest.mark.skipif(
-    not EXE.exists(),
-    reason="pb2stablehlo 未构建（需 ANNC_ENABLE_TF_TRANSFORM=ON 的构建目录）",
+    not EXE.is_file(),
+    reason="pb2stablehlo is not built (requires ANNC_ENABLE_TF2ATIR_V2=ON)",
 )
 
 ENC = 'call_target_name = "annc.encodeString"'

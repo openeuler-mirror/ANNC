@@ -14,7 +14,7 @@ import platform
 import re
 import sys
 
-from e2e_utils import ROOT, _require, _run
+from e2e_utils import GEMM_PACKAGE, ROOT, _require, _run
 
 TF1_RUNTIME_LIBRARIES = (
     "libtensorflow_framework.so.1",
@@ -81,7 +81,11 @@ def run_pipeline(spec, make_graph, case, tmp_path):
             build / "_deps/llvm-build/lib",
             Path(kernel_lib),
         ],
-        "LIBRARY_PATH": [Path(kernel_lib), build / "_deps/llvm-build/lib"],
+        "LIBRARY_PATH": [
+            Path(kernel_lib),
+            GEMM_PACKAGE,
+            build / "_deps/llvm-build/lib",
+        ],
     }.items():
         env[variable] = os.pathsep.join(
             [

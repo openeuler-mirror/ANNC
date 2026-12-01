@@ -14,11 +14,12 @@ import pytest
 tf = pytest.importorskip("tensorflow")
 
 REPO = Path(__file__).resolve().parents[3]
-EXE = REPO / "build" / "bin" / "pb2stablehlo"
+BUILD = Path(os.environ.get("ANNC_BUILD_DIR", REPO / "build")).resolve()
+EXE = BUILD / "bin" / "pb2stablehlo"
 
 pytestmark = pytest.mark.skipif(
-    not EXE.exists(),
-    reason="pb2stablehlo 未构建（需 ANNC_ENABLE_TF_TRANSFORM=ON 的构建目录）",
+    not EXE.is_file(),
+    reason="pb2stablehlo is not built (requires ANNC_ENABLE_TF2ATIR_V2=ON)",
 )
 
 SS_RESIDUE = 'call_target_name = "tf.StridedSlice"'

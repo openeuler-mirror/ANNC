@@ -8,8 +8,8 @@
 #   F. 运行时 string 无宽度契约 -> 不包装回 residue（能力门）
 #   F2. 零声明动态行宽：feeder string 无需任何参数即可包装
 #
-# 前置：ANNC_ENABLE_TF_TRANSFORM=ON 构建的 build/bin/pb2stablehlo 与可导入的
-# pip TensorFlow；缺则整文件 skip。
+# Prerequisite: pb2stablehlo built with ANNC_ENABLE_TF2ATIR_V2=ON and an
+# importable pip TensorFlow; the whole file skips otherwise.
 import os
 import subprocess
 from pathlib import Path
@@ -19,11 +19,12 @@ import pytest
 tf = pytest.importorskip("tensorflow")
 
 REPO = Path(__file__).resolve().parents[3]
-EXE = REPO / "build" / "bin" / "pb2stablehlo"
+BUILD = Path(os.environ.get("ANNC_BUILD_DIR", REPO / "build")).resolve()
+EXE = BUILD / "bin" / "pb2stablehlo"
 
 pytestmark = pytest.mark.skipif(
-    not EXE.exists(),
-    reason="pb2stablehlo 未构建（需 ANNC_ENABLE_TF_TRANSFORM=ON 的构建目录）",
+    not EXE.is_file(),
+    reason="pb2stablehlo is not built (requires ANNC_ENABLE_TF2ATIR_V2=ON)",
 )
 
 ENC = 'call_target_name = "annc.encodeString"'

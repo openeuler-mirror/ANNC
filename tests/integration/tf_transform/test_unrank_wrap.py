@@ -6,8 +6,9 @@
 #   D. 已 ranked 实例零扰动：无 annc.getDim/setDim
 #   E. 逐元素二元 + 标量：广播标量走 [1] 序列视图
 #
-# 前置：ANNC_ENABLE_TF_TRANSFORM=ON 构建的 build/bin/pb2stablehlo；缺则整文件
-# skip。未注册算子以手工 GraphDef 构造（复现 cvr/adx 的 KP 边界形态——无形状
+# Prerequisite: pb2stablehlo built with ANNC_ENABLE_TF2ATIR_V2=ON; the whole file
+# skips otherwise.
+# 未注册算子以手工 GraphDef 构造（复现 cvr/adx 的 KP 边界形态——无形状
 # 函数 → 导入后 unranked）。
 import os
 import subprocess
@@ -20,11 +21,12 @@ from tensorflow.core.framework import graph_pb2
 from tensorflow.core.framework import types_pb2
 
 REPO = Path(__file__).resolve().parents[3]
-EXE = REPO / "build" / "bin" / "pb2stablehlo"
+BUILD = Path(os.environ.get("ANNC_BUILD_DIR", REPO / "build")).resolve()
+EXE = BUILD / "bin" / "pb2stablehlo"
 
 pytestmark = pytest.mark.skipif(
-    not EXE.exists(),
-    reason="pb2stablehlo 未构建（需 ANNC_ENABLE_TF_TRANSFORM=ON 的构建目录）",
+    not EXE.is_file(),
+    reason="pb2stablehlo is not built (requires ANNC_ENABLE_TF2ATIR_V2=ON)",
 )
 
 GETDIM = 'call_target_name = "annc.getDim"'  # tf.residue 载体属性形态

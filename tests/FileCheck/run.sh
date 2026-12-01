@@ -9,23 +9,26 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-ANNCOPT="${ANNCOPT:-$REPO_ROOT/build/bin/annc-opt}"
-ANNASM="${ANNASM:-$REPO_ROOT/build/bin/annc-asm}"
-ANNCFUSIONMETADATA="${ANNCFUSIONMETADATA:-$REPO_ROOT/build/bin/annc-fusion-metadata}"
+# The build directory under test. ANNC_BUILD_DIR selects another one, the
+# same variable the pytest suites read.
+BUILD_DIR="${ANNC_BUILD_DIR:-$REPO_ROOT/build}"
+ANNCOPT="${ANNCOPT:-$BUILD_DIR/bin/annc-opt}"
+ANNASM="${ANNASM:-$BUILD_DIR/bin/annc-asm}"
+ANNCFUSIONMETADATA="${ANNCFUSIONMETADATA:-$BUILD_DIR/bin/annc-fusion-metadata}"
 # v2-route tool: only exists in ANNC_ENABLE_TF2ATIR_V2=ON builds; tests
 # referencing it are skipped (not failed) when the binary is absent.
-ANNCTF2ATIRV2="${ANNCTF2ATIRV2:-$REPO_ROOT/build/bin/annc-stablehlo-sink}"
-ANNCEPILOGUEKERNELCOMPILE="${ANNCEPILOGUEKERNELCOMPILE:-${ANNCGEMMKERNELCOMPILE:-$REPO_ROOT/build/bin/annc-gemm-epilogue-kernel-compile}}"
-ANNCDRIVER="${ANNCDRIVER:-$REPO_ROOT/build/bin/annc}"
+ANNCTF2ATIRV2="${ANNCTF2ATIRV2:-$BUILD_DIR/bin/annc-stablehlo-sink}"
+ANNCEPILOGUEKERNELCOMPILE="${ANNCEPILOGUEKERNELCOMPILE:-${ANNCGEMMKERNELCOMPILE:-$BUILD_DIR/bin/annc-gemm-epilogue-kernel-compile}}"
+ANNCDRIVER="${ANNCDRIVER:-$BUILD_DIR/bin/annc}"
 
 # LLVM 20 tools: ANNC_LLVM_BIN (if exported) wins; otherwise use the toolchain
 # directory recorded by CMake at configure time. Never fall back to a bare
 # mlir-opt/FileCheck on PATH, which may belong to a different LLVM version.
-if [ -z "${ANNC_LLVM_BIN:-}" ] && [ -r "$REPO_ROOT/build/annc_llvm_bin.txt" ]; then
-    ANNC_LLVM_BIN="$(cat "$REPO_ROOT/build/annc_llvm_bin.txt")"
+if [ -z "${ANNC_LLVM_BIN:-}" ] && [ -r "$BUILD_DIR/annc_llvm_bin.txt" ]; then
+    ANNC_LLVM_BIN="$(cat "$BUILD_DIR/annc_llvm_bin.txt")"
 fi
 if [ -z "${ANNC_LLVM_BIN:-}" ]; then
-    echo "ERROR: ANNC_LLVM_BIN is not set and $REPO_ROOT/build/annc_llvm_bin.txt is missing." >&2
+    echo "ERROR: ANNC_LLVM_BIN is not set and $BUILD_DIR/annc_llvm_bin.txt is missing." >&2
     echo "       Configure the build (writes the file) or export ANNC_LLVM_BIN=<llvm-20-bin>." >&2
     exit 1
 fi
@@ -42,8 +45,8 @@ FILTER='grep -vE "^\[[Aa][Nn][Nn][Cc][ :]"'
 # may be unavailable in partial builds, so use the build configuration rather
 # than its presence as the route selector.
 ANNC_V2_BUILD=0
-if [ -r "$REPO_ROOT/build/CMakeCache.txt" ] &&
-   grep -q '^ANNC_ENABLE_TF2ATIR_V2:BOOL=ON$' "$REPO_ROOT/build/CMakeCache.txt"; then
+if [ -r "$BUILD_DIR/CMakeCache.txt" ] &&
+   grep -q '^ANNC_ENABLE_TF2ATIR_V2:BOOL=ON$' "$BUILD_DIR/CMakeCache.txt"; then
     ANNC_V2_BUILD=1
 elif [ -x "$ANNCTF2ATIRV2" ]; then
     ANNC_V2_BUILD=1
@@ -86,6 +89,13 @@ for f in $FILES; do
     # These fixtures specifically cover the legacy AArch64 route.
     if grep -q '^// REQUIRES: legacy-aarch64-pipeline$' "$f" &&
        [ "$ANNC_LEGACY_AARCH64_PIPELINE" -eq 0 ]; then
+        echo SKIP
+        continue
+    fi
+
+    # V2 fusion cases need -atir-op-fusion-v2, which only V2 builds register.
+    if [ "$ANNC_V2_BUILD" -eq 0 ] &&
+       grep -q -e '-atir-op-fusion-v2' <<<"${runs[*]}"; then
         echo SKIP
         continue
     fi

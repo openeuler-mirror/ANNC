@@ -8,6 +8,9 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[3]
+# annc links -lannc_gemm_microkernels from the GEMM-ASM package; only the
+# install tree mirrors it under <kernel-lib>/annc-gemm-kernels.
+GEMM_PACKAGE = ROOT / "third_party" / "annc-gemm-kernels"
 
 
 def _require(condition, reason):
