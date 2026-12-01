@@ -24,6 +24,7 @@ from annc_partition.partition.spec import PartitionSpec
 from annc_partition.reader.graph import (
     GraphView,
     OpClassifier,
+    colocation_groups,
     producer_map,
     shared_infrastructure_nodes,
     signature_live_nodes,
@@ -52,6 +53,10 @@ def prune_dead_nodes(
     """
     view = GraphView.from_graph_def(model.graph_def, label=model.path)
     producers = producer_map(view)
+    for anchor, members in colocation_groups(model.graph_def):
+        if anchor in view.nodes:
+            for member in members:
+                producers.setdefault(member, set()).add(anchor)
     if spec is not None and spec.interface is not None:
         if resolved_interface is None:
             raise PartitionResolveError(
@@ -86,9 +91,9 @@ def prune_dead_nodes(
     )
     metadata_roots = _variable_metadata_roots(model.meta_graph, view.nodes)
     retain = set(live) | set(infrastructure) | set(metadata_roots)
-    # A serialized VariableDef may live outside the public signature closure;
-    # retain its producer closure so pruning cannot leave dangling references.
-    stack = list(metadata_roots)
+    # Close all retained roots over producers and colocation references so
+    # metadata and placement constraints cannot reference a removed node.
+    stack = list(retain)
     while stack:
         name = stack.pop()
         for source in producers.get(name, ()):
@@ -185,7 +190,8 @@ def _filter_collections(meta: Any, retain: frozenset[str]) -> tuple[str, ...]:
         kind = collection.WhichOneof("kind")
         if kind == "node_list":
             nodes = [
-                name for name in collection.node_list.value if name in retain
+                name for name in collection.node_list.value
+                if name.lstrip("^").rsplit(":", 1)[0] in retain
             ]
             del collection.node_list.value[:]
             collection.node_list.value.extend(nodes)
