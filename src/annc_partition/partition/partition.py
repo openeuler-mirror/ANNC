@@ -716,22 +716,23 @@ class GraphPartitioner:
             raise PartitionSpecError(
                 "exactly one of config_path or heuristic must be provided"
             )
+        pruned_model, pruned_nodes = model, ()
+        if config_path is None and prune_dead:
+            pruned_model, pruned_nodes = prune_dead_nodes(model)
         spec = (
             load_partition_spec(config_path)
             if config_path is not None
-            else self._heuristic(heuristic).propose(model)
+            else self._heuristic(heuristic).propose(pruned_model)
         )
         resolved_interface = (
-            resolve_explicit_interface(model, spec.interface)
+            resolve_explicit_interface(pruned_model, spec.interface)
             if spec.interface is not None
             else None
         )
-        if prune_dead:
+        if prune_dead and config_path is not None:
             pruned_model, pruned_nodes = prune_dead_nodes(
                 model, spec, resolved_interface=resolved_interface
             )
-        else:
-            pruned_model, pruned_nodes = model, ()
         resolver = PartitionSpecResolver(pruned_model)
         candidate = resolver.resolve(spec)
         side_summary = ",".join(
@@ -791,7 +792,10 @@ class GraphPartitioner:
         results: list[HeuristicResult] = []
         for heuristic in heuristics:
             try:
-                spec = heuristic.propose(model)
+                pruned_model, pruned_nodes = (
+                    prune_dead_nodes(model) if prune_dead else (model, ())
+                )
+                spec = heuristic.propose(pruned_model)
             except (PartitionSpecError, PartitionResolveError) as exc:
                 results.append(
                     HeuristicResult(
@@ -806,16 +810,10 @@ class GraphPartitioner:
                 continue
             try:
                 resolved_interface = (
-                    resolve_explicit_interface(model, spec.interface)
+                    resolve_explicit_interface(pruned_model, spec.interface)
                     if spec.interface is not None
                     else None
                 )
-                if prune_dead:
-                    pruned_model, pruned_nodes = prune_dead_nodes(
-                        model, spec, resolved_interface=resolved_interface
-                    )
-                else:
-                    pruned_model, pruned_nodes = model, ()
                 resolver = PartitionSpecResolver(pruned_model)
                 candidate = resolver.resolve(spec)
             except (PartitionSpecError, PartitionResolveError) as exc:

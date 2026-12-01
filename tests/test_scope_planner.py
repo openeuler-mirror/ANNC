@@ -211,6 +211,32 @@ class ScopePlannerTests(unittest.TestCase):
         self.assertIn('layers/project', plan.candidate.side_nodes(plan.candidate.host))
         self.assertEqual(len(plan.candidate.sides), 2)
 
+    def test_pruning_precedes_automatic_partitioning(self):
+        model = SavedModelReader().read(write_model(self.path, [
+            {'name': 'input', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            {'name': 'category', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            node('features/numeric', 'Identity', 'input'),
+            node('features/lookup', 'GatherV2', 'category'),
+            node('layers/project', 'MatMul', 'features/numeric'),
+            node('layers/out', 'MatMul', 'layers/project', 'features/lookup'),
+            {'name': 'state/mean', 'op': 'VariableV2', 'attrs': {'dtype': 1}},
+            node('training/update', 'AssignSub', 'state/mean', 'layers/project'),
+        ], signature={'inputs': {'x': ('input:0', 1)},
+                      'outputs': {'y': ('layers/out:0', 1)}}))
+        original = Path(model.path).read_bytes()
+        partitioner = GraphPartitioner()
+        heuristic = ScopeHeuristic(hardware=hardware())
+        plan = partitioner.plan(model, heuristic=heuristic, prune_dead=True)
+        result, = partitioner.evaluate(model, heuristics=[heuristic], prune_dead=True)
+        self.assertIsNone(result.error)
+        for candidate_plan in (plan, result.plan):
+            self.assertEqual(candidate_plan.pruned_nodes, ('training/update',))
+            self.assertIn('input', candidate_plan.candidate.side_nodes(
+                candidate_plan.candidate.host))
+            self.assertEqual(candidate_plan.candidate.shared_infrastructure_nodes,
+                             ('state/mean',))
+        self.assertEqual(Path(model.path).read_bytes(), original)
+
     def test_atomic_boundaries_and_selector_collision(self):
         for op, edge in (('Identity', '^a/y'), ('LookupTableFindV2', 'a/y'),
                          ('UserDefinedKernel', 'a/y'), ('Switch', 'a/y')):

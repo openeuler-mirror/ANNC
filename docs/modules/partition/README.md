@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-11-30
+updated: 2026-12-01
 tags: [module, partition]
 related:
   - ../README.md
@@ -59,9 +59,11 @@ related:
 
 `config_path` 与 `heuristic` 恰好提供一个。CLI 固定使用 `prune_dead=True`；库调用方可以解析未剪枝候选用于静态分析。
 
+启用剪枝时，自动入口先剪枝，再在同一副本上生成 spec 与解析归属；配置入口先读取 spec 与显式接口，再剪枝并解析归属。
+
 ### 3.3 推理活性剪枝
 
-`prune_dead_nodes(model, spec, resolved_interface=...)` 的处理顺序：
+`prune_dead_nodes(model, spec=None, resolved_interface=...)` 的处理顺序；省略 spec 时使用签名与默认初始化 collections：
 
 1. 构造 `GraphView`，建立生产者索引。
 2. 按显式接口或 SignatureDef 计算活性闭包；无可用签名时返回原模型。

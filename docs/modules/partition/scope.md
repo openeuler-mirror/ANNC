@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-11-30
+updated: 2026-12-01
 tags: [module, partition, scope]
 related:
   - README.md
@@ -45,6 +45,8 @@ annc-partition model/saved_model.pb -c out/auto/partition-spec.json -o out/repla
 ```
 
 库入口为 `ScopeHeuristic(hardware=..., op_affinity=...).propose(model)`，返回 PartitionSpec；`ScopeHeuristic("scope/name")` 保留显式 scope 模式。硬件与偏好参数只配合自动入口使用。
+
+CLI 先在模型副本上剪枝，再对该副本自动分区；通过 `GraphPartitioner` 调用并设置 `prune_dead=True` 时也遵循此顺序，原模型文件不变。直接调用 `propose(model)` 时，由调用方提供待分区的模型。
 
 `-g scope` 生成的 spec 不包含 `model.interface`；零签名模型需先用人工 v5 配置声明显式接口，再进入解析、校验与通信管线。
 

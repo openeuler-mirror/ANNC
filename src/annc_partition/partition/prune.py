@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 def prune_dead_nodes(
     model: SavedModelFile,
-    spec: PartitionSpec,
+    spec: PartitionSpec | None = None,
     *,
     resolved_interface: Any = None,
 ) -> tuple[SavedModelFile, tuple[str, ...]]:
@@ -46,13 +46,15 @@ def prune_dead_nodes(
     existing SignatureDef path applies and is skipped when no usable signature
     exists. Callers must use the returned model for partitioning,
     communication and output; the original object is never mutated.
+    Without a spec, use signatures and default init collections so automatic
+    partitioning can run on the pruned model before generating its spec.
     """
     view = GraphView.from_graph_def(model.graph_def, label=model.path)
     producers: dict[str, set[str]] = {}
     for edge in view.edges:
         if edge.source in view.nodes:
             producers.setdefault(edge.target, set()).add(edge.source)
-    if spec.interface is not None:
+    if spec is not None and spec.interface is not None:
         if resolved_interface is None:
             raise PartitionResolveError(
                 "model.interface requires a resolved explicit interface before "
@@ -81,7 +83,7 @@ def prune_dead_nodes(
     infrastructure = shared_infrastructure_nodes(
         view,
         model.meta_graph,
-        spec.init_collections(),
+        spec.init_collections() if spec is not None else None,
         live_nodes=live,
     )
     metadata_roots = _variable_metadata_roots(model.meta_graph, view.nodes)
@@ -113,7 +115,7 @@ def prune_dead_nodes(
     )
     source = (
         "the resolved public interface"
-        if spec.interface is not None
+        if spec is not None and spec.interface is not None
         else "SignatureDef outputs"
     )
     logger.info(
