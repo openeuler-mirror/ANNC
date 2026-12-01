@@ -143,7 +143,7 @@ ANNC 安装会将整包复制到 `<prefix>/<libdir>/annc-gemm-kernels/`，
 
 | 用途 | 构建命令 | 安装内容 |
 | --- | --- | --- |
-| 只转换或编译模型 | `./build.sh --disable-tensorflow-addon` | 公共编译工具、TensorFlow 和 ONNX 前端 |
+| 只转换或编译模型 | `./build.sh` | 公共编译工具、TensorFlow 和 ONNX 前端 |
 | 在 TensorFlow 1.15 或 2.20 中推理 | `./build.sh --enable-tf` | 公共编译工具、TensorFlow 前端，以及与当前 TensorFlow 版本匹配的图优化器和融合算子插件 |
 | 在 ONNX Runtime 1.26.0 中推理 | `./build.sh --enable-ort` | 公共编译工具、ONNX 前端和 ONNX Runtime 执行插件 |
 | 同时接入 TensorFlow 和 ONNX Runtime | `./build.sh --all` | 公共编译工具、两种前端、当前 TensorFlow 版本的插件和 ONNX Runtime 执行插件 |

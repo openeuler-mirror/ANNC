@@ -58,7 +58,7 @@ expect "ANNC_ENABLE_ONNXRUNTIME_EP=ON" --all
 # Legacy default: TF + ONNX frontend, ORT EP off.
 expect "Framework selection: legacy"
 expect "ANNC_ENABLE_TENSORFLOW=ON"
-expect "ANNC_ENABLE_TENSORFLOW_ADDON=ON"
+expect "ANNC_ENABLE_TENSORFLOW_ADDON=OFF"
 expect "ANNC_ENABLE_ONNX=ON"
 expect "ANNC_ENABLE_ONNXRUNTIME_EP=OFF"
 

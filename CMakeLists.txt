@@ -17,12 +17,10 @@ option(ANNC_DEBUG "Build only ANNC-owned code with debug flags (-g3 -O0 -UNDEBUG
 
 # Framework frontends and their addons. A framework switch gates its frontend
 # tool, its proto preparation and its addon; an addon switch is only meaningful
-# while its framework switch is on. The defaults keep the historical build:
-# TensorFlow tools + addons and the ONNX frontend are built, nothing else is
-# required. build.sh mirrors these options (--disable-tensorflow,
+# while its framework switch is on. Both frontends are built by default.
+# build.sh mirrors these options (--disable-tensorflow,
 # --disable-tensorflow-addon, --disable-onnx).
 option(ANNC_ENABLE_TENSORFLOW "Build the TensorFlow frontend tools (annc-tf2atir, annc-converter, annc-tf-pipeline)" ON)
-option(ANNC_ENABLE_TENSORFLOW_ADDON "Build the TensorFlow addons (annc_optimizer, annc_fused_op); requires ANNC_ENABLE_TENSORFLOW" ${ANNC_ENABLE_TENSORFLOW})
 option(ANNC_ENABLE_ONNX "Build the ONNX frontend (annc-onnx2atir) and its protobuf sources" ON)
 
 # The ONNX Runtime EP plugin is opt-in: it is compiled against an external ORT
@@ -46,6 +44,12 @@ else()
   set(_annc_tf2atir_v2_default OFF)
 endif()
 option(ANNC_ENABLE_TF2ATIR_V2 "Build the TensorFlow stablehlo V2 route (sink layer and V2 tools)" ${_annc_tf2atir_v2_default})
+# V2 obtains its ABI and headers from the addon unless configured explicitly.
+set(_annc_tf_addon_default OFF)
+if(ANNC_ENABLE_TF2ATIR_V2 AND ANNC_ENABLE_TENSORFLOW)
+  set(_annc_tf_addon_default ON)
+endif()
+option(ANNC_ENABLE_TENSORFLOW_ADDON "Build the TensorFlow addons (annc_optimizer, annc_fused_op); requires ANNC_ENABLE_TENSORFLOW" ${_annc_tf_addon_default})
 option(ANNC_ENABLE_ONNXRUNTIME_STABLEHLO "Build the ONNX-to-StableHLO generation pipeline (addons/onnxruntime/stablehlo); does not change EP execution" OFF)
 option(ANNC_ENABLE_STABLEHLO_FRONTEND "Build the StableHLO/ATIR reader using the paired ONNX-MLIR StableHLO libraries" OFF)
 set(ANNC_ONNX_MLIR_SOURCE_DIR "" CACHE PATH

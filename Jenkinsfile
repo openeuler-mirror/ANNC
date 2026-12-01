@@ -17,7 +17,6 @@
 //    - 若报 "AccessDeniedException: /home/jenkins"，说明目录未创建或权限不对。
 //
 // 3. Agent 必须预装 Python 依赖
-//    - tensorflow==2.15.0（TF addon 开启时；默认开启）
 //    - pybind11==2.11.1、nanobind>=2.4,<3（仅在勾选 ENABLE_PYTHON 时需要；
 //      ANNC Python 绑定默认不构建）
 //    - 建议为 jenkins 用户配置国内 PyPI 镜像，否则 TensorFlow 等大包下载极慢：
@@ -29,11 +28,9 @@
 //        EOF
 //      （清华镜像实测返回 403，建议优先使用阿里云镜像）
 //    - 使用 jenkins 用户安装：
-//        sudo -u jenkins pip3 install -r requirements.txt
+//        sudo -u jenkins pip3 install -c requirements.txt pybind11 nanobind numpy pytest
 //    - 若 Deps Check 阶段报 "missing required python packages"，请按上述命令安装。
-//    - TensorFlow 只在构建 TF addon 时需要：勾选 DISABLE_TENSORFLOW 或
-//      DISABLE_TENSORFLOW_ADDON 参数后 Deps Check 不再要求 tensorflow；
-//      勾选 DISABLE_ONNX 则跳过 ONNX 前端的构建与安装校验。
+//    - 勾选 DISABLE_ONNX 则跳过 ONNX 前端的构建与安装校验。
 //
 // 4. 磁盘空间要求
 //    - LLVM/MLIR 20 使用系统 llvm-toolset-20 软件包，不再从源码编译
@@ -150,10 +147,7 @@ pipeline {
         // pytest 显式使用本次构建目录，避免测试脚本回退到其他 build 目录
         // （tests/integration/onnx2atir/test_onnx_frontend.py 等优先选择 build-v2/）。
         ANNC_BUILD_DIR = "${WORKSPACE}/build"
-        // 依赖预检与安装校验随框架开关条件化；默认三项均为 1（与改动前
-        // 的默认任务等价）。TensorFlow Python 包只在构建 TF addon 时需要。
         ANNC_TF_ENABLED = "${params.DISABLE_TENSORFLOW ? '0' : '1'}"
-        ANNC_TF_ADDON_ENABLED = "${params.DISABLE_TENSORFLOW || params.DISABLE_TENSORFLOW_ADDON ? '0' : '1'}"
         ANNC_ONNX_ENABLED = "${params.DISABLE_ONNX ? '0' : '1'}"
         ANNC_PYTHON_ENABLED = "${params.ENABLE_PYTHON ? '1' : '0'}"
     }
@@ -199,8 +193,6 @@ import sys
 required = []
 if os.environ.get('ANNC_PYTHON_ENABLED', '0') == '1':
     required.extend(['pybind11', 'nanobind'])
-if os.environ.get('ANNC_TF_ADDON_ENABLED', '1') == '1':
-    required.append('tensorflow')
 missing = []
 for mod in required:
     try:
@@ -225,7 +217,6 @@ PY
             steps {
                 script {
                     def cleanFlag = params.CLEAN_BUILD ? '--clean' : ''
-                    // 框架开关默认全开；--disable-tensorflow 已隐含关闭 addon。
                     def frameworkFlags = [
                         params.DISABLE_TENSORFLOW ? '--disable-tensorflow' : '',
                         (!params.DISABLE_TENSORFLOW && params.DISABLE_TENSORFLOW_ADDON) ? '--disable-tensorflow-addon' : '',
@@ -259,16 +250,10 @@ PY
                     test -f "${INSTALL_PREFIX}/bin/annc-asm"
                     test -f "${INSTALL_PREFIX}/bin/annc"
                     test -f "${INSTALL_PREFIX}/bin/annc-verify"
-                    # 前端与 addon 产物按本次构建的开关检查；默认（全开）时
-                    # 覆盖 TF 三工具、两个 addon 库与 ONNX 前端。
                     if [ "${ANNC_TF_ENABLED}" = "1" ]; then
                       test -f "${INSTALL_PREFIX}/bin/annc-tf-pipeline"
                       test -f "${INSTALL_PREFIX}/bin/annc-converter"
                       test -f "${INSTALL_PREFIX}/bin/annc-tf2atir"
-                    fi
-                    if [ "${ANNC_TF_ADDON_ENABLED}" = "1" ]; then
-                      test -f "${INSTALL_PREFIX}/lib/libannc_optimizer.so"
-                      test -f "${INSTALL_PREFIX}/lib/libannc_fused_op.so"
                     fi
                     if [ "${ANNC_ONNX_ENABLED}" = "1" ]; then
                       test -f "${INSTALL_PREFIX}/bin/annc-onnx2atir"
