@@ -1,0 +1,129 @@
+---
+title: 排障指南
+type: guide
+status: active
+owner: "@li-yancheng"
+created: 2026-11-30
+updated: 2026-11-30
+tags: [guide, troubleshooting]
+related:
+  - getting-started.md
+  - deployment.md
+  - ../modules/cli.md
+  - ../modules/validate.md
+---
+
+# 排障指南
+
+本指南按阶段汇总常见失败、诊断入口与处理方式。退出码 `2` 表示参数或阶段失败，诊断全部写 stderr；`-v` 附带完整校验报告，`-vv` 追加模块调试日志。
+
+## 1. 诊断入口
+
+```bash
+annc-partition model/saved_model.pb -c spec.json -o out -v
+```
+
+- 默认级别输出各模块 warning 与错误。
+- `-v` 输出阶段摘要，失败时附带 `validation-report.json` 的完整内容。
+- `-vv` 输出候选、区域、计划与写出细节。
+- 所有日志行以 `[annc]` 开头；stdout 只承载成功 NOTICE。
+
+## 2. 输入与模型
+
+| 诊断 | 原因 | 处理 |
+|---|---|---|
+| `file not found` | 模型路径不存在。 | 核对路径与挂载。 |
+| `not a SavedModel protobuf` | 文件不是 SavedModel。 | 使用导出的 `saved_model.pb`。 |
+| `no MetaGraphDef` | 输入为 GraphDef-only。 | 从完整 SavedModel 目录导出。 |
+| `multiple MetaGraphDefs; select one with tags` | 多 MetaGraph 且未声明 tags。 | 在 `model.tags` 显式给出 tags。 |
+| `no MetaGraphDef matches tags` | tags 与模型不一致。 | 用 `inspect` 或导出脚本确认 tags。 |
+| `TensorFlow 2.20 is required` | 环境缺少 TF。 | `pip install -e ".[tf]"`。 |
+
+## 3. 配置（PartitionSpec）
+
+| 诊断片段 | 处理 |
+|---|---|
+| `model.graph_sha256 does not match` | 用 `sha256sum saved_model.pb` 重算并更新配置。 |
+| `model.tags must be given` | 多 MetaGraph 模型需在 `model.tags` 显式给出去重后的 tag 集合。 |
+| `unknown partition fields ['remote']` | 删除已移除的 `partition.remote`。 |
+| `node ... references unknown` | 修正节点或 scope 名称。 |
+| `claimed by equally specific targets` | 用 `node` 单元或更深 scope 区分归属。 |
+| `compute node(s) are not covered` | 补充单元或把 `unassigned` 设为目标 id。 |
+| `target must match` / `is reserved` | 目标 id 使用小写字母开头，避开 `shared`、`remote`、`model`。 |
+| `partition.host ... must name a declared target` | `host` 取 `targets` 中的 id。 |
+| `supports exactly two targets` | 当前通信生成两个目标；多 callee 留待扩展。 |
+| `requires serving_default or exactly one SignatureDef` | 提供默认签名或唯一签名；零签名模型改用 `model.interface`。 |
+| `model.interface is only valid when ...` | 已有签名时删除 `model.interface`。 |
+| `public inputs must be placeholders` | 接口输入指向 Placeholder 或 PlaceholderWithDefault。 |
+| `declares ... but the graph observes` | 修正声明的 dtype 或 shape。 |
+
+字段定义与 v2→v5 迁移步骤见 [spec 模块](../modules/spec.md) §3.7–§3.8。
+
+## 4. 切分与独立校验
+
+`validation-report.json` 的 `errors` 按 `code` 排序。常见诊断码与处理：
+
+| 诊断码 | 处理 |
+|---|---|
+| `coverage` / `overlap` | 调整单元集合，让每个计算节点恰好归属一个目标。 |
+| `empty_side` | 为目标补充单元，或移除该目标。 |
+| `unresolved_input` | 核对节点名与端口引用。 |
+| `control_flow_cut` / `colocation_cut` | 把整个原子区域归入同一目标。 |
+| `quotient_cycle` | 调整归属，消除目标间真实有向环；host 前后处理链合法。 |
+| `boundary_edge_mismatch` | 重新生成候选；配置与模型版本需一致。 |
+| `resource_crossing` / `save_restore_crossing` | 把 resource 与 save/restore 结构保留在同一目标。 |
+| `custom_crossing` | 把自定义算子区域归入同一目标。 |
+| `boundary_dtype_unknown` | 补齐 dtype 证据，或调整边界位置。 |
+| `boundary_signature_unknown` | warning；确认未知 shape 是否影响部署契约。 |
+
+## 5. 通信与产物
+
+| 诊断 | 处理 |
+|---|---|
+| `target ... has no invocation region with both boundary inputs and observable outputs` | 检查非 host 区域是否同时产生可观测输出。 |
+| `consumes inputs but exposes no observable output` | 调整切分，使区域输出被 host 消费或成为公开输出。 |
+| `transfers dtype ... schema v1 supports` | 仅在边界传输受支持 dtype，或调整切分。 |
+| `control edge ... crosses the communication boundary` | 把控制边两端归入同一目标。 |
+| `communication requires serving_default or exactly one SignatureDef` | 与配置阶段的接口规则一致，补签名或显式接口。 |
+| `refuses to write into an existing non-empty directory` | 换用空目录或先清理目标目录。 |
+| `output directory must differ from the input model directory` | 输出目录指向独立路径。 |
+| `target id ... is not a safe output directory name` | 修正目标 id。 |
+
+通信诊断码的完整列表见 [communication 模块](../modules/communication/README.md) §3.6。
+
+## 6. 运行时
+
+| 诊断 | 处理 |
+|---|---|
+| `deployment config not found` | 核对 `--config` 路径与挂载。 |
+| `unknown deployment fields` / `has unknown fields` | 删除拼写错误或旧版本字段。 |
+| `schema_version must be 1` | 部署配置使用 schema v1。 |
+| `target must be a safe target id` | 目标 id 与切分产物一致。 |
+| `AnncRemoteCall library not found` | 构建算子库并挂载到 caller 容器。 |
+| `target ... is not a caller in the plan` | 部署配置的 `target` 改为 host caller。 |
+| `deployment calls must cover caller calls exactly` | 让 `calls` 集合与计划中的 caller call 集合一致。 |
+| `callee does not expose calls` | 重启 callee 到匹配计划与模型的版本。 |
+| `cannot load native symbols` | 检查 ABI、`LD_LIBRARY_PATH` 与 TensorFlow wheel 版本。 |
+| `FAILED_PRECONDITION` | 按消息区分：无 gRPC 构建在注册期返回 `built without the gRPC transport`；callee 在协议版本、计划哈希或 call id 不匹配、模型未加载时返回对应原因。 |
+| `dtype ... differs from contract` / `rank ... differs` | 核对输入数据与契约 dtype/shape。 |
+| `message ... exceeds` | 提高 `max_message_bytes` 或拆分请求。 |
+| gRPC `UNAVAILABLE` / `DEADLINE_EXCEEDED` | 核对 endpoint、网络策略与 `timeout_ms`。 |
+
+部署步骤与版本矩阵见 [部署指南](deployment.md)。
+
+## 7. 测试与覆盖率
+
+| 现象 | 处理 |
+|---|---|
+| 默认用例跳过 gRPC/DLRM | 按需设置 `ANNC_PARTITION_TEST_REMOTE=1`、`ANNC_PARTITION_TEST_DLRM`、`ANNC_PARTITION_OP_LIBRARY`。 |
+| `GLIBCXX` 版本缺失 | 清理 instrumentation 注入的 `LD_LIBRARY_PATH`，或先用 `coverage_report.py --no-subprocess` 定位。 |
+| 覆盖率低于阈值 | 查看 `tests/tools/coverage_report.py` 的逐模块表，优先补 callee、operator、transform。 |
+
+测试规则与基线见 [tests/AGENTS.md](../../tests/AGENTS.md)。
+
+## 8. 关联项
+
+- 命令行与日志契约：[cli 模块](../modules/cli.md)。
+- 校验诊断码：[validate 模块](../modules/validate.md)。
+- 通信能力限制：[communication 模块](../modules/communication/README.md)。
+- 部署配置字段：[runtime 模块](../modules/communication/runtime.md)。

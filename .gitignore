@@ -17,13 +17,8 @@ data/local/
 .env
 .env.*
 !.env.example
-docs/superpowers/*
-!docs/superpowers/specs/
-docs/superpowers/specs/*
-!docs/superpowers/specs/2026-11-19-multi-target-partition-spec-design.md
-!docs/superpowers/specs/2026-11-21-communication-module-design.md
-!docs/superpowers/specs/2026-11-26-communication-main-integration-design.md
-!docs/superpowers/specs/2026-11-27-explicit-model-interface-design.md
+.superpowers/
+docs/superpowers/
 .vscode/launch.json
 .vscode/settings.json
 out/*

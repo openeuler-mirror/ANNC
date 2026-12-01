@@ -7,6 +7,7 @@
 - 本项目面向 TensorFlow 2.20 SavedModel，提供多目标切分、独立校验、默认 `AnncRemoteCall` 通信插入与可审计产物；不保留 Placeholder-only 或 legacy 外置 callee 产物路径。
 - 当前输入为单个 `saved_model.pb`；通信计划与 caller/callee 图变换已经实现，只有静态证据时必须保持 `deployable=false`。公开接口自动选择 `serving_default` 或唯一 SignatureDef；零签名模型可使用 PartitionSpec v5 的 `model.interface` 内联声明，已有签名时不可覆盖，仍不接受独立接口映射文件。
 - 首版运行时只引入 gRPC 请求/响应、`AnncRemoteCall` C++ 算子与两个容器所需的最小运行时；静态规划提供 scope 启发式，不引入运行时 profiling、编译后端、插件系统或隐式外部服务调用。
+- 仓库提交只包含开源模型相关内容：提交信息、代码、测试、示例与文档统一使用公开开源模型，任何客户相关模型信息均不进入仓库。
 
 ## 核心架构
 
@@ -38,5 +39,7 @@ python tests/tools/coverage_report.py
 ## 文档分层与规模
 
 - 根 `AGENTS.md` 只保留关键开发原则；目录级文件承载专属规则，同一规则只在一处维护。
-- 架构、配置和工具细节分别见 [docs/architecture.md](docs/architecture.md)、[config/README.md](config/README.md) 与 [tools/README.md](tools/README.md)。
+- 文档入口为 [docs/README.md](docs/README.md)：指南写使用流程，模块文档写字段级参考与修改指引，[docs/architecture.md](docs/architecture.md) 写系统叙事与跨模块契约。
+- 新增或移动文档时同步 [文档门户](docs/README.md) 与 [模块地图](docs/modules/README.md)；frontmatter、命名与篇幅规则以门户为准。
+- `.superpowers/` 与 `docs/superpowers/` 属于本地 agent 工作目录，保持忽略、不提交；需要长期保留的设计产物写入 `docs/design/`。
 - Changelog 只记录大版本变更，通常按 1–3 个月或更长周期归并；不记录逐日改动、局部修复或实现细节，细粒度历史以 Git 为准。

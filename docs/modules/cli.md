@@ -1,0 +1,98 @@
+---
+title: cli 模块
+type: module
+status: active
+owner: "@li-yancheng"
+created: 2026-11-30
+updated: 2026-11-30
+tags: [module, cli]
+related:
+  - README.md
+  - common.md
+  - ../guides/getting-started.md
+---
+
+# cli 模块
+
+## 1. 职责与边界
+
+`cli/` 与 `main.py` 共同构成管线入口。`cli/` 只负责命令行解析与选项访问，`main.py` 只负责按顺序调用各阶段并把领域异常映射为退出码。阶段内部逻辑由各自模块承担。
+
+- 输入：命令行参数、模型路径、PartitionSpec 或启发式 id、输出目录。
+- 输出：退出码、stdout 结果行、stderr 诊断日志、磁盘产物。
+- 边界：本模块解析参数、编排调用、汇总失败；它解析模型内容、生成候选、判定合法性或写文件的行为由下游模块实现。
+
+## 2. 目录与关键文件
+
+| 文件 | 角色 |
+|---|---|
+| `cli/cli.py` | `Cli`：argparse 定义、参数校验、选项访问器。 |
+| `cli/__init__.py` | 导出 `Cli`。 |
+| `main.py` | `main()`：六阶段编排、领域异常到退出码的映射、成功 NOTICE。 |
+| `__main__.py` | 以 `python -m annc_partition` 调用 `main()`。 |
+
+## 3. 公共接口
+
+入口有两个等价形式：安装后的 `annc-partition`，以及 `python -m annc_partition`。
+
+| 选项 | 必填 | 说明 |
+|---|---|---|
+| `SAVED_MODEL` | 是 | 单个 `saved_model.pb` 文件路径。 |
+| `-c`、`--config PATH` | 二选一 | PartitionSpec v5 JSON 文件。 |
+| `-g`、`--heuristic ID` | 二选一 | 内置启发式 id，当前为 `scope`。 |
+| `--hardware PATH` | 否 | 模拟设备、链路与 host 的 JSON，仅与 `-g scope` 搭配。 |
+| `--op-affinity PATH` | 否 | 覆盖包内算子亲和策略的 JSON，仅与 `-g scope` 搭配。 |
+| `-o`、`--output DIR` | 是 | 产物目录；每次运行原子发布一份完整结果。 |
+| `-v`、`--verbose` | 否 | 可重复；`-v` 输出 INFO，`-vv` 输出 DEBUG。 |
+| `-V`、`--version` | 否 | 输出版本号并退出。 |
+
+执行契约：
+
+- 退出码 `0` 表示切分设计、通信计划与独立复核全部通过；退出码 `2` 表示参数错误或任一阶段失败。
+- 成功时 stdout 只包含一行 `[annc]` 前缀的 NOTICE，说明结果仍为 `deployable=false`；进度、警告与错误全部写 stderr。
+- `--help`、`--version` 与参数错误由 argparse 直接输出，不经过日志模块。
+
+`main()` 的阶段顺序固定：
+
+1. `Cli().parse()` 解析参数，随后 `log.configure(cli.verbosity)`。
+2. `SavedModelReader().read()` 静态读取模型。
+3. `GraphPartitioner().plan(..., prune_dead=True)` 解析配置或启发式，并在分区前剪枝。
+4. `PartitionValidator().validate()` 独立重算；存在 error 时在通信前终止。
+5. `CommunicationInserter().insert()` 生成计划、重写双侧模型并独立复核。
+6. `write_partitioned_model()` 原子写出产物，成功后 `emit_result()`。
+
+## 4. 不变量与跨模块约束
+
+- 参数来源互斥：`-c` 与 `-g` 恰好提供一个；`--hardware` 与 `--op-affinity` 仅配合 `-g scope` 使用。
+- `--heuristic` 的取值来自 `partition.BUILTIN_HEURISTICS`，新增启发式通过注册表扩展，CLI 不维护独立名单。
+- 参数解析成功后立即配置日志；`src/annc_partition` 内只通过 `common/log.py` 输出，禁止 `print` 与自建 handler。
+- 失败路径统一返回退出码 `2`；`-v` 时附加完整校验报告，报告内容由阶段模块序列化。
+- 输出目录必须由 `-o` 显式给出；覆盖、非空目录与输入目录等拒绝规则由 `output` 模块执行。
+- 成功 NOTICE 固定声明静态结论边界，数值验收与部署结论来自独立执行报告。
+
+## 5. 修改与扩展指引
+
+- 新增选项：在 `Cli.__init__` 注册参数，在 `parse()` 写入 `_options`，补充访问器，并同步本文件与 [getting-started](../guides/getting-started.md)。
+- 新增启发式：实现 `partition.Heuristic` 协议并注册到 `BUILTIN_HEURISTICS`；CLI 的 `choices` 自动生效。
+- 新增流程阶段：保持 `main()` 作为薄编排层，阶段异常在 `common/errors.py` 定义并映射到退出码；同步提示文本与测试。
+- 调整日志或 NOTICE：同步 `tests/test_cli.py`、`tests/test_log.py` 与 [tests/AGENTS.md](../../tests/AGENTS.md) 中的输出契约条目。
+
+## 6. 测试与验证
+
+| 测试文件 | 覆盖内容 |
+|---|---|
+| `tests/test_cli.py` | 选项解析、互斥与必填、访问器、`-v` 分级、退出码、stdout/stderr 契约。 |
+| `tests/test_log.py` | `[annc]` 格式、级别映射、`configure()` 与 `emit_result()`。 |
+
+```bash
+python -m unittest tests.test_cli tests.test_log -v
+```
+
+E2E 场景 E2E-01、E2E-02、E2E-12 覆盖帮助、参数错误与输出契约，矩阵见 [tests/AGENTS.md](../../tests/AGENTS.md)。
+
+## 7. 关联项
+
+- 选项对应的配置字段：[spec.md](spec.md)。
+- 启发式实现：[partition/scope.md](partition/scope.md)。
+- 失败诊断与日志规则：[common.md](common.md)、[troubleshooting](../guides/troubleshooting.md)。
+- 安装与最小示例：[getting-started](../guides/getting-started.md)。
