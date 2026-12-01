@@ -6,6 +6,7 @@
 #include "Dialect/Atir/Passes/FusionV2/Patterns.h"
 #include "Dialect/Atir/Passes/FusionV2/Provenance.h"
 #include "Dialect/Atir/Passes/GemmEpilogueCandidate.h"
+#include "Dialect/Atir/Passes/GemmEpilogueShapeUtils.h"
 #include "Dialect/Atir/TemplateFingerprint.h"
 #include "Support/GemmConfig.h"
 #include "llvm/ADT/STLExtras.h"
@@ -14,10 +15,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/SHA256.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Shape/IR/Shape.h"
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -32,6 +30,8 @@ using namespace atir::fusionv2;
 
 namespace atir {
 namespace {
+
+using namespace gemm_epilogue;
 
 constexpr unsigned kMaxEpilogueSteps = 8;
 
@@ -164,125 +164,6 @@ static stablehlo::DynamicBroadcastInDimOp weightBroadcast(Value v) {
   if (!type || type.getRank() > 1 || !type.getElementType().isF32())
     return nullptr;
   return bcast;
-}
-
-// Shape-only scaffolding ops (legalization side chains); a chain value
-// may be co-referenced by these without breaking the single-value contract.
-static bool isShapeScaffold(Operation *op) {
-  return isa<shape::ShapeOfOp, shape::BroadcastOp, shape::ConstShapeOp,
-             shape::ConcatOp, shape::SplitAtOp, shape::ToExtentTensorOp,
-             arith::IndexCastOp, tensor::FromElementsOp, tensor::DimOp>(op);
-}
-
-// The single non-scaffold user of a value, or nullptr when there is none or
-// more than one.
-static Operation *singleRealUser(Value value) {
-  Operation *found = nullptr;
-  for (Operation *user : value.getUsers()) {
-    if (isShapeScaffold(user)) continue;
-    if (found) return nullptr;
-    found = user;
-  }
-  return found;
-}
-
-static bool hasSameRuntimeShape(Value value, Value original) {
-  if (value == original) return true;
-  if (auto logistic = value.getDefiningOp<stablehlo::LogisticOp>())
-    return logistic.getOperand() == original;
-  if (auto logistic = original.getDefiningOp<stablehlo::LogisticOp>())
-    return logistic.getOperand() == value;
-  return false;
-}
-
-// A constant shape participates in shape.broadcast without expanding the
-// original tensor when every non-one extent matches a static original extent.
-static bool isNonExpandingConstShape(Value shapeValue,
-                                     RankedTensorType originalType) {
-  auto constant = shapeValue.getDefiningOp<shape::ConstShapeOp>();
-  if (!constant) return false;
-  auto extents = constant.getShape().getValues<APInt>();
-  size_t rank = constant.getShape().size();
-  if (rank > static_cast<size_t>(originalType.getRank())) return false;
-  size_t offset = originalType.getRank() - rank;
-  size_t index = 0;
-  for (APInt extentValue : extents) {
-    int64_t extent = extentValue.getSExtValue();
-    size_t axis = offset + index++;
-    if (extent < 0) return false;
-    if (extent == 1) continue;
-    if (originalType.isDynamicDim(axis) ||
-        originalType.getDimSize(axis) != extent)
-      return false;
-  }
-  return true;
-}
-
-// Proves that a shape expression denotes the runtime shape of `original`.
-// This deliberately recognizes only the small shape dialect fragment emitted
-// by legalization; unknown expressions are not assumed to be identities.
-static bool isProvenShapeOf(Value shapeValue, Value original,
-                            unsigned depth = 0) {
-  if (depth > 64) return false;
-  Operation *op = shapeValue.getDefiningOp();
-  if (!op) return false;
-  if (isa<arith::IndexCastOp, shape::ToExtentTensorOp>(op))
-    return isProvenShapeOf(op->getOperand(0), original, depth + 1);
-  if (auto shapeOf = dyn_cast<shape::ShapeOfOp>(op))
-    return hasSameRuntimeShape(shapeOf.getOperand(), original);
-  if (auto broadcast = dyn_cast<shape::BroadcastOp>(op)) {
-    auto originalType = dyn_cast<RankedTensorType>(original.getType());
-    if (!originalType) return false;
-    bool hasOriginalShape = false;
-    for (Value operand : broadcast->getOperands()) {
-      if (isProvenShapeOf(operand, original, depth + 1)) {
-        hasOriginalShape = true;
-      } else if (!isNonExpandingConstShape(operand, originalType)) {
-        return false;
-      }
-    }
-    return hasOriginalShape;
-  }
-  return false;
-}
-
-// Identity broadcast: full-rank dimension mapping with an unchanged tensor
-// type. A dynamic broadcast additionally needs proof that output_dimensions
-// are the input's runtime shape; matching tensor<?x...> types are insufficient.
-static Value identityBroadcastSource(Operation *op) {
-  Value operand;
-  ArrayRef<int64_t> dims;
-  Type resultType;
-  if (auto broadcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
-    operand = broadcast.getOperand();
-    dims = broadcast.getBroadcastDimensions();
-    resultType = broadcast.getType();
-  } else if (auto broadcast =
-                 dyn_cast<stablehlo::DynamicBroadcastInDimOp>(op)) {
-    operand = broadcast.getOperand();
-    dims = broadcast.getBroadcastDimensions();
-    resultType = broadcast.getType();
-  } else {
-    return {};
-  }
-  auto inputType = dyn_cast<RankedTensorType>(operand.getType());
-  auto outputType = dyn_cast<RankedTensorType>(resultType);
-  if (!inputType || !outputType ||
-      inputType.getShape() != outputType.getShape() ||
-      dims.size() != static_cast<size_t>(inputType.getRank()))
-    return {};
-  for (int64_t axis = 0; axis < inputType.getRank(); ++axis)
-    if (dims[axis] != axis) return {};
-  // broadcast_in_dim has no independent runtime output shape: a dynamic
-  // result extent mapped from the operand is carried from that operand.
-  // dynamic_broadcast_in_dim does have one, so require explicit shape proof.
-  if (auto broadcast =
-          dyn_cast<stablehlo::DynamicBroadcastInDimOp>(op)) {
-    if (!inputType.hasStaticShape() &&
-        !isProvenShapeOf(broadcast.getOutputDimensions(), operand))
-      return {};
-  }
-  return operand;
 }
 
 // Matches the Swish diamond off the chain value: cur feeds logistic(cur)
@@ -586,11 +467,8 @@ struct DotGemmV2Pattern : public OpRewritePattern<stablehlo::DotOp> {
         }
         if (!isa<stablehlo::ConstantOp, stablehlo::DynamicBroadcastInDimOp,
                  stablehlo::GetDimensionSizeOp, stablehlo::ReshapeOp,
-                 stablehlo::ConcatenateOp, stablehlo::ConvertOp,
-                 shape::ShapeOfOp, shape::BroadcastOp, shape::ConstShapeOp,
-                 shape::ConcatOp, shape::SplitAtOp, shape::ToExtentTensorOp,
-                 arith::IndexCastOp, tensor::FromElementsOp, tensor::DimOp>(
-                def))
+                 stablehlo::ConcatenateOp, stablehlo::ConvertOp>(def) &&
+            !isShapeScaffold(def))
           return failure();
         if (auxSeen.insert(def).second) {
           for (Value operand : def->getOperands())
