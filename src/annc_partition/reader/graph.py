@@ -337,6 +337,18 @@ INFRA_WRITE_OPS = frozenset({"Assign", "AssignAdd", "AssignSub", "AssignVariable
 INFRA_READ_OPS = frozenset({"Identity", "ReadVariableOp"})
 
 
+def producer_map(view: GraphView) -> dict[str, set[str]]:
+    """Direct producers of each node over data and control edges.
+
+    Sources absent from the view (dangling references) are skipped.
+    """
+    producers: dict[str, set[str]] = {}
+    for edge in view.edges:
+        if edge.source in view.nodes:
+            producers.setdefault(edge.target, set()).add(edge.source)
+    return producers
+
+
 def tensor_live_nodes(
     view: GraphView, roots: Any
 ) -> frozenset[str]:
@@ -346,10 +358,7 @@ def tensor_live_nodes(
     closure. Callers that tolerate stale signature roots must filter them
     before calling this function.
     """
-    producers: dict[str, set[str]] = {}
-    for edge in view.edges:
-        if edge.source in view.nodes:
-            producers.setdefault(edge.target, set()).add(edge.source)
+    producers = producer_map(view)
     live: set[str] = set()
     stack: list[str] = []
     for root in roots:
@@ -420,10 +429,7 @@ def shared_infrastructure_nodes(
         else default_init_collections()
     )
     by_name = view.nodes
-    producers: dict[str, set[str]] = {}
-    for edge in view.edges:
-        if edge.source in by_name:
-            producers.setdefault(edge.target, set()).add(edge.source)
+    producers = producer_map(view)
 
     variables = {
         name

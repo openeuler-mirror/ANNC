@@ -24,6 +24,7 @@ from annc_partition.partition.spec import PartitionSpec
 from annc_partition.reader.graph import (
     GraphView,
     OpClassifier,
+    producer_map,
     shared_infrastructure_nodes,
     signature_live_nodes,
     tensor_live_nodes,
@@ -50,10 +51,7 @@ def prune_dead_nodes(
     partitioning can run on the pruned model before generating its spec.
     """
     view = GraphView.from_graph_def(model.graph_def, label=model.path)
-    producers: dict[str, set[str]] = {}
-    for edge in view.edges:
-        if edge.source in view.nodes:
-            producers.setdefault(edge.target, set()).add(edge.source)
+    producers = producer_map(view)
     if spec is not None and spec.interface is not None:
         if resolved_interface is None:
             raise PartitionResolveError(
