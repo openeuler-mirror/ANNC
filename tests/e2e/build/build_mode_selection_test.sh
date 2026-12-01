@@ -75,4 +75,9 @@ expect_fail --enable-tf --enable-onnx-stablehlo
 expect "Framework selection: tf" --enable-tf --disable-onnx
 expect "Framework selection: ort" --enable-ort --disable-tensorflow
 
+# The V2 route detects its TensorFlow ABI and headers inside the addon subtree.
+expect_fail --enable-tf2atir-v2 --disable-tensorflow-addon
+expect_fail --enable-tf2atir-v2 --disable-tensorflow
+expect "ANNC_ENABLE_TF2ATIR_V2=ON" --enable-tf2atir-v2
+
 echo "PASS: framework selection modes"

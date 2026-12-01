@@ -5,6 +5,7 @@ set(LLVM_LINK_COMPONENTS
 set(LIBS
   MLIRParser
   MLIRFuncDialect
+  MLIRArithDialect
   MLIRLLVMDialect
   AtirDialect
   MLIRDialect

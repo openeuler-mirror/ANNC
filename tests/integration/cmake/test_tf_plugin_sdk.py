@@ -11,20 +11,27 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 
 
-@pytest.fixture
-def project(tmp_path):
-    if not shutil.which("cmake"):
-        pytest.skip("CMake is required")
+def write_project(tmp_path, *, before_addon="", append=""):
+    """Write the synthetic root project around the production addon subtree."""
     (tmp_path / "CMakeLists.txt").write_text(
         "cmake_minimum_required(VERSION 3.21)\n"
         "project(TfSdkTest LANGUAGES CXX)\n"
         "include(GNUInstallDirs)\n"
         "set(CMAKE_CXX_STANDARD 11)\n"
         f'set(PROJECT_SOURCE_DIR "{ROOT}")\n'
+        f"{before_addon}"
         'add_subdirectory("${PROJECT_SOURCE_DIR}/addons/tensorflow" tensorflow)\n'
         'file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/sibling.cc" "int sibling;")\n'
         'add_library(sibling STATIC "${CMAKE_CURRENT_BINARY_DIR}/sibling.cc")\n'
+        f"{append}"
     )
+
+
+@pytest.fixture
+def project(tmp_path):
+    if not shutil.which("cmake"):
+        pytest.skip("CMake is required")
+    write_project(tmp_path)
     query = tmp_path / "build/.cmake/api/v1/query"
     query.mkdir(parents=True)
     (query / "codemodel-v2").touch()
@@ -92,15 +99,23 @@ def configure(project, python, *, error=None, **options):
     return targets
 
 
+def _includes(group):
+    return {entry["path"] for entry in group["includes"]}
+
+
+def _defines(group):
+    return {entry["define"] for entry in group["defines"]}
+
+
 def check_plugins(targets, include, standard, abi, libraries=(), unused_sdk=None):
     for name in ("libannc_fused_op", "libannc_optimizer"):
         for group in targets[name]["compileGroups"]:
-            includes = {entry["path"] for entry in group["includes"]}
+            includes = _includes(group)
             assert str(include) in includes
             if unused_sdk:
                 assert str(unused_sdk / "include") not in includes
             assert group["languageStandard"]["standard"] == str(standard)
-            definitions = {entry["define"] for entry in group["defines"]}
+            definitions = _defines(group)
             assert {
                 d for d in definitions if d.startswith("_GLIBCXX_USE_CXX11_ABI=")
             } == {f"_GLIBCXX_USE_CXX11_ABI={abi}"}
@@ -188,6 +203,39 @@ def test_tf220_sdk_selection(project):
     )
     targets = configure(project, python)
     check_plugins(targets, path / "include", 17, 1)
+
+
+def test_v2_converter_inherits_the_resolved_sdk(project):
+    """frontends/ registers annc-converter-v2 from a sibling of addons/tensorflow.
+
+    Covers the configure-time propagation only; the synthetic project does not
+    add transform/.
+    """
+    if not (ROOT / "third_party/json/include/nlohmann/json.hpp").exists():
+        pytest.skip("the managed nlohmann/json source is required")
+    path = project / "sdk"
+    python = sdk(
+        path, version="2.20.0", flags=("-std=c++17", "-D_GLIBCXX_USE_CXX11_ABI=1")
+    )
+    # Like the root project: the generic interpreter is cached before the addon
+    # subtree selects a different, TensorFlow-bearing one.
+    write_project(
+        project,
+        before_addon=(
+            f'set(Python3_EXECUTABLE "{sys.executable}" CACHE FILEPATH "generic")\n'
+        ),
+        append=(
+            'add_subdirectory("${PROJECT_SOURCE_DIR}/addons/tensorflow/annc-converter-v2"'
+            " annc-converter-v2)\n"
+        ),
+    )
+    targets = configure(project, python)
+    check_plugins(targets, path / "include", 17, 1)
+    groups = targets["annc-converter-v2"]["compileGroups"]
+    assert groups
+    for group in groups:
+        assert str(path / "include") in _includes(group)
+        assert "_GLIBCXX_USE_CXX11_ABI=1" in _defines(group)
 
 
 @pytest.mark.parametrize(

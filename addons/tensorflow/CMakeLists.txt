@@ -78,6 +78,12 @@ elseif(NOT "${_tf_cxx_standard}" STREQUAL "" AND
 endif()
 message(STATUS "ANNC TensorFlow CXX11 ABI: ${ANNC_TENSORFLOW_CXX11_ABI}")
 message(STATUS "ANNC TensorFlow CXX Standard: ${ANNC_TENSORFLOW_CXX_STANDARD}")
+# The resolved ABI is deliberately not cached, and the in-tree
+# annc-converter-v2 is registered from a sibling directory (frontends/) that
+# cannot see this scope's variable. Hand it to the parent so
+# annc-converter-v2 compiles against the same host TensorFlow ABI as the
+# addons below.
+set(ANNC_TENSORFLOW_CXX11_ABI "${ANNC_TENSORFLOW_CXX11_ABI}" PARENT_SCOPE)
 
 if(_tf_version MATCHES "^1\\.15(\\.|$)")
   add_subdirectory(plugin/1_15)

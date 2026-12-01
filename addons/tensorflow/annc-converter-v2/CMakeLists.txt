@@ -18,6 +18,13 @@ set(_v2_standalone FALSE)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(_v2_standalone TRUE)
 endif()
+# In-tree, addons/tensorflow keeps the selected TensorFlow interpreter local
+# to its own scope, while this directory is registered from a sibling
+# (frontends/). Take the same interpreter from its cache entry so headers and
+# the framework library come from one TensorFlow, not the generic one.
+if(NOT _v2_standalone AND ANNC_TENSORFLOW_PYTHON_EXECUTABLE)
+  set(Python3_EXECUTABLE "${ANNC_TENSORFLOW_PYTHON_EXECUTABLE}")
+endif()
 
 set(ANNC_TENSORFLOW_INCLUDE_DIR "" CACHE PATH
   "Host TensorFlow SDK header root (required by the standalone plugin build)")

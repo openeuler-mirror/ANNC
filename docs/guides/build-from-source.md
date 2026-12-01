@@ -233,7 +233,17 @@ configure 成功时输出 `ANNC: stablehlo artifact sink layer enabled
 同一开关构建 `annc_graph_rewriter`（TensorFlow GraphDef 重写插件，与 ANNC
 的 LLVM/MLIR 栈进程隔离）。部署形态不链接任何 TF 库：构建只要求显式宿主
 SDK 头，TF/protobuf 符号保持未定义、由 predictor 进程加载插件时解析。
-`ANNC_TENSORFLOW_CXX11_ABI` 必须显式设 `0`/`1`。树内构建时单元测试
+树内构建沿用 `addons/tensorflow` 对目标 TensorFlow（默认为
+`ANNC_TENSORFLOW_PYTHON_EXECUTABLE` 指向的 pip 包）解析出的头文件与
+`ANNC_TENSORFLOW_CXX11_ABI`，留空即自动探测。探测在 TensorFlow addon 子树里
+完成，所以 V2 路线要求 addon 开启：`build.sh` 拒绝
+`--enable-tf2atir-v2 --disable-tensorflow-addon`；直接调用 CMake 关闭 addon
+（`ANNC_ENABLE_TENSORFLOW_ADDON=OFF`）时没有探测：须显式设置
+`ANNC_TENSORFLOW_CXX11_ABI`，头文件取自 `ANNC_TENSORFLOW_PYTHON_EXECUTABLE`
+指向的 TensorFlow（未设置时退回通用的 `Python3_EXECUTABLE`，该解释器须能
+`import tensorflow`），或改用显式的 `ANNC_TENSORFLOW_INCLUDE_DIR`。部署机的 standalone 构建没有
+可探测的 Python TensorFlow，`ANNC_TENSORFLOW_CXX11_ABI` 必须显式设
+`0`/`1`。树内构建时单元测试
 （`ConverterV2.FusionMeta.*`、`ConverterV2.GraphDefRewriter*`）随 `ctest`
 注册，其可执行需要一个 TF 符号提供者（显式 `ANNC_TENSORFLOW_LIBRARIES`
 或 Python TensorFlow，与 `tensorflow_addons` 同一解析流程）；与 v1 的
