@@ -24,6 +24,7 @@
 tests/
 ├── CMakeLists.txt          # 测试注册的顶层入口（各套件 CMakeLists 由它引入；GTest/Python 发现、coverage）
 ├── README.md
+├── conftest.py             # 按构建路线跳过用例（V1 用例路线表）
 ├── unit/
 │   ├── annc/               # op_coverage、JIT cache、template fingerprint、ciface dispatch
 │   ├── kernels/            # kernel registry/priority、builtin spec、execution context、GEMM 等
@@ -80,6 +81,7 @@ ANNC_CONTEXT_SANITIZE=1 python3 tests/unit/kernels/run_context_kernels.py
 
 # FileCheck
 # ANNC_LLVM_BIN 不设置时读取 build/annc_llvm_bin.txt（configure 写入）
+# 构建目录不在 build/ 时，把下面的 build/ 换成该目录并设置 ANNC_BUILD_DIR
 PATH="$PWD/build/bin:$ANNC_LLVM_BIN:$PATH" \
 LIBRARY_PATH="$PWD/install/lib64:$PWD/build/lib" \
 bash tests/FileCheck/run.sh
@@ -87,6 +89,20 @@ bash tests/FileCheck/run.sh
 
 前置条件与 skip 规则：
 
+- 路线相关用例按构建路线互相屏蔽，`pytest tests/` 与 `bash tests/FileCheck/run.sh`
+  在开、不开 `ANNC_ENABLE_TF2ATIR_V2` 的两种构建下都应 0 失败：
+  - V2 构建只提供 V2 路线，AArch64 GEMM pipeline 与 JIT 全部走 V2 lowering。
+    V1 的 pytest 用例登记在 `tests/conftest.py` 的路线表里（按文件路径，少数
+    按用例名），测试文件本身不用改；`conftest.py` 读取所选构建目录
+    （`ANNC_BUILD_DIR`，默认 `build/`）的 `CMakeCache.txt` 后跳过。这类跳过
+    不缺前置条件，`ANNC_REQUIRE_E2E=1` 不会把它变成失败。新增 V1 专属的
+    测试文件时在路线表里登记。FileCheck runner 同样按 `ANNC_BUILD_DIR`
+    选构建目录，并由它直接检查用例的 RUN 行和
+    `// REQUIRES: legacy-aarch64-pipeline` 声明，用例文件不用改。
+  - 不开 V2 的构建没有 `pb2stablehlo` 和 `-atir-op-fusion-v2`：V2 的 pytest
+    用例因缺少可执行文件自行跳过，FileCheck runner 跳过用到该 pass 的用例。
+  - `e2e/tf/e2e_kp_embedding_patterns.py` 测的是 V1 路线，在 V2 构建下打印
+    SKIP 并以 0 退出。
 - `pytest` 必须安装在所选 Python 解释器中；ONNX 前端用例还需要 `onnx` 包。
 - `integration/onnx2atir/` 需要 Python `onnx` 包与已构建的 `annc-onnx2atir`；
   缺任一条件时模块整体 skip。

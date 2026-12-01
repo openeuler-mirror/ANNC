@@ -9,8 +9,7 @@ import sys
 
 import pytest
 
-from e2e_utils import ROOT, _require, _run
-
+from e2e_utils import GEMM_PACKAGE, ROOT, _require, _run
 
 FIXTURE = ROOT / "tests/fixtures/kp_fused_gather_match.pbtxt"
 CONFIG = ROOT / "tests/FileCheck/Dialect/Atir/config-fusion-kp-fused-gather.json"
@@ -78,6 +77,9 @@ def test_gather_graphdef_fusion_compile_and_execute(tmp_path):
             os.fspath(build / "lib"),
             env.get("LD_LIBRARY_PATH", ""),
         ]
+    )
+    env["LIBRARY_PATH"] = os.pathsep.join(
+        [os.fspath(GEMM_PACKAGE), env.get("LIBRARY_PATH", "")]
     )
 
     raw = work / "model_raw_atir.mlir"

@@ -33,6 +33,28 @@ def _first_file(candidates, description):
     raise FileNotFoundError(f"cannot find {description}; checked:\n  {rendered}")
 
 
+def _is_v2_build(pipeline):
+    """Whether the selected tools come from an ANNC_ENABLE_TF2ATIR_V2=ON build.
+
+    The build configuration decides: the one that produced the pipeline when it
+    is traceable (<build>/bin), else this tree's default build. Installed tools
+    only decide when no build cache exists at all, because one install prefix
+    keeps leftovers from a V2 install after a rebuild without V2. The mirror
+    case cannot be told apart either: a V2 install/ beside a V1 build/ runs and
+    fails instead of skipping, so rerun ./build.sh after switching routes.
+
+    tests/conftest.py answers the same question for pytest; keep the two in
+    step.
+    """
+    default_build = Path(os.environ.get("ANNC_BUILD_DIR", ROOT / "build")).resolve()
+    for build in (pipeline.parent.parent, default_build):
+        cache = build / "CMakeCache.txt"
+        if cache.is_file():
+            lines = cache.read_text(encoding="utf-8").splitlines()
+            return "ANNC_ENABLE_TF2ATIR_V2:BOOL=ON" in lines
+    return pipeline.with_name("annc-stablehlo-sink").is_file()
+
+
 def _default_pipeline():
     configured = os.environ.get("ANNC_PIPELINE_PATH")
     candidates = []
@@ -518,6 +540,13 @@ def main():
         raise FileNotFoundError(fused_op)
     if not fusion_config.is_file():
         raise FileNotFoundError(fusion_config)
+    # V2 builds provide only the V2 route; these patterns exercise the V1 one.
+    if _is_v2_build(pipeline):
+        print(
+            "SKIP: embedding patterns use the V1 TF route, which "
+            "ANNC_ENABLE_TF2ATIR_V2=ON builds do not provide"
+        )
+        return
 
     if args.work_dir:
         work_dir = args.work_dir.resolve()
