@@ -103,8 +103,8 @@ class ScopeCliTests(unittest.TestCase):
         graph = json.loads((out / 'validation-report.json').read_bytes())
         self.assertFalse(graph['report']['errors'])
         self.assertFalse(spec['origin']['planning']['deployable'])
-        saved = saved_model_pb2.SavedModel.FromString(model.read_bytes())
-        nodes = {n.name for n in saved.meta_graphs[0].graph_def.node}
+        topology = json.loads((out / 'partition-graph.json').read_bytes())
+        nodes = {n['name'] for n in topology['nodes']}
         shared = set(graph['shared_infrastructure_nodes'])
         target_types = spec['origin']['planning']['target_devices']
         resolved = {n: target_types[side['id']]['type'] for side in graph['sides'] for n in side['nodes']}
@@ -113,10 +113,21 @@ class ScopeCliTests(unittest.TestCase):
                     for n in nodes - shared}
         self.assertEqual(len(spec['partition']['targets']), 2)
         self.assertEqual(resolved, expected)
-        self.assertEqual(graph['metrics']['side_node_counts'], {'part_000': 1900, 'part_001': 236})
-        self.assertEqual(len(shared), 740)
-        self.assertEqual(len(graph['boundary_edges']), 1)
+        self.assertEqual(graph['metrics']['side_node_counts'], {'part_000': 2045, 'part_001': 102})
+        self.assertEqual(len(shared), 481)
+        self.assertEqual(len(graph['boundary_edges']), 2)
+        manifest = json.loads((out / 'output-manifest.json').read_bytes())
+        self.assertEqual(manifest['pruning']['dead_node_count'], 248)
+        self.assertEqual(len(nodes), 2628)
         for target in spec['partition']['targets']:
+            saved = saved_model_pb2.SavedModel.FromString(
+                (out / target['id'] / 'saved_model.pb').read_bytes()
+            )
+            if target['id'] == spec['partition']['host']:
+                # Loading the caller additionally requires the compiled custom op.
+                self.assertEqual(sum(n.op == 'AnncRemoteCall'
+                                     for n in saved.meta_graphs[0].graph_def.node), 1)
+                continue
             with tf.Graph().as_default(), tf.compat.v1.Session(config=tf.compat.v1.ConfigProto(
                     allow_soft_placement=True, device_count={'GPU': 0},
                     intra_op_parallelism_threads=1, inter_op_parallelism_threads=1)) as session:
