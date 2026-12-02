@@ -171,5 +171,4 @@ python -m unittest tests.test_spec tests.test_interface tests.test_scope_cli -v
 - 归属语义与候选结构：[partition/README.md](partition/README.md)。
 - 部署配置（endpoint、超时、凭证）：[communication/runtime.md](communication/runtime.md)。
 - 版本迁移与常见配置错误：[troubleshooting](../guides/troubleshooting.md)。
-- 显式接口设计依据：[ADR 契约与绑定](../design/2026-11-27-explicit-model-interface.md)。
 - 上手步骤：[getting-started](../guides/getting-started.md)。

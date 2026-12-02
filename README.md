@@ -62,7 +62,6 @@ out-connected/
 | [排障指南](docs/guides/troubleshooting.md) | 按阶段的常见诊断。 |
 | [模块地图](docs/modules/README.md) | 源码目录到模块文档的映射。 |
 | [架构设计](docs/architecture.md) | 数据流、核心结构与跨模块契约。 |
-| [设计记录](docs/design/README.md) | 跨模块决策与取舍依据。 |
 | [AGENTS.md](AGENTS.md) | 全局开发约束。 |
 | [tests/AGENTS.md](tests/AGENTS.md) | 测试规则与覆盖率门禁。 |
 

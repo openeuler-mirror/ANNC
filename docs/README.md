@@ -4,7 +4,7 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-02
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [docs, index]
 related:
   - architecture.md
@@ -32,8 +32,7 @@ related:
 2. [模块地图](modules/README.md)：源码目录到模块文档的映射与依赖方向。
 3. [架构设计](architecture.md)：数据流、核心结构与跨模块契约。
 4. 目标模块文档：字段级参考、错误语义、修改指引与测试入口。
-5. [设计记录](design/README.md)：跨模块决策与取舍依据。
-6. [tests/AGENTS.md](../tests/AGENTS.md)：测试分层、覆盖率门禁与环境变量。
+5. [tests/AGENTS.md](../tests/AGENTS.md)：测试分层、覆盖率门禁与环境变量。
 
 ## 2. 全量索引
 
@@ -70,17 +69,7 @@ related:
 | [protocol](modules/communication/protocol.md) | `communication/proto/` |
 | [output](modules/output.md) | `output/` |
 
-### 2.4 设计记录
-
-| 文档 | 状态 | 内容 |
-|---|---|---|
-| [设计记录索引](design/README.md) | active | 何时写、命名、状态与维护规则。 |
-| [设计记录模板](design/TEMPLATE.md) | active | 新建设计记录的章节骨架。 |
-| [显式接口：契约与绑定](design/2026-11-27-explicit-model-interface.md) | implemented | `model.interface` 配置契约、已解析接口对象与前置图绑定。 |
-| [显式接口：管线集成与验证](design/2026-11-27-explicit-model-interface-validation.md) | implemented | 活性剪枝、通信重写、独立校验、审计与验收。 |
-| [文档体系设计](design/2026-11-30-documentation-system-design.md) | implemented | 单一门户、模块文档与源码目录对应、迁移与验收。 |
-
-### 2.5 代码旁入口
+### 2.4 代码旁入口
 
 | 文件 | 角色 |
 |---|---|
@@ -110,7 +99,7 @@ related:
 ---
 ```
 
-- `type`：`architecture`、`guide`、`module`、`design`。
+- `type`：`architecture`、`guide`、`module`。
 - `status`：`active`（长期文档）、`draft`、`proposed`、`implemented`、`superseded`、`archived`。
 - 模板占位符保留英文 `<...>` 形式。
 
@@ -135,9 +124,9 @@ related:
 ### 3.5 篇幅与变更
 
 - 单篇建议不超过 300 行；超出时按子主题拆分并登记。
-- 架构与设计文档保留文末变更记录；其他文档通过 `updated` 与 Git 历史表达。
+- 架构文档保留文末变更记录；其他文档通过 `updated` 与 Git 历史表达。
 - 行为变更同步相关模块文档、指南与测试。
 
 ## 4. 工作目录约定
 
-`.superpowers/` 与 `docs/superpowers/` 属于本地 agent 工作目录，保持忽略、不进入版本库。需要长期保留的 brainstorm 或设计产物，提升为 [设计记录](design/README.md)。
+`.superpowers/` 与 `docs/superpowers/` 属于本地 agent 工作目录，保持忽略、不进入版本库。需要长期保留的 brainstorm 或设计结论，并入对应模块文档或 [系统架构](architecture.md)。

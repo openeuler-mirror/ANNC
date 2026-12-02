@@ -41,5 +41,5 @@ python tests/tools/coverage_report.py
 - 根 `AGENTS.md` 只保留关键开发原则；目录级文件承载专属规则，同一规则只在一处维护。
 - 文档入口为 [docs/README.md](docs/README.md)：指南写使用流程，模块文档写字段级参考与修改指引，[docs/architecture.md](docs/architecture.md) 写系统叙事与跨模块契约。
 - 新增或移动文档时同步 [文档门户](docs/README.md) 与 [模块地图](docs/modules/README.md)；frontmatter、命名与篇幅规则以门户为准。
-- `.superpowers/` 与 `docs/superpowers/` 属于本地 agent 工作目录，保持忽略、不提交；需要长期保留的设计产物写入 `docs/design/`。
+- `.superpowers/` 与 `docs/superpowers/` 属于本地 agent 工作目录，保持忽略、不提交；需要长期保留的设计结论并入对应模块文档或 [系统架构](docs/architecture.md)。
 - Changelog 只记录大版本变更，通常按 1–3 个月或更长周期归并；不记录逐日改动、局部修复或实现细节，细粒度历史以 Git 为准。
