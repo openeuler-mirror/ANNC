@@ -229,3 +229,77 @@ module {
 // CHECK-NOT: stablehlo.dynamic_broadcast_in_dim
 // CHECK-NOT: shape.shape_of
 // CHECK: return %{{.*}} : tensor<?x4xf32>
+
+// -----
+
+module {
+  func.func @external_identity_runtime_expansion(
+      %lhs: tensor<?x3xf32>, %rhs: tensor<3x4xf32>,
+      %external: tensor<?x4xf32>) -> tensor<?x4xf32> {
+    %dot = stablehlo.dot %lhs, %rhs, precision = [DEFAULT, DEFAULT]
+        : (tensor<?x3xf32>, tensor<3x4xf32>) -> tensor<?x4xf32>
+    %target = stablehlo.constant dense<[2, 4]> : tensor<2xi32>
+    %external_view = stablehlo.dynamic_broadcast_in_dim
+        %external, %target, dims = [0, 1]
+        : (tensor<?x4xf32>, tensor<2xi32>) -> tensor<?x4xf32>
+    %add = stablehlo.add %dot, %external_view : tensor<?x4xf32>
+    return %add : tensor<?x4xf32>
+  }
+}
+
+// At runtime the dot may be 2x4 while external is 1x4 and is expanded to
+// 2x4. The wrapper is therefore not an identity and must not be discarded.
+// CHECK-LABEL: func.func @external_identity_runtime_expansion
+// CHECK: atir.fused_matmul
+// CHECK-NOT: annc.gemm.epilogue
+// CHECK: stablehlo.dynamic_broadcast_in_dim
+// CHECK: stablehlo.add
+// CHECK: return
+
+// -----
+
+module {
+  func.func @external_n_dynamic_expansion(
+      %lhs: tensor<2x3xf32>, %rhs: tensor<3x4xf32>,
+      %bias: tensor<1xf32>) -> tensor<2x4xf32> {
+    %dot = stablehlo.dot %lhs, %rhs, precision = [DEFAULT, DEFAULT]
+        : (tensor<2x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>
+    %target = stablehlo.constant dense<[2, 4]> : tensor<2xi32>
+    %bias_view = stablehlo.dynamic_broadcast_in_dim %bias, %target, dims = [1]
+        : (tensor<1xf32>, tensor<2xi32>) -> tensor<2x4xf32>
+    %add = stablehlo.add %dot, %bias_view : tensor<2x4xf32>
+    return %add : tensor<2x4xf32>
+  }
+}
+
+// A single-element bias cannot be passed to an N epilogue that expects four
+// elements. Keep the dynamic broadcast and add instead of committing it.
+// CHECK-LABEL: func.func @external_n_dynamic_expansion
+// CHECK: atir.fused_matmul
+// CHECK-NOT: annc.gemm.epilogue
+// CHECK: stablehlo.dynamic_broadcast_in_dim
+// CHECK: stablehlo.add
+// CHECK: return
+
+// -----
+
+module {
+  func.func @external_n_static_expansion(
+      %lhs: tensor<2x3xf32>, %rhs: tensor<3x4xf32>,
+      %bias: tensor<1xf32>) -> tensor<2x4xf32> {
+    %dot = stablehlo.dot %lhs, %rhs, precision = [DEFAULT, DEFAULT]
+        : (tensor<2x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>
+    %bias_view = stablehlo.broadcast_in_dim %bias, dims = [1]
+        : (tensor<1xf32>) -> tensor<2x4xf32>
+    %add = stablehlo.add %dot, %bias_view : tensor<2x4xf32>
+    return %add : tensor<2x4xf32>
+  }
+}
+
+// The same width guard applies to the pre-existing static broadcast path.
+// CHECK-LABEL: func.func @external_n_static_expansion
+// CHECK: atir.fused_matmul
+// CHECK-NOT: annc.gemm.epilogue
+// CHECK: stablehlo.broadcast_in_dim
+// CHECK: stablehlo.add
+// CHECK: return

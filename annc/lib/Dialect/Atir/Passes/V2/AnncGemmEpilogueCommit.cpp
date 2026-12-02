@@ -89,12 +89,11 @@ std::optional<BroadcastValue> unwrapBroadcast(Value value,
       return std::nullopt;
     Operation *broadcast = value.getDefiningOp();
     if (inputType.getRank() == outputType.getRank()) {
-      if (dims.size() != static_cast<size_t>(inputType.getRank()))
+      // Equal ranked tensor types do not prove runtime identity for
+      // dynamic_broadcast_in_dim: output_dimensions may expand an extent
+      // from one to a larger value. Reuse the guarded shared helper.
+      if (identityBroadcastSource(broadcast) != operand)
         return std::nullopt;
-      bool identity = true;
-      for (int64_t i = 0; i < inputType.getRank(); ++i)
-        identity &= dims[i] == i;
-      if (!identity) return std::nullopt;
       wrappers.push_back(broadcast);
       value = operand;
       continue;
@@ -102,7 +101,15 @@ std::optional<BroadcastValue> unwrapBroadcast(Value value,
     BroadcastKind kind;
     if (inputType.getRank() == 0) {
       kind = BroadcastKind::Scalar;
-    } else if (inputType.getRank() == 1 && dims.size() == 1 && dims[0] == 1) {
+    } else if (inputType.getRank() == 1 && dims.size() == 1 &&
+               dims[0] == 1 && !inputType.isDynamicDim(0) &&
+               !outputType.isDynamicDim(1) &&
+               inputType.getDimSize(0) == outputType.getDimSize(1)) {
+      // The fused kernel reads a rank-1 N operand without applying the
+      // original broadcast. This is valid only when its width is already
+      // the GEMM output width; otherwise tensor<1> -> tensor<N> would
+      // produce an out-of-bounds read. Unknown widths are rejected rather
+      // than compared as ShapedType::kDynamic == ShapedType::kDynamic.
       kind = BroadcastKind::N;
     } else if (inputType.getShape() == outputShape &&
                inputType.getRank() == 2 &&
