@@ -4,7 +4,7 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [guide, install, quickstart]
 related:
   - ../README.md
@@ -64,12 +64,12 @@ annc-partition /path/to/dlrm/saved_model.pb \
 
 ## 4. 自动 scope 规划
 
-以模拟 CPU/GPU 硬件自动生成同一 schema v5 配置：
+以硬件 SPEC 描述的 CPU/XPU 拓扑自动生成同一 schema v5 配置：
 
 ```bash
 annc-partition /path/to/dlrm/saved_model.pb \
   -g scope \
-  --hardware config/hardware/simulated-cpu-gpu.json \
+  --hardware config/hardware/hardware-spec.json \
   --output out-auto
 ```
 

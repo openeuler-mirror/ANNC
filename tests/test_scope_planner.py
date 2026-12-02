@@ -8,8 +8,8 @@ import unittest
 from annc_partition.common.errors import PartitionSpecError, PartitionValidationError
 from annc_partition.partition import GraphPartitioner, ScopeHeuristic
 from annc_partition.partition.scope import (
-    Constraint, Hardware, OpAffinity, ScopeAnalysis, SelectedUnit, analyze_scopes,
-    generate_scope_spec, place_scopes,
+    Constraint, Device, Hardware, OpAffinity, ScopeAnalysis, SelectedUnit,
+    analyze_scopes, generate_scope_spec, place_scopes,
 )
 from annc_partition.reader import SavedModelReader
 from annc_partition.reader.graph import GraphEdge
@@ -25,8 +25,18 @@ def node(name, op, *inputs, **attrs):
 
 
 def hardware(links=(('cpu0', 'gpu0'),)):
-    return Hardware.from_payload({'devices': [{'id': 'cpu0', 'type': 'cpu'}, {'id': 'gpu0', 'type': 'gpu'}],
-                                  'links': [list(p) for p in links], 'host': 'cpu0'})
+    return Hardware.from_payload({
+        'schema_version': 1,
+        'cpu': {'value_source': 'measured', 'devices': [{'id': 'cpu0'}]},
+        'xpu': {'value_source': 'estimated', 'devices': [{'id': 'gpu0', 'kind': 'gpu'}]},
+        'communication': {
+            'value_source': 'estimated',
+            'links': [
+                {'id': f'link{index}', 'endpoint_device_ids': list(pair), 'directed': False}
+                for index, pair in enumerate(links)
+            ],
+        },
+    })
 
 
 class ScopePlannerTests(unittest.TestCase):
@@ -40,18 +50,54 @@ class ScopePlannerTests(unittest.TestCase):
 
     def test_configuration(self):
         hw = hardware()
-        payload = {'devices': [{'id': 'gpu0', 'type': 'gpu'}, {'id': 'cpu0', 'type': 'cpu'}],
-                   'links': [['gpu0', 'cpu0'], ['cpu0', 'gpu0']], 'host': 'cpu0'}
+        payload = {
+            'schema_version': 1,
+            'cpu': {'value_source': 'measured', 'devices': [{'id': 'cpu0'}]},
+            'xpu': {'value_source': 'estimated', 'devices': [{'id': 'gpu0', 'kind': 'gpu'}]},
+            'communication': {
+                'value_source': 'estimated',
+                'links': [
+                    {'id': 'l1', 'endpoint_device_ids': ['gpu0', 'cpu0'], 'directed': False},
+                    {'id': 'l2', 'endpoint_device_ids': ['cpu0', 'gpu0'], 'directed': True},
+                ],
+            },
+        }
         self.assertEqual(Hardware.from_payload(payload), hw)
+        self.assertEqual(Hardware.cpu_only().devices, (Device('cpu0', 'cpu'),))
         self.assertTrue(hw.connected('gpu0', 'cpu0'))
         self.assertTrue(hw.connected('cpu0', 'cpu0'))
-        for patch in ({'host': 'missing'}, {'host': 'gpu0'}, {'bandwidth': 1}, {'devices': []},
-                      {'devices': [{'id': 'x', 'type': 'tpu'}]}, {'devices': payload['devices'] * 2},
-                      {'links': [['cpu0', 'cpu0']]}, {'links': [['cpu0', 'missing']]}, {'links': 'bad'}):
+        for patch in (
+            {'schema_version': 2},
+            {'devices': [{'id': 'cpu0', 'type': 'cpu'}]},
+            {'cpu': {'value_source': 'measured', 'devices': []}},
+            {'cpu': {'value_source': 'measured', 'devices': [{'id': 'x'}, {'id': 'x'}]}},
+            {'xpu': {'value_source': 'estimated', 'devices': [{'id': 'x', 'kind': 'tpu'}]}},
+            {'xpu': {'value_source': 'estimated', 'devices': [{'id': 'cpu0', 'kind': 'gpu'}]}},
+            {'communication': {'value_source': 'estimated'}},
+            {'communication': {'value_source': 'estimated', 'links': 'bad'}},
+            {'communication': {'value_source': 'estimated', 'links': [
+                {'id': 'l', 'endpoint_device_ids': ['cpu0', 'cpu0'], 'directed': False}]}},
+            {'communication': {'value_source': 'estimated', 'links': [
+                {'id': 'l', 'endpoint_device_ids': ['cpu0', 'missing'], 'directed': False}]}},
+            {'communication': {'value_source': 'estimated', 'links': [
+                {'id': 'l', 'endpoint_device_ids': ['cpu0'], 'directed': False}]}},
+            {'communication': {'value_source': 'estimated', 'links': [
+                {'id': 'l', 'endpoint_device_ids': ['cpu0', 'gpu0'], 'directed': 'no'}]}},
+            {'communication': {'value_source': 'estimated', 'links': [
+                {'id': 'l', 'endpoint_device_ids': ['cpu0', 'gpu0']},
+                {'id': 'l', 'endpoint_device_ids': ['cpu0', 'gpu0']}]}},
+        ):
             with self.subTest(patch=patch), self.assertRaises(PartitionSpecError):
                 Hardware.from_payload({**payload, **patch})
-        chain = Hardware.from_payload({**payload, 'devices': payload['devices'] + [{'id': 'gpu1', 'type': 'gpu'}],
-                                       'links': [['cpu0', 'gpu0'], ['gpu0', 'gpu1']]})
+        chain = Hardware.from_payload({
+            'schema_version': 1,
+            'cpu': {'value_source': 'measured', 'devices': [{'id': 'cpu0'}]},
+            'xpu': {'value_source': 'estimated', 'devices': [
+                {'id': 'gpu0', 'kind': 'gpu'}, {'id': 'gpu1', 'kind': 'gpu'}]},
+            'communication': {'value_source': 'estimated', 'links': [
+                {'id': 'l1', 'endpoint_device_ids': ['cpu0', 'gpu0'], 'directed': False},
+                {'id': 'l2', 'endpoint_device_ids': ['gpu0', 'gpu1'], 'directed': False}]},
+        })
         self.assertFalse(chain.connected('cpu0', 'gpu1'))
         policy = OpAffinity.load()
         self.assertEqual((policy.preference('GatherV2'), policy.preference('MatMul'), policy.preference('Identity')),
@@ -157,8 +203,15 @@ class ScopePlannerTests(unittest.TestCase):
         self.assertEqual(len(place_scopes(analysis, hardware()).partitions), 3)  # merging a/c would create a cycle
         fallback = place_scopes(replace(analysis, dependencies=edges[:1]), hardware(links=()))
         self.assertTrue(all(p.device_id == 'cpu0' for p in fallback.partitions))
-        multi = Hardware.from_payload({'devices': [{'id': 'cpu0', 'type': 'cpu'}, {'id': 'gpu9', 'type': 'gpu'},
-                      {'id': 'gpu1', 'type': 'gpu'}], 'links': [['cpu0', 'gpu9'], ['cpu0', 'gpu1']], 'host': 'cpu0'})
+        multi = Hardware.from_payload({
+            'schema_version': 1,
+            'cpu': {'value_source': 'measured', 'devices': [{'id': 'cpu0'}]},
+            'xpu': {'value_source': 'estimated', 'devices': [
+                {'id': 'gpu9', 'kind': 'gpu'}, {'id': 'gpu1', 'kind': 'gpu'}]},
+            'communication': {'value_source': 'estimated', 'links': [
+                {'id': 'l1', 'endpoint_device_ids': ['cpu0', 'gpu9'], 'directed': False},
+                {'id': 'l2', 'endpoint_device_ids': ['cpu0', 'gpu1'], 'directed': False}]},
+        })
         self.assertEqual(place_scopes(analysis, multi).partitions[1].device_id, 'gpu1')
         for patch, hw, error in (
             ({'units': units[:1], 'dependencies': ()}, hardware(), 'no_split_candidate'),
@@ -168,7 +221,7 @@ class ScopePlannerTests(unittest.TestCase):
             ({'units': tuple(replace(u, preference='gpu') for u in units), 'dependencies': ()}, hardware(), 'host.*non-empty'),
             ({'units': (replace(units[0], preference='gpu'), units[1], units[2]),
               'constraints': (Constraint('host_required', ('scope:c',), 'host'),)}, hardware(links=()), 'no_compatible_candidate'),
-            ({}, Hardware.from_payload({'devices': [{'id': 'cpu0', 'type': 'cpu'}], 'links': [], 'host': 'cpu0'}), 'CPU-only'),
+            ({}, Hardware.cpu_only(), 'CPU-only'),
         ):
             with self.subTest(error=error), self.assertRaisesRegex(PartitionSpecError, error):
                 place_scopes(replace(analysis, **patch), hw)

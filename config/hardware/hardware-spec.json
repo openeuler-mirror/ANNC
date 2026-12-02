@@ -1,0 +1,265 @@
+{
+  "schema_version": 1,
+  "cpu": {
+    "value_source": "measured",
+    "devices": [
+      {
+        "id": "cpu0",
+        "physical_node_id": "node0",
+        "model": "kunpeng-920",
+        "compute": {
+          "units": {
+            "value": 64,
+            "unit": "core",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "frequency": {
+            "value": 2600000000,
+            "unit": "Hz",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "throughput": {
+            "value": null,
+            "unit": "op/s",
+            "mode": "objective",
+            "on_unknown": "exclude_objective"
+          }
+        },
+        "memory": {
+          "capacity": {
+            "value": 549755813888,
+            "unit": "byte",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "available": {
+            "value": 274877906944,
+            "unit": "byte",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "bandwidth": {
+            "value": 107374182400,
+            "unit": "byte/s",
+            "mode": "objective",
+            "on_unknown": "exclude_objective"
+          }
+        },
+        "cost": {
+          "unit_price": "0.12",
+          "currency": "CNY",
+          "unit": "core_hour",
+          "mode": "objective",
+          "on_unknown": "exclude_objective"
+        },
+        "capabilities": [
+          "neon",
+          "sve"
+        ]
+      }
+    ]
+  },
+  "xpu": {
+    "value_source": "estimated",
+    "devices": [
+      {
+        "id": "npu0",
+        "physical_node_id": "node0",
+        "model": "ascend-910b",
+        "kind": "npu",
+        "compute": {
+          "units": {
+            "value": 20,
+            "unit": "compute_unit",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "frequency": {
+            "value": 1800000000,
+            "unit": "Hz",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "throughput": {
+            "value": null,
+            "unit": "op/s",
+            "mode": "objective",
+            "on_unknown": "exclude_objective"
+          }
+        },
+        "memory": {
+          "capacity": {
+            "value": 68719476736,
+            "unit": "byte",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "available": {
+            "value": 51539607552,
+            "unit": "byte",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "bandwidth": {
+            "value": 1717986918400,
+            "unit": "byte/s",
+            "mode": "objective",
+            "on_unknown": "exclude_objective"
+          }
+        },
+        "cost": {
+          "unit_price": "8.50",
+          "currency": "CNY",
+          "unit": "device_hour",
+          "mode": "objective",
+          "on_unknown": "exclude_objective"
+        },
+        "capabilities": [
+          "hccs",
+          "supernode"
+        ]
+      },
+      {
+        "id": "npu1",
+        "physical_node_id": "node1",
+        "model": "ascend-910b",
+        "kind": "npu",
+        "compute": {
+          "units": {
+            "value": 20,
+            "unit": "compute_unit",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "frequency": {
+            "value": 1800000000,
+            "unit": "Hz",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "throughput": {
+            "value": null,
+            "unit": "op/s",
+            "mode": "objective",
+            "on_unknown": "exclude_objective"
+          }
+        },
+        "memory": {
+          "capacity": {
+            "value": 68719476736,
+            "unit": "byte",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "available": {
+            "value": 51539607552,
+            "unit": "byte",
+            "mode": "hard",
+            "on_unknown": "reject"
+          },
+          "bandwidth": {
+            "value": 1717986918400,
+            "unit": "byte/s",
+            "mode": "objective",
+            "on_unknown": "exclude_objective"
+          }
+        },
+        "cost": {
+          "unit_price": "8.50",
+          "currency": "CNY",
+          "unit": "device_hour",
+          "mode": "objective",
+          "on_unknown": "exclude_objective"
+        },
+        "capabilities": [
+          "hccs",
+          "supernode"
+        ]
+      }
+    ]
+  },
+  "communication": {
+    "value_source": "estimated",
+    "physical_nodes": [
+      {
+        "id": "node0",
+        "capabilities": [
+          "numa"
+        ]
+      },
+      {
+        "id": "node1",
+        "capabilities": [
+          "numa"
+        ]
+      }
+    ],
+    "links": [
+      {
+        "id": "link-cpu0-npu0",
+        "endpoint_device_ids": [
+          "cpu0",
+          "npu0"
+        ],
+        "directed": false,
+        "bandwidth": {
+          "value": 107374182400,
+          "unit": "byte/s",
+          "mode": "objective",
+          "on_unknown": "exclude_objective"
+        },
+        "latency": {
+          "value": 0.00001,
+          "unit": "second",
+          "mode": "objective",
+          "on_unknown": "exclude_objective"
+        },
+        "domain_id": "supernode-a"
+      },
+      {
+        "id": "link-npu0-npu1",
+        "endpoint_device_ids": [
+          "npu0",
+          "npu1"
+        ],
+        "directed": false,
+        "bandwidth": {
+          "value": 214748364800,
+          "unit": "byte/s",
+          "mode": "objective",
+          "on_unknown": "exclude_objective"
+        },
+        "latency": {
+          "value": 0.000002,
+          "unit": "second",
+          "mode": "objective",
+          "on_unknown": "exclude_objective"
+        },
+        "cost": {
+          "unit_price": "0.000000001",
+          "currency": "CNY",
+          "unit": "byte_transferred",
+          "mode": "objective",
+          "on_unknown": "exclude_objective"
+        },
+        "domain_id": "supernode-a"
+      }
+    ],
+    "domains": [
+      {
+        "id": "supernode-a",
+        "kind": "supernode",
+        "member_physical_node_ids": [
+          "node0",
+          "node1"
+        ],
+        "capabilities": [
+          "collective",
+          "cross-node-region"
+        ]
+      }
+    ]
+  }
+}

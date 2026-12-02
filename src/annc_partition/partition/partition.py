@@ -612,9 +612,7 @@ class ScopeHeuristic:
 
             hardware = self.hardware
             if hardware is None:
-                hardware = Hardware.from_payload({
-                    "devices": [{"id": "cpu0", "type": "cpu"}], "links": [], "host": "cpu0",
-                })
+                hardware = Hardware.cpu_only()
             elif isinstance(hardware, (str, Path)):
                 hardware = Hardware.load(hardware)
             elif isinstance(hardware, dict):
