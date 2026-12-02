@@ -117,7 +117,9 @@ CGC 模型（`model4.onnx`）接收已编码的特征向量，分别为两个任
 
 ### 2.1 获取模型
 
-本例使用 GitCode 用户 `gcw_DS17sIxY` 在个人测试仓库中提供的 `model4.onnx`（约 111 MiB）。已有同一文件时，直接在第 2.2 节指定其路径即可。首次下载时，若尚未安装 Git LFS，先执行 `sudo dnf install git-lfs`。在第 1.4 节使用的终端中，进入存放模型的目录，取出指定版本的文件。[示例模型来源](https://gitcode.com/gcw_DS17sIxY/onnxruntime/tree/a86cb19a6fe64c3c44e635453e95d69712961b3c/onnxruntime_test)
+使用 Git LFS 下载示例模型 [model4.onnx（约 111 MiB）](https://gitcode.com/gcw_DS17sIxY/onnxruntime/blob/a86cb19a6fe64c3c44e635453e95d69712961b3c/onnxruntime_test/model4.onnx)。已有该文件时，可直接[运行预测并比较延迟](#22-运行预测并比较延迟)。
+
+在第 1.4 节配置好环境的终端中执行以下命令。若尚未安装 Git LFS，先执行 `sudo dnf install git-lfs`。
 
 ```bash
 cd /path/to/models
