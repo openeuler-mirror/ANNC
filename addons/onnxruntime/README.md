@@ -22,9 +22,6 @@ export ANNC_ONNXRUNTIME_INCLUDE_DIR=<ORT_ROOT>/include/onnxruntime/core/session
 `build/lib/libannc_ep.so` 并安装到 `<prefix>/<libdir>/libannc_ep.so`。**EP 编译与宿主加载验收
 须使用 ORT 1.26.0 SDK/runtime**。
 
-> 与 `tensorflow_addons/` 的差异：TF addon 由 `ANNC_ENABLE_TENSORFLOW_ADDON` 控制且默认
-> 构建，本插件的开关 `ANNC_ENABLE_ONNXRUNTIME_EP` 默认关闭。
-
 > 状态：**运行时编译是唯一形态**（2026-09-29 起）。当前 EP 接受两类站点：
 > `abi=mlir_ciface`（固定 3D lhs + 2D rhs + 3D output 的预分配输出调用）与
 > `abi=annc_context_v3`（唯一入参为通用 kernel context，输出经回调分配，线程服务随上下文传入，
@@ -190,6 +187,8 @@ masked_mul 在 AArch64 显式使用 NEON，保持既有输入归约顺序、真�
 临时分配仍在每次调用内独立创建；同 Session 首调用并发有独立回归。
 
 ## 运行
+
+Python 程序的插件注册、首次示例和执行验证见[ONNX Runtime 用户指南](../../docs/getting-started/quickstart-onnx-runtime.md)。
 
 ```shell
 export ANNC_EP_PIPELINE=/abs/path/bin/annc-onnx-pipeline   # 缺省：本 .so 同目录 → ../bin → PATH

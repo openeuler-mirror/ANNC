@@ -20,15 +20,15 @@ REGEN_TF_PROTOS="NO"
 REGEN_ONNX_PROTOS="NO"
 # Framework frontends and addons (see the option block in CMakeLists.txt).
 # ENABLE_TENSORFLOW_ADDON stays empty until parsing finishes so that its
-# default can follow ENABLE_TENSORFLOW.
+# default can follow ENABLE_TF2ATIR_V2.
 ENABLE_TENSORFLOW="ON"
 ENABLE_TENSORFLOW_ADDON=""
 ENABLE_ONNX="ON"
 ENABLE_ONNXRUNTIME_EP="OFF"
 ENABLE_ONNX_STABLEHLO="OFF"
 ENABLE_TF2ATIR_V2="OFF"
-# Mutually exclusive framework selection. Empty keeps the legacy default
-# (TensorFlow + ONNX frontend, ORT EP off). --enable-tf / --enable-ort / --all
+# Mutually exclusive framework selection. By default both frontends are built
+# without runtime plugins. --enable-tf / --enable-ort / --all
 # resolve the four switches below after argument parsing.
 FRAMEWORK_MODE=""
 DRY_RUN="NO"
@@ -214,6 +214,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --regen-tf-protos             Regenerate minimal TensorFlow protobuf sources"
       echo "                                (also regenerates the ONNX protos while the ONNX frontend is enabled)"
       echo "  --regen-onnx-protos           Regenerate the ONNX protobuf sources (requires the ONNX frontend)"
+      echo "  Default: TensorFlow and ONNX frontend tools, no runtime plugins."
       echo "  Framework selection (mutually exclusive):"
       echo "    --enable-tf                 Only TensorFlow frontend + TensorFlow addons"
       echo "    --enable-ort                Only the ONNX Runtime acceleration stack:"
@@ -271,9 +272,8 @@ if [[ "${ANNC_GEMM_PACKAGE_DIR}" != /* ]]; then
   ANNC_GEMM_PACKAGE_DIR="${PWD}/${ANNC_GEMM_PACKAGE_DIR}"
 fi
 
-# Resolve the mutually exclusive framework selection.  The legacy default
-# (no selection flag) keeps the historical combination and still honors the
-# individual --disable-* switches.
+# Resolve the mutually exclusive framework selection. With no selection flag,
+# honor the individual --disable-* switches.
 case "${FRAMEWORK_MODE}" in
   tf)
     if [ -n "${_user_disable_tf}" ] || [ -n "${_user_disable_tf_addon}" ]; then
@@ -324,10 +324,8 @@ if [ "${ENABLE_ONNXRUNTIME_EP}" == "ON" ]; then
   ANNC_KERNEL_MLAS="ON"
 fi
 
-# The TensorFlow addon follows the TensorFlow framework switch unless it was
-# set explicitly; --disable-tensorflow already forces it off.
 if [ -z "${ENABLE_TENSORFLOW_ADDON}" ]; then
-  ENABLE_TENSORFLOW_ADDON="${ENABLE_TENSORFLOW}"
+  ENABLE_TENSORFLOW_ADDON="${ENABLE_TF2ATIR_V2}"
 fi
 
 # The V2 route takes the TensorFlow ABI and headers from the addon subtree

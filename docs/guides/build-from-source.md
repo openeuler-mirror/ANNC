@@ -4,12 +4,13 @@
 
 ## 一键构建（推荐）
 
+默认构建公共工具以及 TensorFlow、ONNX 两个前端，无需安装 TensorFlow 或 ONNX Runtime。
+
 ```shell
-./build.sh --install-prefix "$HOME/ANNC" --build-type Debug
+./build.sh --install-prefix "$HOME/ANNC"
 ```
 
-TensorFlow 1.15、TensorFlow 2.20 和 ONNX Runtime 的插件均安装到
-`<install-prefix>/${CMAKE_INSTALL_LIBDIR}`（通常是 `lib` 或 `lib64`）。
+构建插件时，按[TensorFlow 用户指南](../getting-started/quickstart-tf.md#1-构建-tensorflow-插件)或[ONNX Runtime 用户指南](../getting-started/quickstart-onnx-runtime.md#1-构建-annc-插件)准备依赖，再使用 `--enable-tf` 或 `--enable-ort`。两种插件都需要时使用 `--all`。所选插件安装到 `<install-prefix>/${CMAKE_INSTALL_LIBDIR}`（通常是 `lib` 或 `lib64`）。
 
 LLVM/MLIR 使用外部工具链（CMake `find_package`，不锁定版本），不再下载或编译 LLVM；nlohmann/json 由 CMake 在 configure 时 `FetchContent` 获取到 `third_party/json/`。openEuler 24.03 用系统 `llvm-toolset-20`；openEuler 22.03 仓库只有 LLVM/MLIR 12.0.1，需自建 LLVM/MLIR 20 并通过 `ANNC_LLVM_BIN` 或 `-DLLVM_DIR`/`-DMLIR_DIR` 指定，见[安装 ANNC](../getting-started/installation.md#4-llvm--mlir-与-nlohmannjson)。
 
@@ -46,13 +47,13 @@ export ANNC_LLVM_BIN=<LLVM 20 的 bin 目录>
 
 自建的安装树同样适用。若直接使用 LLVM 构建树而不安装，MLIR 的配置位于 `<llvm-build>/tools/mlir/cmake/modules`，需显式传 `-DMLIR_DIR`（该布局不在 `ANNC_LLVM_BIN` 的前缀推断范围内）。
 
-然后配置并构建。默认启用 TensorFlow addon，ABI 和 C++ 标准自动检测：
+然后配置并构建。需要 TensorFlow 插件时指定 `-DANNC_ENABLE_TENSORFLOW_ADDON=ON`，CMake 会根据 TensorFlow SDK 的编译参数检测 ABI 和 C++ 标准。
 
 ```shell
 mkdir -p build && cd build
 cmake -G Ninja .. \
   -DCMAKE_INSTALL_PREFIX="$HOME/ANNC" \
-  -DCMAKE_BUILD_TYPE=Debug
+  -DCMAKE_BUILD_TYPE=Release
 ninja && ninja install
 ```
 
@@ -66,7 +67,7 @@ ninja && ninja install
 - `--clean`：清理构建目录后重新构建
 - `--no-install-deps`：跳过 pybind11 / nanobind 自动安装（仅 `--enable-python` 相关）
 - `--annc-debug`：只以调试模式编译 ANNC 代码（`-g3 -O0 -UNDEBUG`），third_party 保持原构建类型、不重编
-- 框架选择（互斥）：`--enable-tf` 只构建 TF 前端/addon；`--enable-ort`（兼容别名 `--enable-ort-ep`）只构建 ORT 加速栈——ONNX 前端与 ORT EP 视为一个整体，总是同时构建；`--all` 构建 TF 前端、当前 TF 环境对应的插件（1.15 或 2.20）、ONNX 前端和 ORT EP。不传时保持历史默认（TF + ONNX 前端，ORT EP 关闭）
+- 框架选择（互斥）：`--enable-tf` 只构建 TF 前端/addon；`--enable-ort`（兼容别名 `--enable-ort-ep`）只构建 ORT 加速栈——ONNX 前端与 ORT EP 视为一个整体，总是同时构建；`--all` 构建 TF 前端、当前 TF 环境对应的插件（1.15 或 2.20）、ONNX 前端和 ORT EP。不传时构建两个前端，两个框架插件均关闭
 - `--enable-onnx-stablehlo`：准备 ONNX-MLIR 并构建 ONNX 的 StableHLO 前端（默认关闭，需启用 ONNX）
 - `--dry-run`：打印解析后的框架开关并退出，不 configure/build
 - `--disable-tensorflow`：关闭 TensorFlow 前端（`annc-tf2atir`、`annc-converter`、`annc-tf-pipeline`）及其 addon（legacy/custom 模式；与 `--enable-tf`/`--all` 冲突）
@@ -87,7 +88,7 @@ ninja && ninja install
 | `LLVM_ENABLE_RTTI` | `ON`/`OFF` | `ON`（首配默认，缓存值可 `-D` 覆盖） | 与 EH 同步；配置为 `OFF` 时同样报错退出。MLIR 的 `TypeID` 不依赖 C++ RTTI |
 | `ANNC_DEBUG` | `ON`/`OFF` | `OFF` | 只以调试模式编译 ANNC 自有代码（`-g3 -O0 -UNDEBUG`），third_party 构建类型不变、不重编；对应 `build.sh --annc-debug` |
 | `ANNC_ENABLE_TENSORFLOW` | `ON`/`OFF` | `ON` | 构建 TF 前端工具（`annc-tf2atir`、`annc-converter`、`annc-tf-pipeline`）并编译预生成的 TF proto（proto 由 `build.sh` 或脚本预生成）；对应 `build.sh --disable-tensorflow` |
-| `ANNC_ENABLE_TENSORFLOW_ADDON` | `ON`/`OFF` | 跟随 `ANNC_ENABLE_TENSORFLOW` | 构建并安装 TF addon（`annc_optimizer`、`annc_fused_op`、`annc_jit_cache`）及其测试；为 `ON` 要求 `ANNC_ENABLE_TENSORFLOW=ON`；对应 `build.sh --disable-tensorflow-addon` |
+| `ANNC_ENABLE_TENSORFLOW_ADDON` | `ON`/`OFF` | `OFF`（首次配置时同时启用 TF V2 和 TF 前端则为 `ON`） | 构建并安装 TF addon（`annc_optimizer`、`annc_fused_op`），启用插件测试；为 `ON` 要求 `ANNC_ENABLE_TENSORFLOW=ON`；对应 `build.sh --disable-tensorflow-addon` |
 | `ANNC_ENABLE_ONNX` | `ON`/`OFF` | `ON` | 构建 ONNX 前端（`annc-onnx2atir` 及其 GTest）并编译预生成的 ONNX proto（proto 由 `build.sh` 或脚本预生成）；对应 `build.sh --disable-onnx` |
 | `ANNC_ENABLE_ONNXRUNTIME_EP` | `ON`/`OFF` | `OFF` | 构建并安装 ONNX Runtime EP 插件 `libannc_ep.so`（`addons/onnxruntime/`）；要求 `ANNC_ENABLE_ONNX=ON`，对应 `build.sh --enable-ort`/`--all` |
 | `ANNC_ENABLE_ONNXRUNTIME_STABLEHLO` | `ON`/`OFF` | `OFF` | 构建 ONNX → StableHLO 转换工具，依赖 `third-party/onnx-mlir` 及其配套构建树；由 `build.sh --enable-onnx-stablehlo` 开启 |
@@ -208,15 +209,15 @@ git -C third_party clone --depth 1 --branch v1.9.7 \
 `build-stablehlo/` 已被忽略）：
 
 ```shell
-export ANNC_LLVM_BIN=/home/crf/dev/annc/llvm20/bin
+export ANNC_LLVM_BIN=/path/to/llvm20/bin
 cmake -S . -B build-stablehlo -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=$(command -v gcc) \
   -DCMAKE_CXX_COMPILER=$(command -v g++) \
   -DCMAKE_CXX_FLAGS=-fPIC \
   -DANNC_ENABLE_TF2ATIR_V2=ON \
-  -DLLVM_DIR=/home/crf/dev/annc/llvm20/lib/cmake/llvm \
-  -DMLIR_DIR=/home/crf/dev/annc/llvm20/lib/cmake/mlir
+  -DLLVM_DIR=/path/to/llvm20/lib/cmake/llvm \
+  -DMLIR_DIR=/path/to/llvm20/lib/cmake/mlir
 cmake --build build-stablehlo --target \
   "stablehlo/stablehlo/dialect/libStablehloOps.a"
 ```
@@ -268,9 +269,14 @@ cmake --build build-v2    # 产物 build-v2/libannc_graph_rewriter.so
 ```shell
 export PATH="$HOME/ANNC/bin:$PATH"
 
-which annc-opt annc-asm                 # 工具是否可用
-python3 -m pytest tests/                # Python 测试
-cd build && ctest --output-on-failure   # C++ 单元测试（GTest，随开关注册）
+printf 'module {}\n' | annc-opt
+```
+
+正常输出空模块后，可继续按用户指南运行[TensorFlow 示例](../getting-started/quickstart-tf.md#2-运行推荐模型)或[ONNX Runtime 自检](../getting-started/quickstart-onnx-runtime.md#14-验证插件安装)。开发验证按所选构建组合运行相应套件。
+
+```shell
+python3 -m pytest tests/
+ctest --test-dir build --output-on-failure
 ```
 
 ### 覆盖率报告（gcov）
