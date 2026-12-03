@@ -71,8 +71,8 @@ if report.errors:
 | `control_flow_crossing` | 控制边跨越目标边界。 |
 | `resource_crossing` | resource/variant 句柄跨越目标边界。 |
 | `save_restore_crossing` | save/restore 结构跨越目标边界。 |
-| `custom_crossing` | 自定义算子跨越目标边界。 |
-| `boundary_dtype_unknown` | 边界张量 dtype 无法观测。 |
+| `custom_crossing` | 自定义算子的跨目标数据端口须有一致且受通信支持的类型证据。可使用生产方的 `OutputTypes`、消费者相应输入端口的 `InputTypes` 或注册算子定义；不允许控制边跨越目标。 |
+| `boundary_dtype_unknown` | 切分器会对类型未知的数据边复用 reader 的端口类型观测（例如读取 `Cast.DstT`）。仍无法确定类型时报告此错误。 |
 
 ### 4.2 warning
 

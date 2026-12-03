@@ -12,6 +12,12 @@ from annc_partition.reader.graph import (
     OpCategory,
     shared_infrastructure_nodes,
 )
+from annc_partition.reader.tensors import (
+    boundary_dtype,
+    dtype_supported,
+    node_defs,
+    tensor_port,
+)
 
 if TYPE_CHECKING:
     from annc_partition.partition import CutCandidate
@@ -102,7 +108,7 @@ class PartitionValidator:
         self._check_boundary_edges(
             candidate, view, side_of, compute, entries
         )
-        self._check_op_crossing(candidate, view, entries)
+        self._check_op_crossing(candidate, view, graph_def, entries)
         self._check_boundary_signatures(candidate, entries)
         report = ValidationReport.build(entries)
         logger.debug(
@@ -350,6 +356,7 @@ class PartitionValidator:
         self,
         candidate: "CutCandidate",
         view: GraphView,
+        graph_def: Any,
         entries: list,
     ) -> None:
         code_by_category = {
@@ -358,10 +365,15 @@ class PartitionValidator:
             OpCategory.SAVE_RESTORE: "save_restore_crossing",
             OpCategory.CUSTOM: "custom_crossing",
         }
+        defs = node_defs(graph_def)
         for edge in candidate.boundary_edges:
             source = view.node(edge.source)
             if source is None:
                 continue
+            if source.category == OpCategory.CUSTOM and not edge.control:
+                dtype = boundary_dtype(view, defs, source, tensor_port(edge.tensor))
+                if dtype is not None and dtype == edge.dtype and dtype_supported(dtype):
+                    continue
             code = code_by_category.get(source.category)
             if code is not None:
                 self._entry(

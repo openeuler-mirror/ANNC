@@ -6,7 +6,7 @@ import re
 from typing import Any, Mapping
 
 from annc_partition.common.errors import CommunicationContractError
-from annc_partition.reader.graph import GraphNode, GraphView
+from annc_partition.reader.graph import GraphNode, GraphView, OpCategory
 
 _TENSOR_RE = re.compile(r"^(?P<node>[^:]+)(?::(?P<port>\d+))?$")
 
@@ -177,6 +177,63 @@ def observed_shape(
     return None
 
 
+def _consumer_dtype(node_def: Any, op_def: Any, port: int) -> str | None:
+    """Look up a flat data-input index across scalar and variadic OpDef arguments."""
+    for arg in op_def.input_arg:
+        width = 1
+        if arg.number_attr or arg.type_list_attr:
+            name = arg.number_attr or arg.type_list_attr
+            attr = node_def.attr.get(name)
+            if attr is None:
+                attr = next(
+                    (a.default_value for a in op_def.attr
+                     if a.name == name and a.HasField("default_value")),
+                    None,
+                )
+            if attr is None:
+                return None
+            width = attr.i if arg.number_attr else len(attr.list.type)
+        if port < width:
+            if arg.is_ref:
+                return "ref"
+            if arg.type_list_attr:
+                return _dtype_name(attr.list.type[port])
+            enum = _op_arg_type(node_def, op_def, arg)
+            return _dtype_name(enum) if enum else None
+        port -= width
+    return None
+
+
+def boundary_dtype(
+    view: GraphView, defs: Mapping[str, Any], node: GraphNode, port: int
+) -> str | None:
+    """Resolve one wire dtype, checking custom outputs against their data consumers."""
+    if node.category != OpCategory.CUSTOM:
+        return observed_dtype(node, defs.get(node.name), port)
+
+    from tensorflow.python.framework import op_def_registry
+
+    types = set()
+    if node.output_dtypes:
+        if port >= len(node.output_dtypes):
+            return None
+        types.add(node.output_dtypes[port])
+    for edge in view.outgoing(node.name):
+        if edge.control or tensor_port(edge.tensor) != port:
+            continue
+        consumer = view.nodes[edge.target]
+        if consumer.input_dtypes:
+            if edge.index >= len(consumer.input_dtypes):
+                return None
+            types.add(consumer.input_dtypes[edge.index])
+        op_def = op_def_registry.get(consumer.op)
+        if op_def is not None:
+            dtype = _consumer_dtype(defs[edge.target], op_def, edge.index)
+            if dtype is not None:
+                types.add(dtype)
+    return next(iter(types)) if len(types) == 1 else None
+
+
 def tensor_signature(
     view: GraphView,
     defs: Mapping[str, Any],
@@ -193,7 +250,7 @@ def tensor_signature(
         raise CommunicationContractError(
             f"{tensor!r} references unknown node {name!r}"
         )
-    dtype = observed_dtype(node, defs.get(name), port)
+    dtype = boundary_dtype(view, defs, node, port)
     if dtype is None:
         raise CommunicationContractError(
             f"{tensor!r} has no observable dtype; the communication contract "
