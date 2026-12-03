@@ -1,6 +1,7 @@
 #include <optional>
 #include <utility>
 
+#include "Dialect/Atir/Passes/GemmEpilogueShapeUtils.h"
 #include "Dialect/Atir/Passes/Passes.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -15,7 +16,9 @@ using namespace mlir;
 namespace atir {
 namespace {
 
-enum class EpilogueOpcode { Add, Mul, Relu };
+using namespace gemm_epilogue;
+
+enum class EpilogueOpcode { Add, Mul, Relu, Swish };
 enum class BroadcastKind { Scalar, N, Matrix };
 
 struct Step {
@@ -41,6 +44,8 @@ llvm::StringRef opcodeName(EpilogueOpcode opcode) {
       return "mul";
     case EpilogueOpcode::Relu:
       return "relu";
+    case EpilogueOpcode::Swish:
+      return "swish";
   }
   llvm_unreachable("unknown epilogue opcode");
 }
@@ -61,36 +66,60 @@ std::optional<BroadcastValue> unwrapBroadcast(Value value,
                                               RankedTensorType outputType) {
   SmallVector<Operation *> wrappers;
   auto outputShape = outputType.getShape();
-  while (auto broadcast = value.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
-    auto inputType =
-        dyn_cast<RankedTensorType>(broadcast.getOperand().getType());
-    if (!inputType || broadcast.getType().getShape() != outputShape)
+  while (true) {
+    Value operand;
+    ArrayRef<int64_t> dims;
+    Type resultType;
+    if (auto broadcast = value.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+      operand = broadcast.getOperand();
+      dims = broadcast.getBroadcastDimensions();
+      resultType = broadcast.getType();
+    } else if (auto broadcast =
+                   value.getDefiningOp<stablehlo::DynamicBroadcastInDimOp>()) {
+      operand = broadcast.getOperand();
+      dims = broadcast.getBroadcastDimensions();
+      resultType = broadcast.getType();
+    } else {
+      break;
+    }
+    auto inputType = dyn_cast<RankedTensorType>(operand.getType());
+    auto resultTensorType = dyn_cast<RankedTensorType>(resultType);
+    if (!inputType || !resultTensorType ||
+        resultTensorType.getShape() != outputShape)
       return std::nullopt;
-    SmallVector<int64_t> dims(broadcast.getBroadcastDimensions());
+    Operation *broadcast = value.getDefiningOp();
     if (inputType.getRank() == outputType.getRank()) {
-      if (dims.size() != static_cast<size_t>(inputType.getRank()))
+      // Equal ranked tensor types do not prove runtime identity for
+      // dynamic_broadcast_in_dim: output_dimensions may expand an extent
+      // from one to a larger value. Reuse the guarded shared helper.
+      if (identityBroadcastSource(broadcast) != operand)
         return std::nullopt;
-      bool identity = true;
-      for (int64_t i = 0; i < inputType.getRank(); ++i)
-        identity &= dims[i] == i;
-      if (!identity) return std::nullopt;
       wrappers.push_back(broadcast);
-      value = broadcast.getOperand();
+      value = operand;
       continue;
     }
     BroadcastKind kind;
     if (inputType.getRank() == 0) {
       kind = BroadcastKind::Scalar;
-    } else if (inputType.getRank() == 1 && dims.size() == 1 && dims[0] == 1) {
+    } else if (inputType.getRank() == 1 && dims.size() == 1 &&
+               dims[0] == 1 && !inputType.isDynamicDim(0) &&
+               !outputType.isDynamicDim(1) &&
+               inputType.getDimSize(0) == outputType.getDimSize(1)) {
+      // The fused kernel reads a rank-1 N operand without applying the
+      // original broadcast. This is valid only when its width is already
+      // the GEMM output width; otherwise tensor<1> -> tensor<N> would
+      // produce an out-of-bounds read. Unknown widths are rejected rather
+      // than compared as ShapedType::kDynamic == ShapedType::kDynamic.
       kind = BroadcastKind::N;
     } else if (inputType.getShape() == outputShape &&
-               inputType.getRank() == 2 && dims == SmallVector<int64_t>{0, 1}) {
+               inputType.getRank() == 2 &&
+               dims == ArrayRef<int64_t>{0, 1}) {
       kind = BroadcastKind::Matrix;
     } else {
       return std::nullopt;
     }
     wrappers.push_back(broadcast);
-    return BroadcastValue{broadcast.getOperand(), kind, std::move(wrappers)};
+    return BroadcastValue{operand, kind, std::move(wrappers)};
   }
 
   auto inputType = dyn_cast<RankedTensorType>(value.getType());
@@ -100,9 +129,18 @@ std::optional<BroadcastValue> unwrapBroadcast(Value value,
 
 bool isZeroScalar(Value value, SmallVectorImpl<Operation *> &wrappers) {
   SmallVector<Operation *> candidates;
-  while (auto broadcast = value.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
-    candidates.push_back(broadcast);
-    value = broadcast.getOperand();
+  while (true) {
+    if (auto broadcast = value.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+      candidates.push_back(broadcast);
+      value = broadcast.getOperand();
+    } else if (auto broadcast =
+                   value.getDefiningOp<stablehlo::DynamicBroadcastInDimOp>()) {
+      // Broadcasting a splat stays a splat whatever the dims are.
+      candidates.push_back(broadcast);
+      value = broadcast.getOperand();
+    } else {
+      break;
+    }
   }
   auto constant = value.getDefiningOp<stablehlo::ConstantOp>();
   if (!constant) return false;
@@ -137,22 +175,16 @@ DictionaryAttr buildEpilogueAttr(Builder &builder, ArrayRef<Step> steps) {
 std::optional<Value> unwrapResultBroadcasts(
     Value value, RankedTensorType outputType,
     SmallVectorImpl<Operation *> &wrappers) {
-  while (value.hasOneUse()) {
-    Operation *user = *value.getUsers().begin();
-    auto broadcast = dyn_cast<stablehlo::BroadcastInDimOp>(user);
-    if (!broadcast) break;
-    auto inputType =
-        dyn_cast<RankedTensorType>(broadcast.getOperand().getType());
+  while (Operation *user = singleRealUser(value)) {
+    Value source = identityBroadcastSource(user);
+    if (!source) break;
+    auto inputType = dyn_cast<RankedTensorType>(source.getType());
     if (!inputType || inputType.getShape() != outputType.getShape() ||
-        broadcast.getType().getShape() != outputType.getShape())
+        cast<RankedTensorType>(user->getResult(0).getType()).getShape() !=
+            outputType.getShape())
       break;
-    SmallVector<int64_t> dims(broadcast.getBroadcastDimensions());
-    if (dims.size() != static_cast<size_t>(inputType.getRank())) break;
-    bool identity = true;
-    for (int64_t i = 0; i < inputType.getRank(); ++i) identity &= dims[i] == i;
-    if (!identity) break;
-    wrappers.push_back(broadcast);
-    value = broadcast.getResult();
+    wrappers.push_back(user);
+    value = user->getResult(0);
   }
   return value;
 }
@@ -171,8 +203,90 @@ LogicalResult commit(stablehlo::DotOp dot) {
     auto carriedValue = unwrapResultBroadcasts(current, outputType, wrappers);
     if (!carriedValue) break;
     Value carried = *carriedValue;
-    Operation *user =
-        carried.hasOneUse() ? *carried.getUsers().begin() : nullptr;
+
+    // Swish diamond: carried feeds both logistic(carried) and
+    // mul(carried, logistic), and nothing else (shape scaffolding aside).
+    // Both ops become one step. Each diamond edge may pass through an
+    // identity broadcast wrapper — the TF Mul legalization. The user loops
+    // reject any other use (and duplicates), so no explicit use-count check
+    // is needed.
+    {
+      stablehlo::MulOp swishMul;
+      stablehlo::LogisticOp swishSigmoid;
+      SmallVector<Operation *> diamondWrappers;
+      Value chainSide = carried;
+      bool plain = true;
+      for (Operation *u : carried.getUsers()) {
+        if (isShapeScaffold(u)) continue;
+        if (auto candidate = dyn_cast<stablehlo::LogisticOp>(u)) {
+          plain &= !swishSigmoid;
+          swishSigmoid = candidate;
+          continue;
+        }
+        Operation *mulOp = u;
+        if (Value source = identityBroadcastSource(u)) {
+          // An identity wrapper of carried; it must lead straight to the
+          // mul and nowhere else.
+          Operation *inner = singleRealUser(u->getResult(0));
+          if (!inner) {
+            plain = false;
+            break;
+          }
+          mulOp = inner;
+          chainSide = u->getResult(0);
+        }
+        auto candidate = dyn_cast<stablehlo::MulOp>(mulOp);
+        plain &= candidate && !swishMul;
+        if (!plain) break;
+        swishMul = candidate;
+        if (mulOp != u) diamondWrappers.push_back(u);
+      }
+      Value sigmoidSide;
+      if (plain && swishMul && swishSigmoid &&
+          swishSigmoid.getOperand() == carried) {
+        for (Operation *u : swishSigmoid.getResult().getUsers()) {
+          if (isShapeScaffold(u)) continue;
+          Value side;
+          if (u == swishMul.getOperation()) {
+            side = swishSigmoid.getResult();
+          } else if (identityBroadcastSource(u) ==
+                     swishSigmoid.getResult()) {
+            if (singleRealUser(u->getResult(0)) != swishMul.getOperation()) {
+              plain = false;
+              break;
+            }
+            side = u->getResult(0);
+            diamondWrappers.push_back(u);
+          } else {
+            plain = false;
+            break;
+          }
+          if (sigmoidSide) {
+            plain = false;
+            break;
+          }
+          sigmoidSide = side;
+        }
+      } else {
+        plain = false;
+      }
+      if (plain && sigmoidSide &&
+          ((swishMul.getLhs() == chainSide &&
+            swishMul.getRhs() == sigmoidSide) ||
+           (swishMul.getRhs() == chainSide &&
+            swishMul.getLhs() == sigmoidSide))) {
+        steps.push_back({EpilogueOpcode::Swish, 0, BroadcastKind::Scalar,
+                         std::nullopt, swishMul.getOperation(),
+                         swishMul.getResult()});
+        chain.push_back(swishMul.getOperation());
+        chain.push_back(swishSigmoid.getOperation());
+        wrappers.append(diamondWrappers.begin(), diamondWrappers.end());
+        current = swishMul.getResult();
+        continue;
+      }
+    }
+
+    Operation *user = singleRealUser(carried);
     if (!user) break;
 
     if (auto add = dyn_cast<stablehlo::AddOp>(user)) {
@@ -232,7 +346,9 @@ LogicalResult commit(stablehlo::DotOp dot) {
 
   SmallVector<Value> inputs;
   for (const Step &step : steps) {
-    if (step.opcode == EpilogueOpcode::Relu) continue;
+    if (step.opcode == EpilogueOpcode::Relu ||
+        step.opcode == EpilogueOpcode::Swish)
+      continue;
     Value external = step.source->getOperand(step.inputIndex);
     auto unwrapped = unwrapBroadcast(external, outputType);
     if (!unwrapped) return failure();
@@ -264,6 +380,10 @@ LogicalResult commit(stablehlo::DotOp dot) {
   llvm::SmallPtrSet<Operation *, 16> liveChain(chain.begin(), chain.end());
   llvm::SmallPtrSet<Operation *, 16> liveWrappers;
   for (Operation *wrapper : wrappers) liveWrappers.insert(wrapper);
+  Operation *scope = fused->getParentOp();
+  // Chain ops, broadcast wrappers and the shape scaffolding between them die
+  // together: each layer only becomes dead once the next one is gone, so all
+  // three are swept in one fixpoint.
   bool changed;
   do {
     changed = false;
@@ -282,6 +402,14 @@ LogicalResult commit(stablehlo::DotOp dot) {
         op->erase();
         changed = true;
       }
+    }
+    SmallVector<Operation *> deadScaffolds;
+    scope->walk([&](Operation *op) {
+      if (op->use_empty() && isShapeScaffold(op)) deadScaffolds.push_back(op);
+    });
+    for (Operation *op : deadScaffolds) {
+      op->erase();
+      changed = true;
     }
     if (dot && dot->use_empty()) {
       dot.erase();
