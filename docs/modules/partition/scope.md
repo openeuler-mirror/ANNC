@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-01
+updated: 2026-12-02
 tags: [module, partition, scope]
 related:
   - README.md
@@ -16,7 +16,7 @@ related:
 
 ## 1. 职责与边界
 
-`partition/scope/` 实现自动 scope 规划：以原始 SavedModel 和模拟硬件为输入，选择完整 scope、按数据拓扑补全亲和性、生成放置与合并结果，并输出 schema v5 PartitionSpec。它只生成配置，独立校验由 `validate` 与通信复核承担。
+`partition/scope/` 实现自动 scope 规划：以原始 SavedModel 和硬件 SPEC 为输入，选择完整 scope、按数据拓扑补全亲和性、生成放置与合并结果，并输出 schema v5 PartitionSpec。它只生成配置，独立校验由 `validate` 与通信复核承担。
 
 - 输入：`SavedModelFile`、`Hardware`、可选 `OpAffinity`。
 - 输出：不可变 `PartitionSpec`，其 `origin.planning` 保留最终设备映射与能力状态。
@@ -26,7 +26,7 @@ related:
 
 | 文件 | 角色 |
 |---|---|
-| `scope/hardware.py` | `Device`、`Hardware`：唯一设备 id、`cpu`/`gpu` 类型、无向直连链路与 host。 |
+| `scope/hardware.py` | `Device`、`Hardware`：从硬件 SPEC 投影唯一设备 id、`cpu`/加速器类型、无向连通与 host。 |
 | `scope/affinity.py` | `OpAffinity`：CPU/GPU op 类型偏好，加载包内 `op-affinity.json` 或外部文件。 |
 | `scope/analysis.py` | `analyze_scopes()`：完整 scope 选择、类型判定、拓扑补全与共享基础设施识别。 |
 | `scope/placement.py` | `place_scopes()`：硬约束、同设备偏好、跨设备直连与局部合并。 |
@@ -40,7 +40,7 @@ related:
 
 ```bash
 annc-partition model/saved_model.pb -g scope \
-  --hardware config/hardware/simulated-cpu-gpu.json -o out/auto
+  --hardware config/hardware/hardware-spec.json -o out/auto
 annc-partition model/saved_model.pb -c out/auto/partition-spec.json -o out/replay
 ```
 
@@ -50,22 +50,32 @@ CLI 先在模型副本上剪枝，再对该副本自动分区；通过 `GraphPar
 
 `-g scope` 生成的 spec 不包含 `model.interface`；零签名模型需先用人工 v5 配置声明显式接口，再进入解析、校验与通信管线。
 
-硬件 JSON 结构：
+scope 投影使用的硬件 SPEC 字段：
 
 ```json
 {
-  "devices": [{"id": "cpu0", "type": "cpu"}, {"id": "gpu0", "type": "gpu"}],
-  "links": [["cpu0", "gpu0"]],
-  "host": "cpu0"
+  "schema_version": 1,
+  "cpu": {"value_source": "measured", "devices": [{"id": "cpu0"}]},
+  "xpu": {"value_source": "estimated", "devices": [{"id": "npu0", "kind": "npu"}]},
+  "communication": {
+    "value_source": "estimated",
+    "links": [{"id": "l0", "endpoint_device_ids": ["cpu0", "npu0"], "directed": false}]
+  }
 }
 ```
+
+以上仅展示拓扑投影所需字段，完整资源字段见 `config/hardware/hardware-spec.json`。`Hardware.from_payload()` 将 CPU 设备映射为 `cpu`，GPU/NPU 设备统一映射为加速器 `gpu`；host 取排序后的首个 CPU 设备；链路按无向连通处理。资源、成本、物理节点和通信域字段保留在硬件 SPEC 中，由后续规划模块消费。
+
+`directed=true` 当前只校验类型，不参与方向判定；这是已知限制，见 §7。
 
 ## 4. 不变量与跨模块约束
 
 ### 4.1 硬件与策略
 
-- `devices` 只含唯一 id 与 `cpu`/`gpu` 类型；`links` 是无向直连；`host` 指向 CPU 设备。
-- 模拟硬件承载拓扑假设，容量、时延、带宽与 kernel 支持保持 unknown。
+- `Hardware` 只保留投影后的唯一设备 id、`cpu`/`gpu` 类型、无向连通与 host；完整资源留在硬件 SPEC。
+- GPU/NPU 统一投影为加速器 `gpu`，内部复用 CPU/GPU 亲和策略；真实 kind 不进入投影类型。
+- host 取排序后的首个 CPU 设备；多 CPU 场景的 caller 归属由后续显式字段确定。
+- 硬件 SPEC 承载拓扑假设，容量、时延、带宽与 kernel 支持仍为 unknown。
 - 省略硬件时构造模拟 CPU-only，规划以 `cannot_split` 明确失败。
 - 默认亲和策略中 CPU 组与 GPU 组互斥；重叠、空项与非字符串项在加载时报错。
 
@@ -99,7 +109,7 @@ CLI 先在模型副本上剪枝，再对该副本自动分区；通过 `GraphPar
 ## 5. 修改与扩展指引
 
 - 调整亲和 op：修改 `op-affinity.json` 或提供 `--op-affinity`；同步 [tests/AGENTS.md](../../../tests/AGENTS.md) 覆盖矩阵。
-- 扩展硬件字段：在 `Hardware.from_payload()` 增加严格校验，保持“模拟、直连、unknown 能力”的语义。
+- 扩展拓扑字段：在 `Hardware.from_payload()` 同步 devices/links 的严格校验；资源、成本与通信域字段由硬件 SPEC 承载，不在 scope 投影中重复实现。
 - 调整补全或放置策略：保持确定性排序与稳定 id 取舍，补 `tests/test_scope_planner.py` 的变体用例。
 - 调整配置适配：同步 `_deployment_partitions()`、resolver 一致性核对与 [partition/README.md](README.md)。
 
@@ -116,10 +126,23 @@ ANNC_PARTITION_TEST_DLRM=model/saved_model.pb PYTHONPATH=src \
   python -m unittest tests.test_scope_cli.ScopeCliTests.test_dlrm_partition_and_load -v
 ```
 
-## 7. 关联项
+## 7. 已知限制与 TODO
+
+| 项 | 当前行为 | TODO |
+|---|---|---|
+| 有向链路 | `directed` 只校验布尔值，端点统一排序，连通性按无向判断。 | 将 `directed` 设为必填；在支持有向拓扑前拒绝 `true`，或保留方向并在依赖检查中按方向验证；补正向、反向和缺字段测试。 |
+| NPU 审计类型 | GPU/NPU 均投影为 `gpu`，`origin.planning.target_devices[].type` 无法区分真实设备类型。 | 分离内部亲和类别与审计类型，保留 `source_kind` 或真实 `kind`。 |
+| 多 CPU host | host 取字典序首个 CPU，不代表实际 caller 角色。 | 增加显式 `host_device_id`，或在存在多个 CPU 时拒绝并要求声明。 |
+| `schema_version` 类型 | 使用相等比较，`true` 与 `1.0` 可通过。 | 严格校验为整数并排除布尔值。 |
+| 旧硬件格式 | `{devices, links, host}` 直接报 unknown fields，不提供迁移提示。 | 增加旧格式识别与迁移诊断；是否保留兼容适配层待定。 |
+| 完整资源校验 | scope 只投影拓扑，不校验 compute/memory/cost/physical_nodes/domains。 | 另设硬件 SPEC 完整校验层，或在 `Hardware` 之外扩展。 |
+| custom op SPEC | `config/customop/customop-spec.json` 尚无加载器或 CLI 消费入口。 | 接入前保持草案状态，不把其中的设备支持与远程替换声明视为当前能力。 |
+| 配置级测试 | 未锁定随附硬件 SPEC 的设备 id、真实 kind、host、有向边和版本类型。 | 增加黑盒断言，覆盖正向、反向、缺字段、布尔与浮点版本。 |
+
+## 8. 关联项
 
 - 归属与候选结构：[partition/README.md](README.md)。
 - 配置契约与迁移：[spec.md](../spec.md)。
-- 模拟硬件示例：`config/hardware/simulated-cpu-gpu.json`。
+- 硬件 SPEC 示例：`config/hardware/hardware-spec.json`。
 - 独立校验：[validate.md](../validate.md)。
 - 静态结论边界：[架构设计](../../architecture.md) §4.2。

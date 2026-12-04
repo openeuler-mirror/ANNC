@@ -23,7 +23,7 @@ class ScopeCliTests(unittest.TestCase):
             {'name': 'input', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
             {'name': 'features/lookup', 'op': 'GatherV2', 'inputs': ['input'], 'attrs': {'T': 1}},
             {'name': 'layers/project', 'op': 'MatMul', 'inputs': ['features/lookup'], 'attrs': {'T': 1}}])
-        self.hw = Path(__file__).resolve().parents[1] / 'config/hardware/simulated-cpu-gpu.json'
+        self.hw = Path(__file__).resolve().parents[1] / 'config/hardware/hardware-spec.json'
 
     def cli(self, *args, seed='1'):
         return subprocess.run([sys.executable, '-m', 'annc_partition', self.model, *map(str, args)],

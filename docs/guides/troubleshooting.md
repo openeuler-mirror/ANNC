@@ -4,7 +4,7 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [guide, troubleshooting]
 related:
   - getting-started.md
@@ -38,6 +38,18 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 | `multiple MetaGraphDefs; select one with tags` | 多 MetaGraph 且未声明 tags。 | 在 `model.tags` 显式给出 tags。 |
 | `no MetaGraphDef matches tags` | tags 与模型不一致。 | 用 `inspect` 或导出脚本确认 tags。 |
 | `TensorFlow 2.20 is required` | 环境缺少 TF。 | `pip install -e ".[tf]"`。 |
+
+### 2.1 硬件 SPEC（scope）
+
+| 诊断片段 | 原因 | 处理 |
+|---|---|---|
+| `hardware spec has unknown fields ['devices','host','links']` | 使用旧的 `{devices, links, host}` 格式。 | 迁移为 `cpu`/`xpu`/`communication` 结构，字段示例见 [scope 模块](../modules/partition/scope.md)；旧格式适配仍为 TODO。 |
+| `hardware requires at least one CPU device` | 未声明 CPU 设备。 | 至少声明一个 CPU 设备作为 host。 |
+| `endpoint_device_ids references an unknown device` | 链路端点未在设备块中声明。 | 修正链路端点。 |
+| `kind must be one of ['gpu', 'npu']` | XPU 类型非法。 | 使用 `gpu` 或 `npu`。 |
+| `hardware schema_version must be 1` | 版本不匹配。 | 使用 `schema_version: 1`；布尔与浮点版本的严格拒绝仍为 TODO。 |
+
+`directed=true` 当前按无向连通处理，不能用于表达单向依赖；已知限制与计划见 [scope 模块](../modules/partition/scope.md) §7。
 
 ## 3. 配置（PartitionSpec）
 

@@ -4,12 +4,11 @@ type: architecture
 status: active
 owner: "@li-yancheng"
 created: 2026-10-16
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [architecture]
 related:
   - README.md
   - modules/README.md
-  - design/README.md
 ---
 
 # annc_partition 架构设计
@@ -183,6 +182,16 @@ manifest 的顶层 `interface` 记录接口来源、签名名和规范化映射�
 
 三目标及更多目标沿用现有 PartitionSpec 与区域 DAG 数据基础，后续扩展需要增加多 callee 部署单元、调用级 endpoint、嵌套调用和对应数值验收。未完成这些能力前，CLI 明确拒绝，不生成静态替代品。
 
+## 10. 关键设计决策
+
+`docs/design/` 目录已移除；长期保留的决策依据由本节和模块文档承接。
+
+- 显式接口不注入合成 SignatureDef：caller 由通信转换器按 `CommunicationPlan.interface` 重建 `serving_default`，callee 只保留调用签名，避免签名与真实图接口不一致。
+- resolver 只提出候选：`validate` 从原图和配置独立重算覆盖、互斥、原子性、边界与区域 DAG；任何 error 阻止通信与写出。
+- 审计身份固定：manifest 绑定模型哈希、计划哈希和接口映射哈希；静态阶段 `runtime_ready` 与 `numerically_validated` 固定为 false，`deployable=false`。
+- 硬件 SPEC 与 scope 投影分离：scope 只消费拓扑子集，GPU/NPU 统一映射为加速器 `gpu`；资源、成本、物理节点与通信域留给后续规划。已知限制见 [scope 模块](modules/partition/scope.md) §7。
+- 旧硬件格式 `{devices, links, host}` 不再接受；迁移到 `cpu`/`xpu`/`communication` 结构，旧格式兼容适配列为 TODO。
+
 ## Changelog
 
 | 变更总结 | 时间 | 修改人 |
@@ -190,3 +199,4 @@ manifest 的顶层 `interface` 记录接口来源、签名名和规范化映射�
 | 建立多目标切分、默认通信、gRPC 运行时与可复现审计架构；移除 legacy、手工接口与 Placeholder-only 路径；默认通信适配 schema v4 与自动 scope | 2026-11 | @li-yancheng |
 | 新增 schema v5 零签名显式接口：前置图绑定、显式活性剪枝、通信独立复核与 manifest 接口审计 | 2026-11-27 | @li-yancheng |
 | 补充文档 frontmatter、模块地图入口与门户链接 | 2026-11-30 | @li-yancheng |
+| 将显式接口、独立校验与审计决策并入架构；记录硬件 SPEC 投影限制 | 2026-12-02 | @li-yancheng |

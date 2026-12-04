@@ -1,5 +1,0 @@
-{
-  "devices": [{"id": "cpu0", "type": "cpu"}, {"id": "gpu0", "type": "gpu"}],
-  "links": [["cpu0", "gpu0"]],
-  "host": "cpu0"
-}

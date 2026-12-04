@@ -1,4 +1,4 @@
-"""Injected simulated devices and undirected direct connections; no discovery."""
+"""Project the hardware spec into the simulated scope topology; no discovery."""
 from __future__ import annotations
 
 import json
@@ -7,6 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from annc_partition.common.errors import PartitionSpecError
+
+_SCHEMA_VERSION = 1
+_TOP_FIELDS = {"schema_version", "cpu", "xpu", "communication"}
+_XPU_KINDS = {"gpu", "npu"}
 
 
 def read_json(path: str | Path) -> Any:
@@ -24,9 +28,16 @@ class Device:
 
 @dataclass(frozen=True)
 class Hardware:
+    """Legacy CPU/accelerator topology projected from one hardware spec."""
+
     devices: tuple[Device, ...]
     links: tuple[tuple[str, str], ...]
     host: str
+
+    @classmethod
+    def cpu_only(cls) -> Hardware:
+        """Default diagnostic topology: one CPU and no split target."""
+        return cls((Device("cpu0", "cpu"),), (), "cpu0")
 
     @classmethod
     def load(cls, path: str | Path) -> Hardware:
@@ -34,33 +45,103 @@ class Hardware:
 
     @classmethod
     def from_payload(cls, payload: Any) -> Hardware:
-        if not isinstance(payload, dict) or set(payload) != {"devices", "links", "host"}:
-            raise PartitionSpecError("hardware requires only devices, links and host")
-        items, links, host = payload["devices"], payload["links"], payload["host"]
-        if not isinstance(items, list) or not items:
-            raise PartitionSpecError("hardware.devices must be a non-empty list")
-        devices = {}
-        for item in items:
-            if not isinstance(item, dict) or set(item) != {"id", "type"}:
-                raise PartitionSpecError("hardware device requires only id and type")
-            name, kind = item["id"], item["type"]
-            if not isinstance(name, str) or not name.strip() or name in devices:
-                raise PartitionSpecError("hardware device id must be non-empty and unique")
-            if not isinstance(kind, str) or kind not in {"cpu", "gpu"}:
-                raise PartitionSpecError(f"hardware device {name!r}: unsupported type {kind!r}")
-            devices[name] = Device(name, kind)
-        if not isinstance(host, str) or host not in devices or devices[host].type != "cpu":
-            raise PartitionSpecError("hardware.host must name an existing CPU device")
-        if not isinstance(links, list):
-            raise PartitionSpecError("hardware.links must be a list of endpoint pairs")
-        normalized = set()
-        for link in links:
-            if (not isinstance(link, list) or len(link) != 2
-                    or any(not isinstance(n, str) or n not in devices for n in link)
-                    or link[0] == link[1]):
-                raise PartitionSpecError(f"hardware link has invalid endpoints: {link!r}")
-            normalized.add(tuple(sorted(link)))
-        return cls(tuple(devices[n] for n in sorted(devices)), tuple(sorted(normalized)), host)
+        """Project one hardware spec onto the legacy CPU/accelerator topology."""
+        if not isinstance(payload, dict):
+            raise PartitionSpecError("hardware spec must be a JSON object")
+        unknown = sorted(set(payload) - _TOP_FIELDS)
+        if unknown:
+            raise PartitionSpecError(f"hardware spec has unknown fields {unknown}")
+        missing = sorted(_TOP_FIELDS - set(payload))
+        if missing:
+            raise PartitionSpecError(f"hardware spec is missing fields {missing}")
+        if payload["schema_version"] != _SCHEMA_VERSION:
+            raise PartitionSpecError(
+                f"hardware schema_version must be {_SCHEMA_VERSION}"
+            )
+        devices = (
+            _devices(payload["cpu"], "cpu", "cpu")
+            + _devices(payload["xpu"], "xpu", "gpu")
+        )
+        ids = [device.id for device in devices]
+        if len(set(ids)) != len(ids):
+            raise PartitionSpecError("hardware device ids must be unique")
+        cpus = sorted(device.id for device in devices if device.type == "cpu")
+        if not cpus:
+            raise PartitionSpecError("hardware requires at least one CPU device")
+        links = _links(payload["communication"], set(ids))
+        return cls(
+            tuple(sorted(devices, key=lambda device: device.id)),
+            links,
+            cpus[0],
+        )
 
     def connected(self, left: str, right: str) -> bool:
         return left == right or tuple(sorted((left, right))) in self.links
+
+
+def _devices(payload: Any, block: str, legacy_type: str) -> tuple[Device, ...]:
+    if not isinstance(payload, dict):
+        raise PartitionSpecError(f"hardware.{block} must be an object")
+    items = payload.get("devices")
+    if not isinstance(items, list):
+        raise PartitionSpecError(f"hardware.{block}.devices must be a list")
+    devices = []
+    for index, item in enumerate(items):
+        label = f"hardware.{block}.devices[{index}]"
+        if not isinstance(item, dict):
+            raise PartitionSpecError(f"{label} must be an object")
+        device_id = item.get("id")
+        if not isinstance(device_id, str) or not device_id.strip():
+            raise PartitionSpecError(f"{label}.id must be a non-empty string")
+        if block == "xpu" and item.get("kind") not in _XPU_KINDS:
+            raise PartitionSpecError(
+                f"{label}.kind must be one of {sorted(_XPU_KINDS)}"
+            )
+        # Scope placement has one accelerator bucket; GPU and NPU both map to "gpu".
+        devices.append(Device(device_id, legacy_type))
+    return tuple(devices)
+
+
+def _links(
+    payload: Any, device_ids: set[str]
+) -> tuple[tuple[str, str], ...]:
+    if not isinstance(payload, dict):
+        raise PartitionSpecError("hardware.communication must be an object")
+    items = payload.get("links")
+    if not isinstance(items, list):
+        raise PartitionSpecError("hardware.communication.links must be a list")
+    links = set()
+    link_ids = set()
+    for index, item in enumerate(items):
+        label = f"hardware.communication.links[{index}]"
+        if not isinstance(item, dict):
+            raise PartitionSpecError(f"{label} must be an object")
+        link_id = item.get("id")
+        if not isinstance(link_id, str) or not link_id.strip():
+            raise PartitionSpecError(f"{label}.id must be a non-empty string")
+        if link_id in link_ids:
+            raise PartitionSpecError(f"hardware link ids must be unique: {link_id!r}")
+        link_ids.add(link_id)
+        endpoints = item.get("endpoint_device_ids")
+        if not isinstance(endpoints, list) or len(endpoints) != 2:
+            raise PartitionSpecError(
+                f"{label}.endpoint_device_ids must contain exactly two ids"
+            )
+        first, second = endpoints
+        if (
+            not isinstance(first, str)
+            or not isinstance(second, str)
+            or first == second
+        ):
+            raise PartitionSpecError(
+                f"{label}.endpoint_device_ids must name two distinct devices"
+            )
+        if first not in device_ids or second not in device_ids:
+            raise PartitionSpecError(
+                f"{label}.endpoint_device_ids references an unknown device"
+            )
+        if not isinstance(item.get("directed", False), bool):
+            raise PartitionSpecError(f"{label}.directed must be a boolean")
+        # Scope placement checks connectivity, not direction; normalize every link.
+        links.add(tuple(sorted((first, second))))
+    return tuple(sorted(links))

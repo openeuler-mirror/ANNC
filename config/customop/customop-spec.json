@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "spec_kind": "custom_op",
+  "op_type": "<custom-op-type>",
+  "category": "custom",
+  "role": "remote_region_boundary",
+  "value_source": "estimated",
+  "placement": {
+    "supported_device_kinds": [
+      "cpu",
+      "gpu",
+      "npu"
+    ],
+    "verified_device_kinds": [],
+    "preferred_device_kind": null,
+    "requires_direct_link": true,
+    "required_capabilities": [
+      "custom_op_kernel"
+    ],
+    "atomic": true,
+    "splittable": false,
+    "boundary_kind": "remote_call",
+    "region_kind": "<region-kind>",
+    "remote_region": {
+      "name": "<remote-region-name>",
+      "name_source_attr": "<attribute-name>"
+    },
+    "preserve_input_order": true,
+    "preserve_logical_names": true,
+    "allowed_actions": [
+      "keep_atomic",
+      "replace_with_remote_call"
+    ],
+    "rejected_actions": [
+      "split",
+      "replicate",
+      "reorder_inputs"
+    ]
+  },
+  "dependencies": {
+    "compute": {
+      "flops": {
+        "value": null,
+        "unit": "flop",
+        "mode": "hard",
+        "on_unknown": "reject"
+      },
+      "achieved_throughput": {
+        "value": null,
+        "unit": "op/s",
+        "mode": "hard",
+        "on_unknown": "reject"
+      },
+      "dtypes": [],
+      "compute_class": "<compute-class>",
+      "accelerator_required": false
+    },
+    "memory": {
+      "peak": {
+        "value": null,
+        "unit": "byte",
+        "mode": "hard",
+        "on_unknown": "reject"
+      },
+      "workspace": {
+        "value": null,
+        "unit": "byte",
+        "mode": "objective",
+        "on_unknown": "exclude_objective"
+      }
+    },
+    "bandwidth": {
+      "memory": {
+        "value": null,
+        "unit": "byte/s",
+        "mode": "hard",
+        "on_unknown": "reject"
+      },
+      "interconnect": {
+        "value": null,
+        "unit": "byte/s",
+        "mode": "hard",
+        "on_unknown": "reject"
+      },
+      "communication_volume": {
+        "value": null,
+        "unit": "byte",
+        "mode": "objective",
+        "on_unknown": "exclude_objective"
+      }
+    }
+  },
+  "io": {
+    "input_count": null,
+    "output_count": null,
+    "dynamic_arity": true,
+    "input_order": "positional",
+    "logical_name_attr": null,
+    "input_types_attr": null,
+    "output_types_attr": null,
+    "output_shapes_attr": null,
+    "input_groups": [],
+    "outputs": [],
+    "required_attributes": {}
+  },
+  "cost": {
+    "billing_basis": "device_hour",
+    "unit_price": null,
+    "currency": "CNY",
+    "mode": "objective",
+    "on_unknown": "exclude_objective"
+  },
+  "execution": {
+    "custom_op_library_required": true,
+    "library_hint": null,
+    "kernel_support": "unknown",
+    "deployable": false
+  },
+  "evidence": {
+    "kind": "declared",
+    "source": "<declaration>",
+    "version": "1",
+    "collected_at": "2026-12-02T00:00:00Z",
+    "method": "<method>",
+    "notes": [
+      "Fill this contract per custom op before planning."
+    ]
+  }
+}
