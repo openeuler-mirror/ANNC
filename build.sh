@@ -54,10 +54,18 @@ _user_kdnn_lib_variant_set=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --build-type)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --build-type requires a build type" >&2
+        exit 1
+      fi
       BUILD_TYPE="$2"
       shift 2
       ;;
     --install-prefix)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --install-prefix requires a path" >&2
+        exit 1
+      fi
       INSTALL_PREFIX="$2"
       shift 2
       ;;
