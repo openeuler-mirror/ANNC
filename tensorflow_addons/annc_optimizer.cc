@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <spawn.h>
 
 #include <algorithm>
 #include <atomic>
@@ -477,59 +478,72 @@ Status ANNCOptimizer::InvokePipeline(const std::string& input_file,
             << (pipeline_work_dir.empty() ? "<pipeline-default>"
                                           : pipeline_work_dir);
 
-  pid_t pid = fork();
-
-  if (pid < 0) {
-    return errors::Internal(absl::StrCat("Failed to fork child process: ",
-                            strerror(errno)));
-  } else if (pid == 0) {
-    if (!annc_verbose_) {
-      int null_fd = open("/dev/null", O_RDWR);
-      if (null_fd >= 0) {
-        dup2(null_fd, STDOUT_FILENO);
-        dup2(null_fd, STDERR_FILENO);
-        close(null_fd);
-      }
-    }
-
-    std::vector<char*> argv;
-    argv.push_back(const_cast<char*>(pipeline_path_.c_str()));
-    argv.push_back(const_cast<char*>("--input_graphdef"));
-    argv.push_back(const_cast<char*>(input_file.c_str()));
-    argv.push_back(const_cast<char*>("--output_graphdef"));
-    argv.push_back(const_cast<char*>(output_file.c_str()));
-    if (!pipeline_work_dir.empty()) {
-      argv.push_back(const_cast<char*>("--work_dir"));
-      argv.push_back(const_cast<char*>(pipeline_work_dir.c_str()));
-    }
-    if (keep_temp_files_ || !pipeline_work_dir.empty()) {
-      argv.push_back(const_cast<char*>("--keep_temps"));
-    }
-    if (annc_verbose_) {
-      argv.push_back(const_cast<char*>("--verbose"));
-    }
-    if (batch_size_ > 0) {
-      static std::string batch_size_str;
-      batch_size_str = std::to_string(batch_size_);
-      argv.push_back(const_cast<char*>("--batch_size"));
-      argv.push_back(const_cast<char*>(batch_size_str.c_str()));
-    }
-    if (!backend_.empty()) {
-      argv.push_back(const_cast<char*>("--backend"));
-      argv.push_back(const_cast<char*>(backend_.c_str()));
-    }
-    for (const std::string& tensor : output_tensors) {
-      argv.push_back(const_cast<char*>("--output_tensor"));
-      argv.push_back(const_cast<char*>(tensor.c_str()));
-    }
-    argv.push_back(nullptr);
-
-    unsetenv("LD_PRELOAD");
-    execv(pipeline_path_.c_str(), argv.data());
-    _exit(127);
-  } else {
-    return WaitForProcess(pid, "annc-tf-pipeline");
+  // Build arguments and the sanitized environment in the parent. A fork child
+  // of the multithreaded TensorFlow host must not allocate or mutate environ.
+  std::vector<char*> argv;
+  argv.push_back(const_cast<char*>(pipeline_path_.c_str()));
+  argv.push_back(const_cast<char*>("--input_graphdef"));
+  argv.push_back(const_cast<char*>(input_file.c_str()));
+  argv.push_back(const_cast<char*>("--output_graphdef"));
+  argv.push_back(const_cast<char*>(output_file.c_str()));
+  if (!pipeline_work_dir.empty()) {
+    argv.push_back(const_cast<char*>("--work_dir"));
+    argv.push_back(const_cast<char*>(pipeline_work_dir.c_str()));
   }
+  if (keep_temp_files_ || !pipeline_work_dir.empty()) {
+    argv.push_back(const_cast<char*>("--keep_temps"));
+  }
+  if (annc_verbose_) {
+    argv.push_back(const_cast<char*>("--verbose"));
+  }
+  std::string batch_size_str;
+  if (batch_size_ > 0) {
+    batch_size_str = std::to_string(batch_size_);
+    argv.push_back(const_cast<char*>("--batch_size"));
+    argv.push_back(const_cast<char*>(batch_size_str.c_str()));
+  }
+  if (!backend_.empty()) {
+    argv.push_back(const_cast<char*>("--backend"));
+    argv.push_back(const_cast<char*>(backend_.c_str()));
+  }
+  for (const std::string& tensor : output_tensors) {
+    argv.push_back(const_cast<char*>("--output_tensor"));
+    argv.push_back(const_cast<char*>(tensor.c_str()));
+  }
+  argv.push_back(nullptr);
+
+  std::vector<char*> envp;
+  for (char** env = environ; env && *env; ++env) {
+    if (std::strncmp(*env, "LD_PRELOAD=", 11) != 0) envp.push_back(*env);
+  }
+  envp.push_back(nullptr);
+
+  posix_spawn_file_actions_t file_actions;
+  int spawn_error = posix_spawn_file_actions_init(&file_actions);
+  if (spawn_error != 0) {
+    return errors::Internal(absl::StrCat("Failed to initialize process spawn: ",
+                            strerror(spawn_error)));
+  }
+  if (!annc_verbose_) {
+    spawn_error = posix_spawn_file_actions_addopen(
+        &file_actions, STDOUT_FILENO, "/dev/null", O_RDWR, 0);
+    if (spawn_error == 0) {
+      spawn_error = posix_spawn_file_actions_addopen(
+          &file_actions, STDERR_FILENO, "/dev/null", O_RDWR, 0);
+    }
+  }
+
+  pid_t pid = -1;
+  if (spawn_error == 0) {
+    spawn_error = posix_spawn(&pid, pipeline_path_.c_str(), &file_actions,
+                              nullptr, argv.data(), envp.data());
+  }
+  posix_spawn_file_actions_destroy(&file_actions);
+  if (spawn_error != 0) {
+    return errors::Internal(absl::StrCat("Failed to spawn annc-tf-pipeline: ",
+                            strerror(spawn_error)));
+  }
+  return WaitForProcess(pid, "annc-tf-pipeline");
 }
 
 Status ANNCOptimizer::WaitForProcess(pid_t pid, const std::string& process_name) {

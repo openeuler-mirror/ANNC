@@ -1,6 +1,7 @@
 #include "annc_fused_op_jit.h"
 
 #include <dlfcn.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -101,21 +102,26 @@ Status RunJitTool(const std::vector<std::string>& args, const char* tool_name) {
               << " argc=" << args.size();
   }
 
-  pid_t pid = fork();
-  if (pid < 0) {
-    return errors::Internal("Failed to fork ", tool_name, ": ",
-                            std::strerror(errno));
+  // Build both vectors before spawning: a fork child of a multithreaded process
+  // must not allocate or modify the environment before exec.
+  std::vector<char*> argv;
+  argv.reserve(args.size() + 1);
+  for (const std::string& arg : args) {
+    argv.push_back(const_cast<char*>(arg.c_str()));
   }
-  if (pid == 0) {
-    std::vector<char*> argv;
-    argv.reserve(args.size() + 1);
-    for (const std::string& arg : args) {
-      argv.push_back(const_cast<char*>(arg.c_str()));
-    }
-    argv.push_back(nullptr);
-    unsetenv("LD_PRELOAD");
-    execvp(argv[0], argv.data());
-    _exit(errno == ENOENT ? 127 : 126);
+  argv.push_back(nullptr);
+  std::vector<char*> envp;
+  for (char** env = environ; env && *env; ++env) {
+    if (std::strncmp(*env, "LD_PRELOAD=", 11) != 0) envp.push_back(*env);
+  }
+  envp.push_back(nullptr);
+
+  pid_t pid;
+  const int spawn_error = posix_spawnp(&pid, argv[0], nullptr, nullptr,
+                                       argv.data(), envp.data());
+  if (spawn_error != 0) {
+    return errors::Internal("Failed to spawn ", tool_name, ": ",
+                            std::strerror(spawn_error));
   }
 
   int status = 0;
