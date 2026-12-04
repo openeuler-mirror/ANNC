@@ -11,7 +11,7 @@ from annc_partition.common.errors import (
     PartitionResolveError,
     stable_json_bytes,
 )
-from annc_partition.reader.graph import GraphView
+from annc_partition.reader.graph import GraphView, OpCategory
 from annc_partition.reader.reader import SavedModelFile
 from annc_partition.reader.tensors import (
     node_defs,
@@ -21,6 +21,7 @@ from annc_partition.reader.tensors import (
     shape_from_json,
     shape_to_json,
 )
+from annc_partition.spec.interface import ExplicitInterfaceSpec, ExplicitTensorSpec, normalise_tensor
 
 _PLACEHOLDER_OPS = frozenset({"Placeholder", "PlaceholderWithDefault"})
 
@@ -105,6 +106,74 @@ class ModelInterfaceSpec:
 
 #: A graph-bound explicit interface is the same immutable contract object.
 ResolvedInterface = ModelInterfaceSpec
+
+
+def interface_from_fetches(
+    model: SavedModelFile, fetches: tuple[str, ...], *, custom_ops: Any = None
+) -> ExplicitInterfaceSpec:
+    """Declare fetches and find the placeholders needed to feed them."""
+    if model.meta_graph.signature_def:
+        raise PartitionResolveError(
+            "model.interface is only valid when the selected MetaGraph has no "
+            f"SignatureDef; available={sorted(model.meta_graph.signature_def)}"
+        )
+    view = GraphView.from_graph_def(model.graph_def, label=model.path, custom_ops=custom_ops)
+    defs = node_defs(model.graph_def)
+    outputs = []
+    for value in fetches:
+        alias, separator, ref = value.partition("=")
+        tensor = normalise_tensor(ref if separator else value, "--fetch")
+        node_name, port = parse_tensor(tensor)
+        name = alias if separator else (tensor if port else node_name)
+        outputs.append(_fetch_tensor(name, tensor, "--fetch", view, defs))
+
+    inputs = []
+    pending = [parse_tensor(item.tensor)[0] for item in outputs]
+    visited = set()
+    while pending:
+        name = pending.pop()
+        if name in visited:
+            continue
+        visited.add(name)
+        node = view.node(name)
+        if node is None:
+            raise PartitionResolveError(f"--fetch dependency references unknown node {name!r}")
+        if node.op in _PLACEHOLDER_OPS:
+            inputs.append(_fetch_tensor(name, f"{name}:0", "--fetch input", view, defs))
+        else:
+            pending.extend(edge.source for edge in view.incoming(name))
+    if not inputs:
+        raise PartitionResolveError("--fetch outputs have no reachable placeholder to use as a public input")
+    return ExplicitInterfaceSpec(inputs=tuple(inputs), outputs=tuple(outputs))
+
+
+def _fetch_tensor(
+    name: str, tensor: str, label: str, view: GraphView, defs: dict[str, Any],
+) -> ExplicitTensorSpec:
+    node_name, port = parse_tensor(tensor)
+    node = view.node(node_name)
+    if node is None:
+        raise PartitionResolveError(
+            f"{label}.tensor {tensor!r} references unknown node "
+            f"{node_name!r}"
+        )
+    node_def = defs.get(node_name)
+    arity = _output_arity(node_def)
+    if arity is not None and port >= arity:
+        raise PartitionResolveError(
+            f"{label}.tensor {tensor!r} requests port {port}, but "
+            f"{node.op!r} exposes {arity} output(s)"
+        )
+    if node.category == OpCategory.CUSTOM:
+        dtype = node.output_dtypes[port] if port < len(node.output_dtypes or ()) else None
+    else:
+        dtype = observed_dtype(node, node_def, port)
+    if dtype is None:
+        raise PartitionResolveError(
+            f"{label}.tensor {tensor!r} has no observable dtype; the "
+            "explicit interface must not fill one in"
+        )
+    return ExplicitTensorSpec(name, tensor, dtype, observed_shape(node, node_def, port))
 
 
 def resolve_explicit_interface(

@@ -45,11 +45,14 @@ related:
 | `-c`、`--config PATH` | 二选一 | PartitionSpec v5 JSON 文件。 |
 | `-g`、`--heuristic ID` | 二选一 | 内置启发式 id，当前为 `scope`。 |
 | `--hardware PATH` | 否 | 模拟设备、链路与 host 的 JSON，仅与 `-g scope` 搭配。 |
+| `--fetch [NAME=]NODE[:PORT]` | 否 | 运行切分时为零签名模型声明输出，可重复使用。省略端口时取 0。可配合自动切分或未声明接口的手动 SPEC。 |
 | `--op-affinity PATH` | 否 | 覆盖包内算子亲和策略的 JSON，仅与 `-g scope` 搭配。 |
 | `--custom-ops PATH` | 否 | TensorFlow 未注册算子的 customop 契约：`PATH` 为单个契约文件或契约目录；缺省读取被切分模型同目录的 `customop/`（未给 `--merge` 时即 `SAVED_MODEL` 同目录），两种来源都可缺省。 |
 | `-o`、`--output DIR` | 是 | 产物目录；每次运行原子发布一份完整结果。 |
 | `-v`、`--verbose` | 否 | 可重复；`-v` 输出 INFO，`-vv` 输出 DEBUG。 |
 | `-V`、`--version` | 否 | 输出版本号并退出。 |
+
+例如，`--fetch scores=head/scores:0 --fetch head/classes:1` 会导出名为 `scores` 和 `head/classes:1` 的输出。省略别名时，端口 0 使用节点名，其他端口使用完整张量名。工具沿所选输出向上查找依赖，遇到 `Placeholder` 或 `PlaceholderWithDefault` 即将其作为公开输入。输出类型和形状取自原图，未注册算子的输出类型也可由 customop 契约提供，未知维度保留为 unknown。生成的接口写入 `partition-spec.json` 和 caller 的 `serving_default`。已有签名或接口声明时会报告冲突。
 
 执行契约：
 

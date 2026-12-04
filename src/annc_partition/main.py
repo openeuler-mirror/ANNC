@@ -82,6 +82,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         draft = GraphPartitioner().plan(
             model,
             config_path=partition_config,
+            fetches=cli.get_fetches(),
             heuristic=heuristic,
             prune_dead=True,
             custom_ops=custom_ops,

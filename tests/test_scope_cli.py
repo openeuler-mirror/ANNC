@@ -9,9 +9,9 @@ import tempfile
 import unittest
 
 try:
-    from tests.helpers import write_inference_model
+    from tests.helpers import write_inference_model, write_model
 except ImportError:  # unittest discovery
-    from helpers import write_inference_model
+    from helpers import write_inference_model, write_model
 
 
 class ScopeCliTests(unittest.TestCase):
@@ -58,12 +58,42 @@ class ScopeCliTests(unittest.TestCase):
         self.assertEqual(Path(self.model).read_bytes(), raw)
         self.assertEqual((self.path / 'model.pb').read_bytes(), before)
 
+    def test_fetches_build_and_replay_signature_without_model_spec(self):
+        nodes = [
+            {'name': 'x', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            {'name': 'unused', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            {'name': 'dense/mm', 'op': 'MatMul', 'inputs': ['x', 'x'], 'attrs': {'T': 1}},
+            {'name': 'dense/copy', 'op': 'Identity', 'inputs': ['dense/mm'],
+             'attrs': {'T': 1}},
+        ]
+        self.model = write_model(self.path, nodes)
+        out = self.path / 'auto'
+        args = ('-g', 'scope', '--hardware', self.hw)
+        run = self.cli(*args, '--fetch', 'copied=dense/copy:0', '--fetch', 'dense/mm', '-o', out)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        spec = json.loads((out / 'partition-spec.json').read_bytes())
+        interface = spec['model']['interface']
+        self.assertEqual([i['name'] for i in interface['inputs']], ['x'])
+        self.assertEqual({i['name']: (i['tensor'], i['dtype']) for i in interface['outputs']},
+                         {'copied': ('dense/copy:0', 'float32'), 'dense/mm': ('dense/mm:0', 'float32')})
+        replay = self.path / 'replay'
+        result = self.cli('-c', out / 'partition-spec.json', '-o', replay)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for file in out.rglob('*'):
+            if file.is_file():
+                self.assertEqual(file.read_bytes(), (replay / file.relative_to(out)).read_bytes())
+        self.model = write_inference_model(self.path, nodes)
+        signed = self.cli(*args, '--fetch', 'dense/mm', '-o', self.path / 'signed')
+        self.assertEqual(signed.returncode, 2)
+        self.assertIn('SignatureDef', signed.stderr)
+
     def test_invalid_options_and_policy_leave_no_output(self):
         policy = self.path / 'bad.json'
         policy.write_text('{"cpu": ["MatMul"], "gpu": ["MatMul"]}')
         for args, message in (
             (('-g', 'scope'), 'CPU-only'),
             (('-g', 'scope', '--hardware', self.hw, '--op-affinity', policy), 'both groups'),
+            (('-c', 'unused.json', '--model-spec', 'other.json'), 'unrecognized arguments'),
             (('-c', 'unused.json', '--hardware', self.hw), 'requires --heuristic scope'),
             (('-c', 'unused.json', '--op-affinity', policy), 'requires --heuristic scope'),
         ):

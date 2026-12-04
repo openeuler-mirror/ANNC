@@ -19,6 +19,7 @@ from annc_partition.reader.interface import (
     InterfaceTensor,
     ModelInterfaceSpec,
     ResolvedInterface,
+    interface_from_fetches,
     interface_mapping_sha256,
     resolve_explicit_interface,
 )
@@ -48,6 +49,7 @@ __all__ = [
     "control_flow_regions",
     "format_text",
     "inspect_path",
+    "interface_from_fetches",
     "interface_mapping_sha256",
     "resolve_explicit_interface",
     "scope_index",

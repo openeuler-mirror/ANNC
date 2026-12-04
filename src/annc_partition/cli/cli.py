@@ -57,6 +57,8 @@ class Cli(argparse.ArgumentParser):
             help=f"built-in heuristic id: {sorted(BUILTIN_HEURISTICS)} "
             "(scope uses simulated hardware)",
         )
+        self.add_argument("--fetch", action="append", metavar="[NAME=]NODE[:PORT]",
+                          help="public output for a signature-less model; repeat for multiple outputs")
         self.add_argument("--hardware", metavar="PATH", help="simulated devices/links/host JSON; default is simulated CPU-only")
         self.add_argument("--op-affinity", metavar="PATH", help="optional small cpu/gpu op-type policy JSON")
         self.add_argument("--merge", action="store_true", help="merge two SavedModels using a named-field boundary contract before partitioning")
@@ -115,6 +117,9 @@ class Cli(argparse.ArgumentParser):
         """Injected simulated hardware path, if given."""
         return self._options["hardware"]
 
+    def get_fetches(self) -> tuple[str, ...]:
+        return tuple(self._options["fetches"])
+
     def get_op_affinity(self) -> str | None:
         """Optional operator-affinity policy path."""
         return self._options["op_affinity"]
@@ -146,6 +151,7 @@ class Cli(argparse.ArgumentParser):
         if (args.hardware is not None or args.op_affinity is not None) and args.heuristic != "scope":
             self.error("--hardware/--op-affinity requires --heuristic scope")
         self._options = {
+            "fetches": args.fetch or [],
             "model": args.model,
             "config": args.config,
             "heuristic": args.heuristic,

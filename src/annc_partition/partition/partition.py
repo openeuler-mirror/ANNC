@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -22,6 +22,7 @@ from annc_partition.reader.graph import (
 )
 from annc_partition.reader.interface import (
     ResolvedInterface,
+    interface_from_fetches,
     resolve_explicit_interface,
 )
 from annc_partition.reader.reader import SavedModelFile
@@ -715,6 +716,7 @@ class GraphPartitioner:
         heuristic: Heuristic | str | None = None,
         prune_dead: bool = False,
         custom_ops: Any = None,
+        fetches: tuple[str, ...] = (),
     ) -> PartitionPlan:
         """Resolve exactly one candidate source without independent validation.
 
@@ -729,26 +731,43 @@ class GraphPartitioner:
             raise PartitionSpecError(
                 "exactly one of config_path or heuristic must be provided"
             )
-        pruned_model, pruned_nodes = model, ()
-        if config_path is None and prune_dead:
-            pruned_model, pruned_nodes = prune_dead_nodes(model)
         if isinstance(config_path, PartitionSpec):
-            spec = config_path
+            manual = config_path
         elif config_path is not None:
-            spec = load_partition_spec(config_path)
+            manual = load_partition_spec(config_path)
         else:
-            spec = self._heuristic(heuristic).propose(pruned_model)
+            manual = None
+        declaration = manual
+        if fetches:
+            if manual is not None and manual.interface is not None:
+                raise PartitionSpecError("--fetch conflicts with an existing model.interface declaration")
+            generated = interface_from_fetches(model, fetches, custom_ops=custom_ops)
+            if manual is not None:
+                manual = replace(manual, interface=generated)
+                declaration = manual
+            else:
+                declaration = PartitionSpec(model.sha256, interface=generated)
+        interface = declaration.interface if declaration is not None else None
         resolved_interface = (
-            resolve_explicit_interface(
-                pruned_model, spec.interface, custom_ops=custom_ops
-            )
-            if spec.interface is not None
+            resolve_explicit_interface(model, interface, custom_ops=custom_ops)
+            if interface is not None
             else None
         )
-        if prune_dead and config_path is not None:
+        pruned_model, pruned_nodes = model, ()
+        if prune_dead:
             pruned_model, pruned_nodes = prune_dead_nodes(
-                model, spec, resolved_interface=resolved_interface
+                model, declaration, resolved_interface=resolved_interface
             )
+        if manual is not None:
+            spec = manual
+        else:
+            spec = self._heuristic(heuristic).propose(pruned_model)
+            if interface is not None:
+                spec = replace(spec, interface=interface)
+            elif spec.interface is not None:
+                resolved_interface = resolve_explicit_interface(
+                    pruned_model, spec.interface, custom_ops=custom_ops
+                )
         resolver = PartitionSpecResolver(pruned_model, custom_ops=custom_ops)
         candidate = resolver.resolve(spec)
         side_summary = ",".join(
