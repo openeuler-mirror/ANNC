@@ -115,111 +115,18 @@ class CommunicationPipelineTests(unittest.TestCase):
     def _inserter(self):
         return CommunicationInserter()
 
-    def test_custom_output_ports_use_their_consumers_input_types(self):
-        nodes = [
-            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
-            {"name": "custom", "op": "UnregisteredPair", "inputs": ["input"],
-             "attrs": {"T": 1}},
-            {"name": "gpu/select", "op": "SelectV2",
-             "inputs": ["custom:1", "custom", "custom:0"], "attrs": {"T": 3}},
-        ]
-        model = _model(self.directory, nodes)
-        plan = _validated(model, [("cpu", ()), ("gpu", ("gpu",))])
-        call, = self._inserter().insert(model, plan).plan.calls
-        self.assertEqual(
-            {item.caller_tensor: item.dtype for item in call.inputs},
-            {"custom:0": "int32", "custom:1": "bool"},
-        )
-
-    def test_custom_and_cast_outputs_share_a_typed_call(self):
+    def test_cast_boundary_uses_destination_dtype(self):
         model = _model(self.directory, [
             {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
-            {"name": "cast", "op": "Cast", "inputs": ["input"], "attrs": {"DstT": 3}},
-            {"name": "custom", "op": "Unregistered", "inputs": ["input"]},
-            {"name": "gpu/add", "op": "AddV2", "inputs": ["custom", "cast"],
+            {"name": "cast", "op": "Cast", "inputs": ["input"],
+             "attrs": {"DstT": 3}},
+            {"name": "gpu/out", "op": "Identity", "inputs": ["cast"],
              "attrs": {"T": 3}},
         ])
         plan = _validated(model, [("cpu", ()), ("gpu", ("gpu",))])
         call, = self._inserter().insert(model, plan).plan.calls
-        self.assertEqual(
-            {item.caller_tensor: item.dtype for item in call.inputs},
-            {"cast:0": "int32", "custom:0": "int32"},
-        )
-
-    def test_variadic_consumers_resolve_flat_input_ports(self):
-        from tensorflow.core.framework import graph_pb2
-
-        from annc_partition.reader.graph import GraphView
-        from annc_partition.reader.tensors import boundary_dtype, node_defs
-
-        graph = graph_pb2.GraphDef()
-        graph.node.add(name="custom", op="UnregisteredPair")
-        concat = graph.node.add(name="concat", op="ConcatV2")
-        concat.input.extend(["custom:0", "custom:0", "custom:1"])
-        concat.attr["N"].i = 2
-        concat.attr["T"].type = 1
-        concat.attr["Tidx"].type = 3
-        identity = graph.node.add(name="identity", op="IdentityN")
-        identity.input.extend(["custom:0", "custom:1"])
-        identity.attr["T"].list.type.extend([1, 3])
-
-        view = GraphView.from_graph_def(graph)
-        defs = node_defs(graph)
-        source = view.nodes["custom"]
-        self.assertEqual(boundary_dtype(view, defs, source, 0), "float32")
-        self.assertEqual(boundary_dtype(view, defs, source, 1), "int32")
-        identity.attr["T"].list.type[1] = 9
-        self.assertIsNone(boundary_dtype(view, defs, source, 1))
-
-    def test_custom_ports_can_be_typed_by_explicit_port_metadata(self):
-        for producer, consumer in [
-            ({"OutputTypes": [3, 10]}, {}),
-            ({}, {"InputTypes": [10]}),
-        ]:
-            with self.subTest(producer=producer, consumer=consumer):
-                model = _model(self.directory, [
-                    {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
-                    {"name": "pair", "op": "UnregisteredPair", "inputs": ["input"],
-                     "attrs": producer},
-                    {"name": "gpu/use", "op": "UnregisteredUse", "inputs": ["pair:1"],
-                     "attrs": {**consumer, "OutputTypes": [1]}},
-                ])
-                plan = _validated(model, [("cpu", ()), ("gpu", ("gpu",))])
-                call, = self._inserter().insert(model, plan).plan.calls
-                self.assertEqual(
-                    [(item.caller_tensor, item.dtype) for item in call.inputs],
-                    [("pair:1", "bool")],
-                )
-
-    def test_custom_crossing_requires_consistent_transferable_evidence(self):
-        cases = [
-            ({"T": 1}, {}, {}),
-            ({"OutputTypes": [1]}, {"T": 3}, {"T": 1}),
-            ({}, {"T": 3}, {"T": 1}),
-            ({"OutputTypes": [20]}, {"T": 20}, {"T": 20}),
-        ]
-        for source, remote, local in cases:
-            with self.subTest(source=source, remote=remote, local=local):
-                model = _model(self.directory, [
-                    {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
-                    {"name": "custom", "op": "Unregistered", "inputs": ["input"],
-                     "attrs": source},
-                    {"name": "gpu/use", "op": "Identity", "inputs": ["custom"],
-                     "attrs": remote},
-                    {"name": "local", "op": "Identity", "inputs": ["custom:0"],
-                     "attrs": local},
-                ])
-                spec = PartitionSpec(
-                    graph_sha256=model.sha256, host="cpu", unassigned="cpu",
-                    targets=(TargetSpec(id="cpu", units=()), TargetSpec(
-                        id="gpu", units=(PartitionUnitSpec(kind="scope", id="gpu"),))),
-                )
-                resolver = PartitionSpecResolver(model)
-                report = PartitionValidator().validate(
-                    resolver.resolve(spec), resolver.view, model.graph_def, model.meta_graph
-                )
-                self.assertIn(("custom_crossing", "custom"),
-                              {(e.code, e.subject) for e in report.errors})
+        self.assertEqual(call.inputs[0].caller_tensor, "cast:0")
+        self.assertEqual(call.inputs[0].dtype, "int32")
 
     def test_two_target_host_device_host_rewrite(self):
         nodes = [

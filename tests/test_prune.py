@@ -45,6 +45,50 @@ class PruneTests(unittest.TestCase):
         path.write_bytes(data)
         return SavedModelReader().read(str(path))
 
+    def test_live_loop_keeps_unused_exit_and_dead_loop_is_pruned(self):
+        import tensorflow as tf
+        from tensorflow.core.protobuf import saved_model_pb2
+
+        saved = saved_model_pb2.SavedModel()
+        meta = saved.meta_graphs.add()
+        with tf.Graph().as_default():
+            v2 = tf.compat.v1.control_flow_v2_enabled()
+            tf.compat.v1.disable_control_flow_v2()
+            try:
+                x = tf.compat.v1.placeholder(tf.int32, shape=())
+
+                def loop(name):
+                    return tf.compat.v1.while_loop(
+                        lambda i, y: i < 3, lambda i, y: (i + 1, y + 1),
+                        (tf.constant(0), x), name=name,
+                    )
+
+                unused, output = loop("live")
+                loop("dead")
+                meta.CopyFrom(tf.compat.v1.train.export_meta_graph())
+            finally:
+                if v2:
+                    tf.compat.v1.enable_control_flow_v2()
+        meta.meta_info_def.tags.append("serve")
+        signature = meta.signature_def["serving_default"]
+        signature.inputs["x"].name = x.name
+        signature.outputs["y"].name = output.name
+        model = self._model(saved.SerializeToString())
+        pruned, removed = prune_dead_nodes(model)
+        self.assertNotIn(unused.op.name, removed)
+        self.assertTrue(any(n.startswith("dead/") for n in removed))
+        self.assertEqual(len(pruned.meta_graph.collection_def["while_context"].bytes_list.value), 1)
+        with tf.Graph().as_default():
+            tf.compat.v1.train.import_meta_graph(pruned.meta_graph)
+
+        from annc_partition.communication.transform import (
+            CommunicationTransformError, _filter_collections,
+        )
+
+        present = {n.name for n in pruned.graph_def.node}
+        with self.assertRaisesRegex(CommunicationTransformError, unused.op.name):
+            _filter_collections(pruned.meta_graph, present - {unused.op.name})
+
     @staticmethod
     def _bytes(nodes, signature=None, object_graph=False, extras=False):
         from tensorflow.core.protobuf import saved_model_pb2

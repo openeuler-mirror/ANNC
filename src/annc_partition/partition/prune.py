@@ -21,6 +21,7 @@ from typing import Any, Mapping
 
 from annc_partition.common.errors import PartitionResolveError
 from annc_partition.partition.spec import PartitionSpec
+from annc_partition.reader.contexts import context_nodes
 from annc_partition.reader.graph import (
     GraphView,
     OpClassifier,
@@ -97,6 +98,7 @@ def prune_dead_nodes(
             if source not in retain:
                 retain.add(source)
                 stack.append(source)
+    _retain_live_loops(model.meta_graph, retain, producers, view.nodes)
     retain = frozenset(retain)
     dead = frozenset(view.nodes) - retain
     if not dead:
@@ -125,6 +127,36 @@ def prune_dead_nodes(
         source,
     )
     return pruned, tuple(sorted(dead))
+
+
+def _retain_live_loops(
+    meta: Any, retain: set[str], producers: Mapping[str, set[str]], nodes: Mapping[str, Any]
+) -> None:
+    """Close live loop metadata over graph inputs, including other loops."""
+    loops: dict[str, list[int]] = {}
+    contexts: dict[int, set[str]] = {}
+    for key in ("while_context", "cond_context"):
+        if key not in meta.collection_def:
+            continue
+        for raw in meta.collection_def[key].bytes_list.value:
+            refs, anchors = context_nodes(key, raw)
+            index = len(contexts)
+            contexts[index] = refs
+            for anchor in anchors:
+                loops.setdefault(anchor, []).append(index)
+
+    pending = list(retain.intersection(loops))
+    while pending:
+        name = pending.pop()
+        required = set(producers.get(name, ()))
+        for index in loops.get(name, ()):
+            required.update(contexts.pop(index, ()))
+        missing = {ref for ref in required if ref not in nodes}
+        if missing:
+            raise PartitionResolveError(f"live loop references missing nodes: {sorted(missing)}")
+        new = required - retain
+        retain.update(new)
+        pending.extend(new)
 
 
 def _variable_metadata_roots(
@@ -194,10 +226,16 @@ def _filter_collections(meta: Any, retain: frozenset[str]) -> tuple[str, ...]:
             if not nodes:
                 del meta.collection_def[key]
                 removed.append(key)
+        elif kind == "bytes_list" and key in {"while_context", "cond_context"}:
+            entries = collection.bytes_list.value
+            kept = [raw for raw in entries if context_nodes(key, raw)[0] <= retain]
+            del entries[:]
+            entries.extend(kept)
+            if not kept:
+                del meta.collection_def[key]
+                removed.append(key)
         elif kind is None:
             del meta.collection_def[key]
             removed.append(key)
-        # bytes_list carries serialized VariableDef / CondContextDef /
-        # WhileContextDef and other opaque metadata, not node names. Keep it
-        # untouched; all variable nodes are retained by the pruning closure.
+        # Other byte collections, including VariableDef, remain untouched.
     return tuple(removed)

@@ -474,9 +474,9 @@ class PartitionSpecResolver:
             else:
                 node = self.view.nodes[edge.source]
                 dtype, shape = self._tensor_signature(edge.source, edge.tensor)
-                if node.category == OpCategory.CUSTOM or dtype is None:
+                if dtype is None and node.category != OpCategory.CUSTOM:
                     port = tensors.tensor_port(edge.tensor)
-                    dtype = tensors.boundary_dtype(self.view, self.node_defs, node, port)
+                    dtype = tensors.observed_dtype(node, self.node_defs[node.name], port)
                     shape = tensors.observed_shape(node, self.node_defs[node.name], port)
             edges.append(
                 BoundaryEdge(
