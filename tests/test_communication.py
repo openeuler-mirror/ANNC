@@ -115,6 +115,19 @@ class CommunicationPipelineTests(unittest.TestCase):
     def _inserter(self):
         return CommunicationInserter()
 
+    def test_cast_boundary_uses_destination_dtype(self):
+        model = _model(self.directory, [
+            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
+            {"name": "cast", "op": "Cast", "inputs": ["input"],
+             "attrs": {"DstT": 3}},
+            {"name": "gpu/out", "op": "Identity", "inputs": ["cast"],
+             "attrs": {"T": 3}},
+        ])
+        plan = _validated(model, [("cpu", ()), ("gpu", ("gpu",))])
+        call, = self._inserter().insert(model, plan).plan.calls
+        self.assertEqual(call.inputs[0].caller_tensor, "cast:0")
+        self.assertEqual(call.inputs[0].dtype, "int32")
+
     def test_two_target_host_device_host_rewrite(self):
         nodes = [
             {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
