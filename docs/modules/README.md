@@ -22,6 +22,7 @@ related:
 | `main.py`、`cli/` | [cli.md](cli.md) | 命令行解析、阶段编排、退出码与输出契约 |
 | `common/` | [common.md](common.md) | 领域错误、日志通道、包内默认配置 |
 | `reader/` | [reader.md](reader.md) | SavedModel 静态读取、GraphView、接口解析、inspect |
+| `merge/` | [merge.md](merge.md) | 可选的双模型静态合并、显式映射与资源审计 |
 | `spec/` | [spec.md](spec.md) | PartitionSpec v5 契约、严格加载、规范化与哈希 |
 | `partition/` | [partition/README.md](partition/README.md) | 目标展开、剪枝、候选、边界与启发式入口 |
 | `partition/scope/` | [partition/scope.md](partition/scope.md) | 模拟硬件、scope 分析、放置、合并与自动配置 |
@@ -44,6 +45,7 @@ reader ──► partition ──► validate ──► communication ──► 
 ```
 
 - `reader` 只产生静态事实，供后续阶段消费。
+- 启用 `--merge` 时先生成独立合并模型及报告，再交给 reader；未启用时不经过合并。
 - `partition` 只生成候选与计划，合法性由 `validate` 独立判定。
 - `communication` 消费 `ValidatedPlan`，输出 `ConnectedPlan`。
 - `output` 只写出已通过切分校验与通信复核的产物。

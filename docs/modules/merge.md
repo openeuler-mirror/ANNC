@@ -1,0 +1,203 @@
+---
+title: 手工切分模型的静态合并
+type: module
+status: active
+owner: "@WuJunCode"
+created: 2026-12-04
+updated: 2026-12-07
+related:
+  - ../architecture.md
+  - cli.md
+  - reader.md
+---
+
+## 1. 职责与边界
+
+`merge/` 根据显式契约组合两个图式 TensorFlow SavedModel，在切分流程前生成独立模型副本。
+只改写顶层数据张量引用，控制依赖不明确时拒绝；不执行图、不平均权重、不推测编码、不新增网络调用。
+未开启 `--merge` 时主流程行为保持不变。所有输出仍为 `deployable=false`。
+
+## 2. 目录与关键文件
+
+| 文件 | 职责 |
+|---|---|
+| `contract.py` | 严格 JSON 契约、引用语法和诊断 |
+| `boundary.py` | 接口证据校验、命名字段自动绑定及保守删除计划 |
+| `facts.py` | 根据 OpDef 观察端口类型、形状、图引用及强连通分量 |
+| `merge.py` | 连接改写、元信息策略、资源复制、原子输出及审计 |
+| `binding.py` | 合并后在内存绑定切分哈希，校验并原子写回用户配置 |
+| `__init__.py` | 公共 API |
+
+## 3. 公共接口
+
+```python
+from annc_partition.merge import merge_models
+merged_pb = merge_models(
+    "inputs/a.pb", "inputs/b.pb", "merge.json", "merged",
+    partition_output="partitioned",
+)
+```
+
+返回合并目录中的 `saved_model.pb` 路径。错误抛出 `MergeError`，格式为 `code: subject: message`。
+模型读取错误继续使用 `ModelReadError`；文件系统失败由 CLI 统一诊断。
+
+CLI 先合并再切分：
+
+```bash
+annc-partition inputs/a.pb --merge --merge-model inputs/b.pb \
+  --merge-config merge.json --merge-output merged \
+  --config partition.json --output partitioned
+```
+
+四个 `--merge*` 参数必须成组提供。还需提供 `--config` 或 `--heuristic`。
+合并目录和切分目录必须独立；切分失败时保留已完成的合并目录及报告。
+
+### 3.1 契约示例
+
+以下为合成命名字段接口示例；节点路径和字段数量不固定。模型路径仍由 CLI 提供。
+
+```json
+{
+  "primary_call": "caller/call",
+  "secondary_inputs": "callee/inputs",
+  "secondary_output": "callee/result:0",
+  "metadata_owner": "secondary",
+  "non_owner_metadata": "reject",
+  "resources": "none",
+  "allow_unknown_signatures": true,
+  "colocation_policy": "reject"
+}
+```
+
+### 3.2 字段参考与自动规划
+
+以下八项全部必填，不自动选择策略；缺失、额外字段和重复 JSON 键均拒绝。
+
+| 字段 | 语义 |
+|---|---|
+| `primary_call` | primary 调用边界的节点名称，不带端口；不限制算子类型名称，须具备下述接口证据 |
+| `secondary_inputs` | secondary 输入边界节点名称；不限制算子类型名称，须具备下述接口证据 |
+| `secondary_output` | secondary 返回张量，必须显式包含 `:port`；当前支持单返回 |
+| `metadata_owner` | `primary` 或 `secondary`；选择签名以外的元信息底板，不自动判断 |
+| `non_owner_metadata` | `reject` 或 `discard`；另一侧其他元信息非空时拒绝或显式舍弃，并审计；签名单独处理 |
+| `resources` | `none`、`primary`、`secondary`、`graph_only`，见下文 |
+| `allow_unknown_signatures` | 布尔值；连接张量 dtype、rank 或维度未知时是否允许继续，不是公开 SignatureDef 的开关 |
+| `colocation_policy` | `reject` 或 `drop_deleted`；后者允许移除指向已删除节点的 `loc:@`，逐项审计 |
+
+配置仅包含上述八项，其他字段拒绝。每侧必须严格只有一个 MetaGraph。
+输入及输出 PB 的实际 SHA256 由工具自动计算并记录。
+
+自动规划根据用户指定的调用/输入/返回角色及模型内的命名字段证据连接，不以算子类型名称判断是否支持。
+配置中的三个接口代表调用方声明的直接张量连接意图；工具不从属性同名证明业务语义或编解码等价。
+当前支持下列元数据约定，不是任意手工切分图的自动发现：
+
+- 两侧必须提供非空、唯一、UTF-8 编码的 `NameList`；primary 与数据输入逐项对应，secondary 与输出端口逐项对应。
+- 输出数量优先从嵌入或已注册的 OpDef 取得；无法取得时，支持 `OutputTypes` 或 `T` 的非空类型列表作为接口声明。
+  这是明确支持的属性约定，不能用 `_output_shapes` 或算子名字猜测输出数量；caller 必须恰好一个输出，secondary 输出数必须与字段数一致。
+- 优先按完整字段 ID 精确匹配，不依赖顺序或固定数量；字段名内的冒号不自动删除。
+- 精确匹配失败时，仅在所有 secondary 字段具有 `:0`/`:1` 后缀、去除后字段唯一且全部匹配、每对字段均有已知兼容类型时，
+  才将其作为标记归一化。这是受证据约束的兼容规则，不把后缀当作张量端口；未知类型放行不能绕过该要求。
+- caller 的 `InputTypes` 如存在，数量必须与输入字段数一致，且与可观察输入类型及对应输出类型一致；
+  字段类型可由该声明或原输入张量提供，不伪造未知信息。
+- 唯一允许排除的额外 caller 字段仍为首位 `batch_size`，且对应张量必须可确认是 int32/int64 标量。
+  这是额外的兼容规则，不仅凭字段名称忽略输入；其他额外字段拒绝，判断依据写入报告。
+- secondary 返回可指定非零端口，不猜测多返回映射。边界类型/形状兼容性仍由合并引擎检查。
+- 自动删除两个边界节点；secondary 上游仅清理无外部消费者、无控制输入且不受可解析元信息保护的
+  Pack/Placeholder/Const/Identity。共享、有状态或未知算子保留；由此产生的重名冲突仍报错，不扩大删除范围。
+- 不生成控制绑定；边界控制输入及删除节点后仍需重接的控制依赖报错。已有无关控制依赖保留。
+- 内部计划及报告不包含空的 `control_bindings` 或 `control_consumer_counts`；控制依赖只检查和保留，不重接。
+- 生成的绑定、删除计划、辅助字段及 `contract.boundary_evidence` 写入报告；后者列出输出数量的来源、字段匹配方式和类型证据。
+  类型、端口、形状、引用和新增环继续由引擎校验。
+
+因此，更改算子类型名称不会直接导致拒绝；缺失上述字段/数量证据、归一化有歧义或类型冲突则明确报错。
+只有张量形状、只有算子名称，或者采用其他属性编码而没有当前支持的接口描述时，仍不能自动建立绑定。
+
+### 3.2.1 primary 签名保留规则
+
+1. 默认保留 primary 的全部签名，保留接口键、method、dtype 和 shape；与 metadata_owner 无关。
+2. 签名引用被替换张量时，依据生成的明确绑定更新张量引用。
+3. 签名引用已删除且无替代关系的节点或不存在的张量时报错，禁止静默删除。
+4. 检查 TensorInfo 的 dtype、shape 与合并图的已知信息是否兼容；未知信息在
+   `metadata.signature_observations` 中逐项记录，不伪造确定值，也不证明数值等价。
+5. primary 无签名时保持无签名，不使用 secondary 的中间接口；后续可用 PartitionSpec v5 的 `model.interface`。
+
+当前只支持 dense TensorInfo；稀疏或复合编码明确报错，不自动清除签名。
+
+### 3.3 资源策略
+
+- `none`：没有保留的变量节点、assets 声明或资源目录。其他有状态算子仍可能存在，静态检查不宣称无副作用。
+- `primary` / `secondary`：仅一个资源归属侧，必须与 metadata_owner 相同；另一侧不得保留变量或资源目录。复制 owner 的 `variables/`、`assets/`、`assets.extra/`；拒绝软链接资源树。
+- `graph_only`：明确仅做图结构组合，不复制 checkpoint/assets；即使包含变量也不声称可运行。报告列出变量及资源目录，适用于离线分析。
+
+不合并 checkpoint、不自动共享变量、不内联远端表，也不推断资源句柄的等价性。
+
+### 3.4 与切分规则的身份绑定
+
+启用 `--merge --config partition.json` 后，一条命令即可合并、绑定并切分，无需预生成或复制哈希。
+切分配置须包含 `model` 对象；`graph_sha256` 可以省略、为 null、空字符串或与本次合并哈希不同的值。
+合并成功后，工具用整个合并 PB 的实际 SHA256 替换内存配置中的该字段，严格校验其余配置，
+再原子写回**用户传入的 partition.json 文件**，并直接用内存中的已绑定规则执行切分。
+已有哈希正确时不重写文件；更新时发出日志，保留其他字段的 JSON 值，缩进统一为两空格。
+配置文件及其目录须可写；软链接配置拒绝写回。读取到写回间检测到内容变化时拒绝覆盖。
+写回失败则不进入切分；其他配置字段不合法则不写回。合并失败不修改配置；
+合并及绑定成功但后续切分失败时，合并模型和更新后的配置均保留，哈希仍指向已生成的模型。
+该更新不代表切分规则语义已被批准；节点规则仍须针对合并图，随后执行独立校验。
+未启用 `--merge` 时，严格检查配置中声明的哈希，不自动补齐、覆盖或写回。
+primary 无签名时，可在 PartitionSpec v5 中使用 `model.interface`；已有签名不可覆盖。
+启发式模式不需要预填切分哈希，但仍需可解析的公开接口及有效硬件描述。
+
+Python API `merge_models()` 仅生成合并模型。需要绑定配置时，显式调用公开 API
+`bind_partition_config(path, merged_sha256)`；该 API 返回已验证的内存 PartitionSpec 并完成上述写回。
+
+## 4. 不变量与跨模块约束
+
+- 输入 PB 和资源只读；新目录不存在才发布；部分输出失败清理 staging。
+- 输出目录不得包含或位于任一输入模型目录内，也不得与切分输出目录嵌套。
+- 保留输入模型的节点顺序；序列化确定；报告包含来源哈希、选择标签、完整契约、端口观测和改写消费者数。
+- 节点重名拒绝，不自动重命名。用户须在导出阶段命名空间隔离，并同步修复元信息。
+- 函数库合并：同名同内容去重，同名不同内容拒绝。函数体不切开，边界必须在顶层。
+- 使用两侧嵌入 OpDef 和运行环境注册表观察类型；无法观察时不造值。
+- 保留已有强连通分量内的循环；拒绝改接形成跨原分量的新环或新自环。不证明循环执行等价。
+- 只检查已知类型/形状兼容；字符串协议、batch 语义、稀疏布局、请求顺序需用户确认。
+- owner 的集合/SaverDef 保留并检查可直接解析的节点引用；opaque bytes 集合只列出供核验，不猜解。
+- TF2 object graph/captures 不支持：检测后报错，需恢复并重新导出；其他 MetaGraph 不随输出保留。
+- 合并成功不绕过原切分的自定义算子、资源、控制流及通信能力校验。
+
+## 5. 修改与扩展指引
+
+先扩展接口协议及独立测试，再扩展转换。不得凭节点同名、相同 shape 自动连线，不允许为了通过检查
+隐式增加 Cast/Reshape。状态合并、其他接口编码、命名空间和 TF2 导出的扩展条件见第 7 节。
+
+## 6. 测试与验证
+
+`tests/test_merge.py` 覆盖输入不可变、确定性、多端口、控制边、冲突、资源和元信息。
+`tests/test_merge_e2e.py` 黑盒验证 CLI 完整合并再切分；设置
+`ANNC_PARTITION_TEST_MERGE_NUMERIC=1` 后执行可运行合成图的数值检查，不推广到用户自定义算子图。
+
+```bash
+python -m unittest discover -s tests -p test_merge.py -v
+python -m unittest discover -s tests -v
+python tests/tools/coverage_report.py
+```
+
+## 7. 后续迭代与需要的信息
+
+当前支持命名字段协议的自动绑定、单返回连接、保守边界删除、primary 签名保留与校验，
+以及合并后切分哈希自动绑定。
+以下迭代针对当前明确不支持或证据不足的场景，不意味着自动放宽现有校验。
+
+| 迭代 | 待扩展能力及当前边界 | 所需额外信息 |
+|---|---|---|
+| I1 | 其他接口编码及多返回；当前不限制算子名称，但要求支持的命名字段与数量证据，且 caller 为单输出 | 其他切分工具的接口清单、字段属性编码、稳定字段 ID、输入输出对应关系和公开样例；多返回需要逐返回语义，不能猜测端口对应 |
+| I2 | 安全命名空间及两侧元信息组合；当前保留节点重名即报错，其他元信息选择单一 owner | 节点和函数重命名规则、Saver/资产/集合的引用编码，尤其是不透明集合的解析规范及冲突处理要求 |
+| I3 | 多源权重恢复和重新导出；当前仅复制单一 owner 的资源或选择 graph_only | 完整 checkpoint/assets、变量来源 ID、更新/共享语义、恢复代码和目标 TF 版本 |
+| I4 | 编解码、合批及控制依赖适配；当前仅直接张量连接，无法重接的控制依赖拒绝 | 边界算子源码或 ABI、序列化协议、batch 与请求顺序、稀疏/Ragged 表示，以及控制依赖涉及的副作用和执行顺序 |
+| I5 | TF2 对象图、函数体边界及复杂签名；当前不处理非空对象图、函数体内边界和非 dense TensorInfo | 原导出代码、ConcreteFunction/captures、对象图与函数签名，以及稀疏/复合接口的组成张量和重新导出方式 |
+| I6 | 可复用的运行等价验证流程；现有静态检查和合成图数值测试不能证明任意用户模型等价 | 可执行的原组合链或切分前模型、完整权重和算子环境、代表样本、预期输出、状态序列与误差阈值；已有外部验证证据应绑定模型、代码及环境版本 |
+| I7 | 性能与部署验证；当前静态合并不宣称可部署或性能等价 | 自定义算子库、CPU/GPU 运行环境、真实 batch、端到端 tracing、SLA、并发及外部资源依赖 |
+
+实际案例必须放在仓库外。仓库内代码、示例和测试只使用合成或公开模型。
+
+## 8. 关联项
+
+[系统架构](../architecture.md)、[CLI](cli.md)、[reader](reader.md)。

@@ -4,7 +4,7 @@ type: architecture
 status: active
 owner: "@li-yancheng"
 created: 2026-10-16
-updated: 2026-12-02
+updated: 2026-12-07
 tags: [architecture]
 related:
   - README.md
@@ -21,11 +21,12 @@ annc_partition 将一份 TensorFlow 2.20 SavedModel 转换为可独立加载的 
 
 当前约束：
 
-- 输入是单个 `saved_model.pb`；源文件与资源不可变。
+- 默认输入单个 `saved_model.pb`；可通过 `--merge` 和显式契约先组合两个图式 SavedModel。源文件与资源不可变，见 [合并模块](modules/merge.md)。
+- 合并模式会校验并原子更新用户切分配置中的 `model.graph_sha256`，将内存中已绑定的 PartitionSpec 交给切分；普通模式保持只读配置及严格身份检查。
 - CLI 的唯一产物路径是通信模型对，不再提供 Placeholder-only 纯静态输出。
 - 通信支持两个目标。三目标的 PartitionSpec、解析和独立校验保留用于后续多 callee 扩展，当前不写三目标模型。
 - 公开接口自动选择 `serving_default` 或唯一 SignatureDef；没有独立接口配置，也不猜测公开输入输出。
-- 不支持 legacy 远程调用桩、`partition.remote`、外置 callee 或人工跨图绑定。
+- 切分通信不支持 legacy 远程调用桩、`partition.remote` 或外置 callee；前置合并可显式恢复两个源模型的张量连接。
 - 静态证据固定 `deployable=false`，部署与数值结论必须来自绑定同一产物哈希的真实执行报告。
 
 ## 2. 处理管线
@@ -93,6 +94,20 @@ DLRM 的 BatchNorm 训练更新若不剪除，会把在线激活链错误拉入�
 scope 入口由 `hardware`、`affinity`、`analysis`、`placement` 和 `specification` 组成：读取模拟设备与算子偏好，选择完整 scope，按数据拓扑补全亲和性，再执行约束闭包、稳定放置与合法合并。它只生成 PartitionSpec，不替代独立校验。
 
 为适配两目标通信，公开 Placeholder 通过 `host_required` 固定在 caller，配置适配层再把同一物理设备上的分区合并为一个部署目标。底层放置 API 仍可表达多目标；只要最终存在多个非 host 设备目标，通信阶段就明确失败，不生成静态替代模型。自动配置的 origin 只保留最终设备映射和必要能力状态，不导出内部分析明细。
+
+### 4.3 切分前模型合并
+
+`--merge` 在 reader 主流程前组合两个图式 SavedModel。`merge_models()` 根据八项契约及
+模型内的命名字段、端口数量和类型证据生成连接与保守删除计划，在独立副本中改写并输出
+合并 PB 和审计报告；不按算子名称白名单推断接口，不恢复权重或执行图。
+元信息底板与公开接口来源分开：其他元信息选择显式 owner，签名始终保留 primary，
+未知类型和形状保持 unknown，缺失绑定、元信息冲突、未处理控制依赖或新增环均拒绝。
+
+合并完成后，主流程重新读取产物，以实际字节哈希通过 `bind_partition_config()` 校验、
+原子绑定用户的手工切分配置，并把同一内存 PartitionSpec 交给切分。后续的循环上下文保留、
+边界类型解析、切分及通信独立校验均使用公共管线，合并不绕过这些约束。
+切分失败时已经完成的合并产物和配置绑定保留；静态证据不宣称运行等价或可部署。
+字段参考、资源策略及扩展信息需求见 [合并模块](modules/merge.md)。
 
 ## 5. 独立切分校验
 

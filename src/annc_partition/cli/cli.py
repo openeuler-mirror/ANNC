@@ -47,7 +47,7 @@ class Cli(argparse.ArgumentParser):
             "-c",
             "--config",
             metavar="PATH",
-            help="PartitionSpec JSON file (schema v5)",
+            help="PartitionSpec JSON file (schema v5); --merge atomically updates its model.graph_sha256 after merging",
         )
         source.add_argument(
             "-g",
@@ -59,6 +59,10 @@ class Cli(argparse.ArgumentParser):
         )
         self.add_argument("--hardware", metavar="PATH", help="simulated devices/links/host JSON; default is simulated CPU-only")
         self.add_argument("--op-affinity", metavar="PATH", help="optional small cpu/gpu op-type policy JSON")
+        self.add_argument("--merge", action="store_true", help="merge two SavedModels using a named-field boundary contract before partitioning")
+        self.add_argument("--merge-model", metavar="SAVED_MODEL", help="secondary SavedModel protobuf (requires --merge)")
+        self.add_argument("--merge-config", metavar="PATH", help="strict merge contract JSON (requires --merge)")
+        self.add_argument("--merge-output", metavar="DIR", help="new, independent directory for merged SavedModel and audit report (requires --merge)")
         self.add_argument(
             "-o",
             "--output",
@@ -111,6 +115,10 @@ class Cli(argparse.ArgumentParser):
         """Return the artifact output directory, or None when unset."""
         return self._options["output"]
 
+    def get_merge_options(self) -> dict[str, str] | None:
+        """Return explicit pre-partition composition options, when enabled."""
+        return self._options["merge_options"]
+
     def error(self, message: str) -> NoReturn:
         """Print the full help when parsing fails."""
         self.print_help(sys.stderr)
@@ -118,6 +126,11 @@ class Cli(argparse.ArgumentParser):
 
     def parse(self, argv: Sequence[str] | None = None) -> "Cli":
         args = super().parse_args(argv)
+        merge_args = (args.merge_model, args.merge_config, args.merge_output)
+        if args.merge and not all(merge_args):
+            self.error("--merge requires --merge-model, --merge-config and --merge-output")
+        if not args.merge and any(x is not None for x in merge_args):
+            self.error("--merge-model/--merge-config/--merge-output require --merge")
         if (args.hardware is not None or args.op_affinity is not None) and args.heuristic != "scope":
             self.error("--hardware/--op-affinity requires --heuristic scope")
         self._options = {
@@ -128,5 +141,6 @@ class Cli(argparse.ArgumentParser):
             "verbosity": args.verbose,
             "hardware": args.hardware,
             "op_affinity": args.op_affinity,
+            "merge_options": {"secondary": args.merge_model, "contract": args.merge_config, "output": args.merge_output} if args.merge else None,
         }
         return self

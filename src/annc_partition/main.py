@@ -26,6 +26,7 @@ from annc_partition.communication import CommunicationInserter
 from annc_partition.output import OutputError, write_partitioned_model
 from annc_partition.partition import GraphPartitioner, ScopeHeuristic
 from annc_partition.reader import ModelReadError, SavedModelReader
+from annc_partition.merge import MergeError, bind_partition_config, merge_models
 from annc_partition.validate import PartitionValidator
 
 EXIT_OK = 0
@@ -47,8 +48,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Step 2: read the SavedModel protobuf statically; no graph execution.
     try:
-        model = SavedModelReader().read(cli.get_model_path())
-    except ModelReadError as exc:
+        model_path = cli.get_model_path()
+        partition_config = cli.get_config()
+        merge_options = cli.get_merge_options()
+        if merge_options is not None:
+            model_path = merge_models(
+                model_path, **merge_options, partition_output=cli.get_output()
+            )
+        model = SavedModelReader().read(model_path)
+        if merge_options is not None and partition_config is not None:
+            partition_config = bind_partition_config(partition_config, model.sha256)
+    except (MergeError, ModelReadError, PartitionSpecError, OSError) as exc:
         return _fail(str(exc), verbosity=cli.verbosity)
 
     # Step 3: resolve the manual or heuristic PartitionSpec into one candidate;
@@ -62,7 +72,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         draft = GraphPartitioner().plan(
             model,
-            config_path=cli.get_config(),
+            config_path=partition_config,
             heuristic=heuristic,
             prune_dead=True,
         )
