@@ -127,6 +127,8 @@ class ValidatedPlan:
     resolved_interface: ResolvedInterface | None = field(
         default=None, compare=False, repr=False
     )
+    #: Contracts the plan was typed with; later stages reuse them.
+    custom_ops: Any = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.report.errors:
@@ -180,6 +182,7 @@ class PartitionPlan:
     resolved_interface: ResolvedInterface | None = field(
         default=None, compare=False, repr=False
     )
+    custom_ops: Any = field(default=None, compare=False, repr=False)
 
     def validated(self, report: ValidationReport) -> ValidatedPlan:
         """Bind one validation report and return the downstream plan."""
@@ -191,6 +194,7 @@ class PartitionPlan:
             model=self.model,
             pruned_nodes=self.pruned_nodes,
             resolved_interface=self.resolved_interface,
+            custom_ops=self.custom_ops,
         )
 
 
@@ -700,6 +704,7 @@ class GraphPartitioner:
             model=bound_model,
             pruned_nodes=resolved.pruned_nodes,
             resolved_interface=resolved.resolved_interface,
+            custom_ops=resolved.custom_ops,
         )
 
     def plan(
@@ -762,6 +767,7 @@ class GraphPartitioner:
             view=resolver.view,
             pruned_nodes=pruned_nodes,
             resolved_interface=resolved_interface,
+            custom_ops=custom_ops,
         )
         _log_plan(plan)
         return plan
@@ -875,6 +881,7 @@ class GraphPartitioner:
                         model=pruned_model,
                         pruned_nodes=pruned_nodes,
                         resolved_interface=resolved_interface,
+                        custom_ops=custom_ops,
                     ),
                     report=report,
                     error=None,

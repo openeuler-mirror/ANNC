@@ -166,9 +166,9 @@ TensorFlow 未注册的算子在图里没有可观测的输出 dtype。模型提
 生效规则：
 
 - 来源：`--custom-ops PATH` 优先，`PATH` 可以是一个契约文件或一个目录；未给出时读取模型同目录的 `customop/*.json`；都没有时所有行为与此前一致。
-- 图优先：契约只对类别为 `custom` 的算子生效，且只在节点不带 `OutputTypes` 时提供输出 dtype；两者矛盾时抛 `PartitionSpecError`。
+- 图优先：契约只对类别为 `custom` 的算子生效，且只在节点不带 `OutputTypes`（类型列表或单个类型）时提供输出 dtype；两者矛盾时抛 `PartitionSpecError`。
 - 逐节点：`output_types_attr` 的属性名由契约给出，程序不枚举属性名。节点不带该属性或属性不存类型时抛 `PartitionSpecError`。
-- 证据：有契约的算子输出可以跨目标边界，`validation-report.json` 记录 info 条目 `custom_op_described`；dtype 仍须在通信支持的范围内。
+- 证据：有契约的算子，只有数据边且端口在契约声明的输出范围内才可以跨目标边界，并且类型须与消费端 OpDef 对该输入要求的类型一致；满足时 `validation-report.json` 记录 info 条目 `custom_op_described`，类型不一致时报 `boundary_dtype_conflict`。dtype 仍须在通信支持的范围内。
 - 审计：`output-manifest.json` 的 `custom_ops` 键记录契约来源路径、所读取内容的 SHA256 与算子名单。
 - 非法 dtype、`output_dtypes` 与 `output_types_attr` 并存或都缺省、同一算子出现多份、空目录与无法读取的文件都抛 `PartitionSpecError`，消息以出错的文件名开头。
 

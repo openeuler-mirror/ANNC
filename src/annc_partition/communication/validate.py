@@ -18,6 +18,7 @@ from annc_partition.communication.plan import (
     TensorConsumer,
     normalise_shape,
 )
+from annc_partition.communication.lower import plan_contracts
 from annc_partition.communication.tensors import (
     canonical_tensor,
     node_defs,
@@ -46,6 +47,7 @@ class CommunicationValidator:
         *,
         custom_ops: Any = None,
     ) -> ValidationReport:
+        custom_ops = plan_contracts(validated, custom_ops)
         plan = connected.plan
         candidate = validated.candidate
         view = GraphView.from_graph_def(

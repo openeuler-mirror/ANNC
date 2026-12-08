@@ -88,7 +88,8 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 | `quotient_cycle` | 调整归属，消除目标间真实有向环；host 前后处理链合法。 |
 | `boundary_edge_mismatch` | 重新生成候选；配置与模型版本需一致。 |
 | `resource_crossing` / `save_restore_crossing` | 把 resource 与 save/restore 结构保留在同一目标。 |
-| `custom_crossing` | 该算子没有契约：在模型同目录的 `customop/`（或 `--custom-ops PATH`）下为它添加一份契约并给出输出 dtype，或把自定义算子区域归入同一目标。 |
+| `custom_crossing` | 该算子没有契约：在模型同目录的 `customop/`（或 `--custom-ops PATH`）下为它添加一份契约并给出输出 dtype，或把自定义算子区域归入同一目标。有契约但跨界的是控制边、或端口超出契约声明的输出数时，把依赖它的节点归入同一目标，或补充契约的输出。 |
+| `boundary_dtype_conflict` | 契约声明的输出类型与消费端要求的输入类型不一致：按消费端 OpDef 修正契约，或确认模型本身。 |
 | `boundary_dtype_unknown` | 补齐 dtype 证据（自定义算子见上一行），或调整边界位置。 |
 | `boundary_signature_unknown` | warning；确认未知 shape 是否影响部署契约。 |
 | `custom_op_described` | info；自定义算子的输出按契约跨边界，`-v` 可见。 |

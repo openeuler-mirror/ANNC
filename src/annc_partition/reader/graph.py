@@ -533,7 +533,12 @@ def _output_dtypes(node: Any, described: Any) -> tuple[str, ...]:
     A contract that names a node attribute takes each node's types from it,
     so one operator can serve nodes of different types.
     """
-    observed = tuple(_dtype_names(node.attr.get("OutputTypes")))
+    attr = node.attr.get("OutputTypes")
+    # The node's own OutputTypes is a list of types, or a single type.
+    observed = (
+        (_dtype_name(attr.type),) if attr is not None and attr.type
+        else tuple(_dtype_names(attr))
+    )
     if described is None:
         return observed
     declared = _contract_dtypes(node, described)
@@ -559,11 +564,14 @@ def _contract_dtypes(node: Any, contract: Any) -> tuple[str, ...]:
         raise PartitionSpecError(f"{where} names an attribute the node does not carry")
     # One type for the only output, or one per output as an OpDef's type_list_attr.
     enums = [value.type] if not value.HasField("list") else list(value.list.type)
-    if not enums or 0 in enums:
+    if not enums:
+        raise PartitionSpecError(f"{where} does not carry a dtype")
+    try:
+        return tuple(_dtype_name(enum) for enum in enums)
+    except TypeError:
         raise PartitionSpecError(
-            f"{where} names an attribute that does not carry a dtype"
-        )
-    return tuple(_dtype_name(enum) for enum in enums)
+            f"{where} stores {enums}, which are not TensorFlow dtypes"
+        ) from None
 
 
 def _output_shapes(attr: Any) -> list[Any]:

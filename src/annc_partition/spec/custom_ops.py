@@ -69,8 +69,10 @@ class CustomOpSpec:
             ("schema_version", SCHEMA_VERSION),
             ("spec_kind", SPEC_KIND),
         ):
-            if payload.get(field) != expected:
-                raise fail(f"{field} must be {expected!r}, got {payload.get(field)!r}")
+            actual = payload.get(field)
+            # JSON true would equal 1; only the proper type identifies a version.
+            if isinstance(actual, bool) or actual != expected:
+                raise fail(f"{field} must be {expected!r}, got {actual!r}")
         op_type = payload.get("op_type")
         if not isinstance(op_type, str) or not op_type.strip():
             raise fail("op_type must be a non-empty operator name")

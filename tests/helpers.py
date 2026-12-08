@@ -55,7 +55,7 @@ def build_model(
                     shape = node.attr[key].list.shape.add()
                     for dim in shape_spec:
                         shape.dim.add().size = dim
-            elif key in ("num_split", "num"):
+            elif key in ("num_split", "num", "N"):
                 node.attr[key].i = value
             elif key in ("transpose_a", "transpose_b", "adj_x", "adj_y"):
                 node.attr[key].b = bool(value)

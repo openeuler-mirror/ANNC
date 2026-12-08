@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -34,9 +35,11 @@ except ImportError:
 
 if HAS_TF:
     try:
-        from tests.helpers import write_inference_model, write_model
+        from tests.helpers import build_model, write_inference_model, write_model
     except ImportError:  # discovered as top-level modules
-        from helpers import write_inference_model, write_model
+        from helpers import build_model, write_inference_model, write_model
+    from tensorflow.core.framework import attr_value_pb2
+    from tensorflow.core.protobuf import saved_model_pb2
 
 #: What the validator tells the user to do about an operator without a contract.
 HINT = "add a customop contract for the operator (--custom-ops)"
@@ -172,6 +175,7 @@ class CustomOpCatalogTests(unittest.TestCase):
         for payload, message in (
             ([], "contract must be a JSON object"),
             ({**DECODE, "schema_version": 2}, "schema_version must be 1"),
+            ({**DECODE, "schema_version": True}, "schema_version must be 1, got True"),
             ({**DECODE, "spec_kind": "hardware"}, "spec_kind must be 'custom_op'"),
             ({**DECODE, "op_type": " "}, "non-empty operator name"),
             ({**DECODE, "io": []}, "io must be a JSON object"),
@@ -281,6 +285,23 @@ class ContractTypingTests(unittest.TestCase):
             r"\['float32'\]",
         ):
             self._view(nodes, DECODE)
+        # The node's own type counts in the single-type form as well.
+        single = build_model(
+            GRAPH[:1] + [_node("prep/decode", "ToyDecodeSparse", ["input"])]
+        )
+        model = saved_model_pb2.SavedModel.FromString(single)
+        node = next(
+            n for n in model.meta_graphs[0].graph_def.node if n.name == "prep/decode"
+        )
+        node.attr["OutputTypes"].CopyFrom(attr_value_pb2.AttrValue(type=3))
+        graph = model.meta_graphs[0].graph_def
+        typed = GraphView.from_graph_def(graph, custom_ops=_catalog(agreeing))
+        self.assertEqual(_dtypes(typed, "prep/decode"), [("int32",)])
+        with self.assertRaisesRegex(
+            errors.PartitionSpecError,
+            "OutputTypes \\['int32'\\] differ from the contract",
+        ):
+            GraphView.from_graph_def(graph, custom_ops=_catalog(DECODE))
 
     def test_output_types_attr_is_read_from_each_node(self):
         view = self._view(
@@ -300,17 +321,21 @@ class ContractTypingTests(unittest.TestCase):
     def test_output_types_attr_must_state_the_types(self):
         pair = _contract("ToyPair", attr="T")
         missing = "names an attribute the node does not carry"
-        empty = "names an attribute that does not carry a dtype"
         for node, contract, message in (
             (_node("n", "ToyConvert"), CONVERT, missing),
-            (_node("n", "ToyConvert", out_type=0), CONVERT, empty),
-            (_node("n", "ToyPair", T=[]), pair, empty),
+            (_node("n", "ToyPair", T=[]), pair, "does not carry a dtype"),
+            (_node("n", "ToyConvert", out_type=0), CONVERT, "stores [0], which are"),
+            (
+                _node("n", "ToyConvert", out_type=999),
+                CONVERT,
+                "stores [999], which are",
+            ),
         ):
             with self.subTest(message=message):
                 with self.assertRaisesRegex(
                     errors.PartitionSpecError,
                     f"custom op '{node['op']}' node 'n': "
-                    f"io.output_types_attr '\\w+' {message}",
+                    f"io.output_types_attr '\\w+' {re.escape(message)}",
                 ):
                     self._view([node], contract)
 
@@ -359,6 +384,192 @@ class DescribedCustomOpTests(unittest.TestCase):
             info[0].message,
         )
         self.assertEqual((plan.report.errors, plan.report.warnings), ((), ()))
+
+    def test_contract_contradicting_the_consumer_is_rejected(self):
+        wrong = _catalog(_contract("ToyDecodeSparse", dtypes=["int32"]))
+        with self.assertRaises(errors.PartitionValidationError) as caught:
+            self.partitioner.design(
+                self.model,
+                config_path=self.spec_path,
+                prune_dead=True,
+                custom_ops=wrong,
+            )
+        report = caught.exception.report
+        self.assertEqual(
+            {(item.code, item.subject, item.message) for item in report.errors},
+            {
+                (
+                    "boundary_dtype_conflict",
+                    "prep/decode",
+                    "consumer 'side/scale' expects float32 at input "
+                    f"{index}, but custom op 'ToyDecodeSparse' declares int32 "
+                    "for boundary tensor 'prep/decode'",
+                )
+                for index in (0, 1)
+            },
+        )
+        self.assertEqual([item.code for item in report.info], [])
+
+    def test_only_declared_data_outputs_are_evidence(self):
+        cases = (
+            (
+                _node("gpu/pass", "Identity", ["input", "^prep/decode"], T=1),
+                ("input", "prep/decode"),
+                "gpu/pass",
+                "custom op 'ToyDecodeSparse' has a control edge crossing to "
+                "'gpu/pass'; keep the operator and what depends on it inside "
+                "one target",
+            ),
+            (
+                _node("side/scale", "Mul", ["prep/decode:1", "prep/decode:1"], T=1),
+                ("input", "prep/decode"),
+                "side/scale",
+                "custom op 'ToyDecodeSparse' produces boundary tensor "
+                "'prep/decode:1'; its contract declares 1 output(s), so port 1 "
+                "has no dtype",
+            ),
+        )
+        for consumer, cpu, gpu, message in cases:
+            with self.subTest(message=message):
+                producer = _node("prep/decode", "ToyDecodeSparse", ["input"], T=1)
+                path = write_inference_model(
+                    self.directory, GRAPH[:1] + [producer, consumer], name="evidence.pb"
+                )
+                model = SavedModelReader().read(path)
+                config = _spec(self.directory / "evidence.json", model.sha256, cpu, gpu)
+                with self.assertRaises(errors.PartitionValidationError) as caught:
+                    self.partitioner.design(
+                        model,
+                        config_path=config,
+                        prune_dead=True,
+                        custom_ops=self.catalog,
+                    )
+                report = caught.exception.report
+                # Mul consumes the same port twice: two edges, one message.
+                self.assertEqual(
+                    [(item.code, item.message) for item in report.errors],
+                    [("custom_crossing", message)] * (2 if "port 1" in message else 1),
+                )
+                self.assertEqual([item.code for item in report.info], [])
+
+    def test_consumer_types_come_from_every_opdef_input_form(self):
+        # Pack takes N inputs of T, Reshape a type attribute with a default,
+        # IdentityN N inputs listed in T, and Assert a fixed bool.
+        def nodes(ids_type):
+            return GRAPH[:1] + [
+                _node("cpu/ids", "ToyConvert", ["input"], out_type=ids_type),
+                _node("cpu/values", "ToyConvert", ["input"], out_type=1),
+                _node("cpu/flag", "ToyConvert", ["input"], out_type=10),
+                _node("gpu/axis", "Const", value={"dtype": 3, "ints": [-1]}),
+                _node("gpu/packed", "Pack", ["cpu/values", "gpu/axis"], N=1, T=1),
+                _node("gpu/shaped", "Reshape", ["gpu/packed", "cpu/ids"], T=1),
+                _node("gpu/assert", "Assert", ["cpu/flag", "cpu/ids"], T=3),
+                _node(
+                    "gpu/copies",
+                    "IdentityN",
+                    ["cpu/values", "cpu/values"],
+                    N=2,
+                    T=[1, 1],
+                ),
+                _node("gpu/copy_out", "Identity", ["gpu/copies:1"], T=1),
+            ]
+
+        def design(ids_type):
+            path = write_inference_model(
+                self.directory, nodes(ids_type), name=f"forms_{ids_type}.pb"
+            )
+            model = SavedModelReader().read(path)
+            config = _spec(
+                self.directory / f"forms_{ids_type}.json",
+                model.sha256,
+                ("input", "cpu/ids", "cpu/values", "cpu/flag"),
+                (
+                    "gpu/axis",
+                    "gpu/packed",
+                    "gpu/shaped",
+                    "gpu/copies",
+                    "gpu/copy_out",
+                    "gpu/assert",
+                ),
+            )
+            try:
+                plan = self.partitioner.design(
+                    model,
+                    config_path=config,
+                    prune_dead=True,
+                    custom_ops=_catalog(CONVERT),
+                )
+                return plan, None
+            except errors.PartitionValidationError as exc:
+                return None, exc.report
+
+        plan, report = design(ids_type=3)
+        self.assertIsNone(report)
+        self.assertEqual(
+            {edge.tensor: edge.dtype for edge in plan.candidate.boundary_edges},
+            {"cpu/flag": "bool", "cpu/ids": "int32", "cpu/values": "float32"}
+        )
+        plan, report = design(ids_type=1)
+        self.assertEqual(
+            [(item.code, item.message) for item in report.errors],
+            [
+                (
+                    "boundary_dtype_conflict",
+                    "consumer 'gpu/shaped' expects int32 at input 1, but custom op "
+                    "'ToyConvert' declares float32 for boundary tensor 'cpu/ids'",
+                )
+            ],
+        )
+
+    def test_an_unregistered_consumer_cannot_be_checked(self):
+        nodes = GRAPH[:1] + [
+            _node("cpu/first", "ToyConvert", ["input"], out_type=3),
+            _node("gpu/second", "ToyUnknown", ["cpu/first"]),
+            _node("gpu/out", "Identity", ["gpu/second"], T=3),
+        ]
+        path = write_inference_model(self.directory, nodes, name="unchecked.pb")
+        model = SavedModelReader().read(path)
+        config = _spec(
+            self.directory / "unchecked.json",
+            model.sha256,
+            ("input", "cpu/first"),
+            ("gpu/second", "gpu/out"),
+        )
+        plan = self.partitioner.design(
+            model, config_path=config, prune_dead=True, custom_ops=_catalog(CONVERT)
+        )
+        self.assertEqual((plan.report.errors, plan.report.warnings), ((), ()))
+        self.assertEqual(
+            [(item.code, item.subject) for item in plan.report.info],
+            [("custom_op_described", "cpu/first")],
+        )
+
+    def test_plan_carries_its_contracts_to_later_stages(self):
+        # The node's T describes its input; only the contract states the output.
+        nodes = GRAPH[:1] + [
+            _node("prep/decode", "ToyDecodeSparse", ["input"], T=1),
+            _node("side/scale", "Mul", ["prep/decode", "prep/decode"], T=3),
+        ]
+        path = write_inference_model(self.directory, nodes, name="staged.pb")
+        model = SavedModelReader().read(path)
+        config = _spec(self.directory / "staged.json", model.sha256, (), "side/scale")
+        catalog = _catalog(_contract("ToyDecodeSparse", dtypes=["int32"]))
+        plan = self.partitioner.design(
+            model, config_path=config, prune_dead=True, custom_ops=catalog
+        )
+        # Later stages take the contracts from the plan when none are given.
+        connected = CommunicationInserter().insert(model, plan)
+        self.assertEqual(connected.report.errors, ())
+        self.assertEqual(_call_inputs(connected.plan), [("prep/decode:0", "int32")])
+        out = self.directory / "out"
+        write_partitioned_model(model, plan, out, connected=connected)
+        manifest = json.loads((out / "output-manifest.json").read_bytes())
+        self.assertEqual(manifest["custom_ops"]["sha256"], catalog.sha256)
+        # Other contracts than the plan's own would let the stages disagree.
+        with self.assertRaisesRegex(
+            errors.CommunicationContractError, "differs from the contracts the plan"
+        ):
+            CommunicationInserter().insert(model, plan, custom_ops=_catalog(DECODE))
 
     def test_contract_reaches_the_call_contract_and_the_manifest(self):
         plan = self.partitioner.resolve(
@@ -541,6 +752,13 @@ class CustomOpsCliTests(unittest.TestCase):
                     (result.returncode, result.stdout, out.exists()), (2, "", False)
                 )
                 self.assertIn(message, result.stderr)
+        # A contract the consumer cannot accept fails before any output.
+        (self.sidecar / "x.json").unlink()
+        _write(self.sidecar, _contract("ToyDecodeSparse", dtypes=["int32"]))
+        result = self.cli("-c", self.spec, "-o", self.directory / "out")
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertFalse((self.directory / "out").exists())
+        self.assertIn("boundary_dtype_conflict: prep/decode", result.stderr)
 
 
 if __name__ == "__main__":

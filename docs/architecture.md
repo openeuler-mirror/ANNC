@@ -210,7 +210,7 @@ manifest 的顶层 `interface` 记录接口来源、签名名和规范化映射�
 - 审计身份固定：manifest 绑定模型哈希、计划哈希和接口映射哈希；静态阶段 `runtime_ready` 与 `numerically_validated` 固定为 false，`deployable=false`。
 - 硬件 SPEC 与 scope 投影分离：scope 只消费拓扑子集，GPU/NPU 统一映射为加速器 `gpu`；资源、成本、物理节点与通信域留给后续规划。已知限制见 [scope 模块](modules/partition/scope.md) §7。
 - 旧硬件格式 `{devices, links, host}` 不再接受；迁移到 `cpu`/`xpu`/`communication` 结构，旧格式兼容适配列为 TODO。
-- 自定义算子用契约文件而不是加载算子库或改写模型：`tf.load_op_library()` 要求与规划进程 ABI 匹配的 `.so` 并在规划期执行客户代码，给节点补 `OutputTypes` 会修改输入模型，把有契约的算子改归类为 `standard` 会丢失外部声明的审计信息。契约只在节点缺少 `OutputTypes` 时生效，矛盾即报错，已注册算子不受影响；来源与所读内容的 SHA256 记入 manifest。
+- 自定义算子用契约文件而不是加载算子库或改写模型：`tf.load_op_library()` 要求与规划进程 ABI 匹配的 `.so` 并在规划期执行客户代码，给节点补 `OutputTypes` 会修改输入模型，把有契约的算子改归类为 `standard` 会丢失外部声明的审计信息。契约只在节点缺少 `OutputTypes` 时生效，矛盾即报错，已注册算子不受影响；来源与所读内容的 SHA256 记入 manifest。独立校验按消费端 OpDef 核对契约类型，数据边、端口范围、类型一致三者同时成立才记为跨边界证据；计划记录所用契约，供通信与写出复用。
 - 契约复用规划器的 customop 模板而不另建格式：切分只读其中 `io` 的类型信息，为此在模板里加一个字段 `output_dtypes`（按端口列出固定类型）；类型因节点而异的算子用模板已有的 `output_types_attr` 指向节点属性，做法与 OpDef 的 `type_attr` 相同——属性名由模型提供方按算子给出，程序不枚举，同一个属性名可以是一个算子的输出类型、另一个算子的输入类型。所指属性缺失或不存类型时报错。
 
 ## Changelog

@@ -57,7 +57,7 @@ related:
 | `validate(model, resolved)` | 校验已有候选并返回 `ValidatedPlan`。 |
 | `evaluate(model, heuristics=[...], prune_dead=False, custom_ops=None)` | 按同一路径批量评估多个启发式，失败以 `HeuristicResult.error` 返回。 |
 
-`config_path` 与 `heuristic` 恰好提供一个。`config_path` 可为 JSON 路径或已经解析的内存 `PartitionSpec`；两者均经过同一模型身份校验。合并 CLI 使用后者，避免绑定并写回配置后再次读取文件。CLI 固定使用 `prune_dead=True`；库调用方可以解析未剪枝候选用于静态分析。`custom_ops` 是 `CustomOpCatalog`，为 TensorFlow 未注册的算子提供输出 dtype；省略时这类算子的边界 dtype 保持 unknown。
+`config_path` 与 `heuristic` 恰好提供一个。`config_path` 可为 JSON 路径或已经解析的内存 `PartitionSpec`；两者均经过同一模型身份校验。合并 CLI 使用后者，避免绑定并写回配置后再次读取文件。CLI 固定使用 `prune_dead=True`；库调用方可以解析未剪枝候选用于静态分析。`custom_ops` 是 `CustomOpCatalog`，为 TensorFlow 未注册的算子提供输出 dtype；省略时这类算子的边界 dtype 保持 unknown。`PartitionPlan` 与 `ValidatedPlan` 记录所用的 `custom_ops`，供通信与写出复用。
 
 启用剪枝时，自动入口先剪枝，再在同一副本上生成 spec 与解析归属；配置入口先读取 spec 与显式接口，再剪枝并解析归属。
 

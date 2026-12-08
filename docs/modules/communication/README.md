@@ -42,7 +42,7 @@ related:
 
 ### 3.1 门面
 
-`CommunicationInserter().insert(model, validated, custom_ops=...)` 依次执行；`custom_ops` 是可选的 `CustomOpCatalog`，让未注册算子的输出 dtype 在区域发现与独立复核中一致，见 [spec.md](../spec.md) §3.9：
+`CommunicationInserter().insert(model, validated, custom_ops=...)` 依次执行；`custom_ops` 是可选的 `CustomOpCatalog`，省略时取计划携带的契约，显式传入时须与计划的一致；它让未注册算子的输出 dtype 在区域发现与独立复核中一致，见 [spec.md](../spec.md) §3.9：
 
 1. `CommunicationPlanner().plan()` 生成接口、区域、调用与 callee 身份。
 2. `CommunicationGraphTransformer().connect()` 重写双侧独立副本。

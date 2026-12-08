@@ -60,6 +60,8 @@ def write_partitioned_model(
     custom_ops: Any = None,
 ) -> Path:
     """Write connected target models and their audit artifacts atomically."""
+    if custom_ops is None:
+        custom_ops = getattr(plan, "custom_ops", None)
     source_model = plan.model if plan.model is not None else model
     target = Path(output_dir)
     _ensure_available(target, source_model.path)

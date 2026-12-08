@@ -73,7 +73,7 @@ out-connected/
 | `resources` | 每侧资源文件路径、大小与 SHA256。 |
 | `communication` | 计划哈希、call 列表、callee 身份、模型哈希与四态状态。 |
 | `pruning` | 删除节点数与删除名单哈希；无删除时省略。 |
-| `custom_ops` | 自定义算子契约的来源路径（文件或目录）、所读取内容的 SHA256 与算子名单；未提供契约时省略。 |
+| `custom_ops` | 自定义算子契约的来源路径（文件或目录）、所读取内容的 SHA256 与算子名单；默认取计划携带的契约，计划没有契约时省略。 |
 | `notes` | 静态结论边界与部署提示；使用契约时追加一行说明。 |
 
 `communication.states` 固定记录 `partition_validated=true`、`communication_validated=true`、`runtime_ready=false`、`numerically_validated=false`；后两项由真实执行报告独立更新。

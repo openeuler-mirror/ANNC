@@ -59,7 +59,7 @@ MetaGraph 选择规则：单 MetaGraph 直接选中；多 MetaGraph 必须提供
 - `shared_infrastructure_nodes()` 返回变量、变量读取、初始化与 save/restore 闭包。
 - `signature_live_nodes()` 与 `tensor_live_nodes()` 分别从签名与显式张量回溯活性闭包。
 - `OpClassifier` 把算子分为计算、控制流、资源、save/restore、自定义与基础设施类别。
-- `GraphView.from_graph_def(graph_def, custom_ops=...)`：算子类别为 `custom` 且在 `CustomOpCatalog` 中时，契约里的输出 dtype 写入 `GraphNode.output_dtypes`，`GraphNode.described` 置为真。节点自带 `OutputTypes` 时以节点为准，矛盾时抛 `PartitionSpecError`；契约不提供 shape。契约写 `io.output_types_attr` 时从节点该属性读取：单个类型对应唯一的输出，类型列表按端口一一对应。
+- `GraphView.from_graph_def(graph_def, custom_ops=...)`：算子类别为 `custom` 且在 `CustomOpCatalog` 中时，契约里的输出 dtype 写入 `GraphNode.output_dtypes`，`GraphNode.described` 置为真。节点自带 `OutputTypes`（类型列表或单个类型）时以节点为准，矛盾时抛 `PartitionSpecError`；契约不提供 shape。契约写 `io.output_types_attr` 时从节点该属性读取：单个类型对应唯一的输出，类型列表按端口一一对应。
 
 ### 3.3 显式接口
 
