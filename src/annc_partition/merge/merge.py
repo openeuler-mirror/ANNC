@@ -18,6 +18,7 @@ from annc_partition.reader import SavedModelReader
 
 logger = logging.getLogger(__name__)
 _RESOURCE_DIRS = ("variables", "assets", "assets.extra")
+_OP_SIGNATURE_KEYS = {"__saved_model_init_op", "__saved_model_train_op"}
 
 
 def _binding_map(items: list, by: dict, drops: dict) -> dict:
@@ -48,19 +49,36 @@ def _libraries(target, other) -> None:
                 existing[name] = value
 
 
+def _mapped_reference(ref, alias, removed, bindings, subject, *, operation=False,
+                      error_code="merge_metadata_reference"):
+    """Preserve reference kind; an operation needs one unambiguous target."""
+    reference(alias + "::" + canonical(ref))
+    if operation:
+        if ":" in ref:
+            fail("merge_reference", subject, "expected a bare operation name")
+        targets = {base(target) for (source_alias, source), (_, target) in bindings.items()
+                   if source_alias == alias and base(source) == ref}
+        if len(targets) > 1:
+            fail(error_code, subject, f"operation reference {ref} has ambiguous replacement operations")
+        if targets:
+            return next(iter(targets))
+    else:
+        key = (alias, canonical(ref))
+        if key in bindings:
+            return bindings[key][1]
+    if base(ref) in removed:
+        fail(error_code, subject, f"reference {alias}::{ref} was deleted without a replacement")
+    return ref if operation else canonical(ref)
+
+
 def _metadata(meta, config, live: set, bindings: dict, audit: dict) -> None:
     owner = config["metadata_owner"]
     removed = set(config["drop_nodes"][owner])
-    def mapped_reference(ref, subject):
-        key = (owner, canonical(ref))
-        if base(ref) in removed and key not in bindings:
-            fail("merge_metadata_reference", subject, f"owner reference {ref} was deleted, even if the other model has a same-name node")
-        return bindings.get(key, (owner, ref))[1]
     for key, collection in meta.collection_def.items():
         if collection.WhichOneof("kind") == "node_list":
             refs = []
             for ref in collection.node_list.value:
-                mapped = mapped_reference(ref, key)
+                mapped = _mapped_reference(ref, owner, removed, bindings, key, operation=":" not in ref)
                 if base(mapped) not in live:
                     fail("merge_collection", key, f"collection references removed node {ref}; no implicit metadata deletion")
                 refs.append(mapped)
@@ -73,7 +91,7 @@ def _metadata(meta, config, live: set, bindings: dict, audit: dict) -> None:
                 fail("merge_saver", ref, "owner SaverDef references a removed node")
     for asset in meta.asset_file_def:
         ref = canonical(asset.tensor_info.name)
-        asset.tensor_info.name = mapped_reference(ref, asset.filename)
+        asset.tensor_info.name = _mapped_reference(ref, owner, removed, bindings, asset.filename)
         if base(asset.tensor_info.name) not in live:
             fail("merge_asset", asset.filename, "asset tensor references a removed node")
     audit["opaque_metadata"] = sorted(k for k, v in meta.collection_def.items() if v.WhichOneof("kind") != "node_list")
@@ -86,18 +104,29 @@ def _primary_signatures(meta, primary, config, merged, bindings, catalog, audit)
     for name in sorted(primary.signature_def):
         sig = meta.signature_def[name]
         sig.CopyFrom(primary.signature_def[name])
+        element_signature = name in _OP_SIGNATURE_KEYS
+        if element_signature and (sig.inputs or set(sig.outputs) != {name}):
+            fail("merge_signature", name, "operation signature requires its reserved output key and no inputs")
         for direction, infos in (("inputs", sig.inputs), ("outputs", sig.outputs)):
             for key in sorted(infos):
                 info = infos[key]
                 subject = f"{name}.{direction}.{key}"
                 if info.WhichOneof("encoding") != "name":
                     fail("merge_signature", subject, "only dense TensorInfo is supported; signatures are never silently removed")
-                old = canonical(info.name)
-                if base(old) in config["drop_nodes"]["primary"] and ("primary", old) not in bindings:
-                    fail("merge_signature", subject, f"primary tensor {old} was deleted without a replacement")
-                info.name = bindings.get(("primary", old), ("primary", old))[1]
+                operation_reference = element_signature and ":" not in info.name
+                old = info.name if operation_reference else canonical(info.name)
+                if operation_reference and (info.dtype or (info.HasField("tensor_shape") and
+                                                           (not info.tensor_shape.unknown_rank or info.tensor_shape.dim))):
+                    fail("merge_signature", subject, "operation reference cannot declare a tensor dtype or known shape")
+                info.name = _mapped_reference(old, "primary", set(config["drop_nodes"]["primary"]),
+                                              bindings, subject, operation=operation_reference,
+                                              error_code="merge_signature")
                 if base(info.name) not in merged:
-                    fail("merge_signature", subject, f"signature references removed tensor {info.name}")
+                    fail("merge_signature", subject, f"signature references removed {'operation' if operation_reference else 'tensor'} {info.name}")
+                if operation_reference:
+                    observations.append({"signature": name, "direction": direction, "key": key,
+                                         "original": old, "operation": info.name, "kind": "operation"})
+                    continue
                 dtype, shape = signature(merged[base(info.name)], canonical(info.name), catalog)
                 declared = None
                 if info.HasField("tensor_shape") and not info.tensor_shape.unknown_rank:
@@ -109,7 +138,7 @@ def _primary_signatures(meta, primary, config, merged, bindings, catalog, audit)
                         fail("merge_signature", subject, "TensorInfo shape disagrees with graph output")
                 unknown = (dtype is None or not info.dtype or shape is None or declared is None
                            or None in (shape or []) or None in (declared or []))
-                observations.append({"signature": name, "direction": direction, "key": key,
+                observations.append({"signature": name, "direction": direction, "key": key, "kind": "tensor",
                                      "original": old, "tensor": info.name, "dtype": dtype,
                                      "shape": shape, "declared_dtype": info.dtype,
                                      "declared_shape": declared, "unknown": unknown})

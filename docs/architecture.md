@@ -4,7 +4,7 @@ type: architecture
 status: active
 owner: "@li-yancheng"
 created: 2026-10-16
-updated: 2026-12-07
+updated: 2026-12-08
 tags: [architecture]
 related:
   - README.md
@@ -102,6 +102,8 @@ scope 入口由 `hardware`、`affinity`、`analysis`、`placement` 和 `specific
 合并 PB 和审计报告；不按算子名称白名单推断接口，不恢复权重或执行图。
 元信息底板与公开接口来源分开：其他元信息选择显式 owner，签名始终保留 primary，
 未知类型和形状保持 unknown，缺失绑定、元信息冲突、未处理控制依赖或新增环均拒绝。
+集合改写保留 Operation/Tensor 引用类别，操作引用的多目标映射拒绝猜测；初始化、训练操作签名
+与推理 Tensor 签名分别处理。类型观测保留 Ref 信息，禁止将引用类型边界当作普通值类型放行。
 
 合并完成后，主流程重新读取产物，以实际字节哈希通过 `bind_partition_config()` 校验、
 原子绑定用户的手工切分配置，并把同一内存 PartitionSpec 交给切分。后续的循环上下文保留、

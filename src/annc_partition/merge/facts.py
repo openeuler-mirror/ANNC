@@ -41,7 +41,7 @@ def outputs(node: Any, catalog: dict) -> list[int | None] | None:
             value = attr(arg.type_list_attr)
             if value is None:
                 return None
-            result.extend(int(t) for t in value.list.type)
+            types = [int(t) or None for t in value.list.type]
         else:
             count = 1
             if arg.number_attr:
@@ -51,12 +51,18 @@ def outputs(node: Any, catalog: dict) -> list[int | None] | None:
                 count = value.i
             value = attr(arg.type_attr) if arg.type_attr else None
             dtype = int(arg.type or (value.type if value is not None else 0)) or None
-            result.extend([dtype] * count)
+            types = [dtype] * count
+        result.extend(t + 100 if t is not None and arg.is_ref and t < 100 else t for t in types)
     return result
 
 
 def signature(node: Any, tensor: str, catalog: dict) -> tuple[int | None, list | None]:
-    port = int(tensor.rsplit(":", 1)[1])
+    if not isinstance(tensor, str) or re.fullmatch(r"[^:^\s]+:[0-9]+", tensor) is None:
+        fail("merge_reference", str(tensor), "expected a tensor name with a nonnegative output port")
+    try:
+        port = int(tensor.rsplit(":", 1)[1])
+    except ValueError:
+        fail("merge_reference", tensor, "invalid output port")
     types = outputs(node, catalog)
     if types is not None and port >= len(types):
         fail("merge_port", tensor, f"operation has {len(types)} outputs")

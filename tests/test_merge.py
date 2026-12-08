@@ -262,6 +262,141 @@ class MergeTests(unittest.TestCase):
         self.change("primary", lambda m: m.collection_def["results"].node_list.value.append("missing"))
         self.assert_failure("merge_collection", "results")
 
+    def test_collection_preserves_operation_tensor_and_unchanged_references(self):
+        self.change("primary", lambda m: m.collection_def["results"].node_list.value.extend(["stub", "stub:0", "cpu/prep"]))
+        meta = SavedModelReader().read(self.merge()).meta_graph
+        self.assertEqual(list(meta.collection_def["results"].node_list.value),
+                         ["gpu/out", "gpu/out:0", "cpu/prep"])
+
+    def test_collection_preserves_nonzero_tensor_port(self):
+        def edit(meta):
+            node = meta.graph_def.node.add(name="multi", op="IdentityN", input=["gin", "gin"])
+            node.attr["T"].list.type.extend([1, 1])
+        self.change("secondary", edit)
+        self.change("primary", lambda m: m.collection_def["results"].node_list.value.extend(["stub", "stub:0"]))
+        self.config["secondary_output"] = "multi:1"
+        meta = SavedModelReader().read(self.merge()).meta_graph
+        self.assertEqual(list(meta.collection_def["results"].node_list.value), ["multi", "multi:1"])
+
+    def test_operation_reference_with_multiple_targets_rejected(self):
+        def caller(meta):
+            node = meta.graph_def.node[2]
+            node.input.append("input:0")
+            node.attr["NameList"].list.s.append(b"another")
+        def callee(meta):
+            node = meta.graph_def.node[0]
+            node.attr["NameList"].list.s.append(b"another:0")
+            node.attr["T"].list.type.append(1)
+            meta.collection_def["results"].node_list.value.append("gin")
+        self.change("primary", caller)
+        self.change("secondary", callee)
+        self.config["metadata_owner"] = "secondary"
+        self.assert_failure("merge_metadata_reference", "ambiguous replacement operations")
+
+    def test_operation_reference_multiple_ports_of_one_target_preserved(self):
+        def caller(meta):
+            node = meta.graph_def.node.add(name="features", op="IdentityN", input=["input", "input"])
+            node.attr["T"].list.type.extend([1, 1])
+            meta.graph_def.node[2].input[:] = ["features:0", "features:1"]
+            meta.graph_def.node[2].attr["NameList"].list.s.append(b"another")
+        def callee(meta):
+            node = meta.graph_def.node[0]
+            node.attr["NameList"].list.s.append(b"another:0")
+            node.attr["T"].list.type.append(1)
+            meta.collection_def["results"].node_list.value.append("gin")
+        self.change("primary", caller)
+        self.change("secondary", callee)
+        self.config["metadata_owner"] = "secondary"
+        meta = SavedModelReader().read(self.merge()).meta_graph
+        self.assertEqual(list(meta.collection_def["results"].node_list.value), ["features"])
+
+    def test_ref_dtype_preserved_for_registered_and_type_list_outputs(self):
+        from annc_partition.merge.facts import outputs
+        from tensorflow.core.framework import node_def_pb2, op_def_pb2
+
+        variable = node_def_pb2.NodeDef(name="variable", op="VariableV2")
+        variable.attr["dtype"].type = 1
+        self.assertEqual(outputs(variable, {}), [101])
+        op = op_def_pb2.OpDef(name="ReferenceList")
+        op.output_arg.add(name="values", type_list_attr="T", is_ref=True)
+        node = node_def_pb2.NodeDef(name="refs", op="ReferenceList")
+        node.attr["T"].list.type.extend([1, 9, 0, 101])
+        self.assertEqual(outputs(node, {op.name: op}), [101, 109, None, 101])
+
+    def test_ref_tensor_boundary_rejected_even_in_graph_only_mode(self):
+        def caller(meta):
+            node = meta.graph_def.node[1]
+            node.op = "VariableV2"
+            node.ClearField("input")
+            node.ClearField("attr")
+            node.attr["dtype"].type = 1
+            node.attr["shape"].shape.SetInParent()
+        def callee(meta):
+            meta.meta_info_def.stripped_op_list.op[0].output_arg[0].is_ref = True
+        self.change("primary", caller)
+        self.change("secondary", callee)
+        self.config["resources"] = "graph_only"
+        self.assert_failure("merge_resource_binding", "reference tensor seams")
+
+    def test_initialization_and_training_operation_signatures_preserved(self):
+        def edit(meta):
+            for kind in ("init", "train"):
+                key = f"__saved_model_{kind}_op"
+                meta.graph_def.node.add(name=kind, op="NoOp")
+                meta.signature_def[key].outputs[key].name = kind
+                if kind == "init":
+                    meta.signature_def[key].outputs[key].tensor_shape.unknown_rank = True
+        self.change("primary", edit)
+        meta = SavedModelReader().read(self.merge()).meta_graph
+        for kind in ("init", "train"):
+            key = f"__saved_model_{kind}_op"
+            self.assertEqual(meta.signature_def[key].outputs[key].name, kind)
+        observations = json.loads((self.output / "merge-report.json").read_text())["metadata"]["signature_observations"]
+        self.assertEqual({o["operation"] for o in observations if o["kind"] == "operation"}, {"init", "train"})
+
+    def test_operation_signature_references_rewritten(self):
+        key = "__saved_model_init_op"
+        self.change("primary", lambda m: setattr(m.signature_def[key].outputs[key], "name", "stub"))
+        meta = SavedModelReader().read(self.merge()).meta_graph
+        self.assertEqual(meta.signature_def[key].outputs[key].name, "gpu/out")
+
+    def test_reserved_signature_tensor_reference_preserves_port(self):
+        key = "__saved_model_train_op"
+        def edit(meta):
+            info = meta.signature_def[key].outputs[key]
+            info.name = "stub:0"
+            info.tensor_shape.unknown_rank = True
+        self.change("primary", edit)
+        meta = SavedModelReader().read(self.merge()).meta_graph
+        self.assertEqual(meta.signature_def[key].outputs[key].name, "gpu/out:0")
+
+    def test_operation_signature_schema_and_reference_checked(self):
+        key = "__saved_model_init_op"
+        self.change("primary", lambda m: m.graph_def.node.add(name="initialize", op="NoOp"))
+        before = Path(self.primary).read_bytes()
+        cases = [
+            (lambda s: setattr(s.outputs["wrong"], "name", "initialize"), "merge_signature", "reserved output key"),
+            (lambda s: setattr(s.outputs[key], "name", "initialize:0"), "merge_port", "0 outputs"),
+            (lambda s: setattr(s.outputs[key], "dtype", 1), "merge_signature", "cannot declare"),
+            (lambda s: s.outputs[key].tensor_shape.SetInParent(), "merge_signature", "cannot declare"),
+            (lambda s: setattr(s.outputs[key], "name", "missing"), "merge_signature", "removed operation"),
+        ]
+        for edit, code, message in cases:
+            with self.subTest(message=message):
+                def change(meta):
+                    sig = meta.signature_def[key]
+                    sig.outputs[key].name = "initialize"
+                    edit(sig)
+                self.change("primary", change)
+                self.assert_failure(code, message)
+                Path(self.primary).write_bytes(before)
+
+    def test_malformed_signature_references_have_domain_diagnostics(self):
+        for tensor in ("input:bad", "input:-1", "input:", "^input", "input:0:1", "input: 0", "input:" + "1" * 5000):
+            with self.subTest(tensor=tensor[:30]):
+                self.change("primary", lambda m: setattr(m.signature_def["serving_default"].outputs["y"], "name", tensor))
+                self.assert_failure("merge_reference")
+
     def test_primary_signature_independent_of_metadata_owner(self):
         self.config["metadata_owner"] = "secondary"
         self.change("secondary", lambda m: m.signature_def["g_only"].outputs["z"].__setattr__("name", "gpu/body:0"))

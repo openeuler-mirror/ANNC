@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@WuJunCode"
 created: 2026-12-04
-updated: 2026-12-07
+updated: 2026-12-08
 related:
   - ../architecture.md
   - cli.md
@@ -121,7 +121,13 @@ annc-partition inputs/a.pb --merge --merge-model inputs/b.pb \
    `metadata.signature_observations` 中逐项记录，不伪造确定值，也不证明数值等价。
 5. primary 无签名时保持无签名，不使用 secondary 的中间接口；后续可用 PartitionSpec v5 的 `model.interface`。
 
-当前只支持 dense TensorInfo；稀疏或复合编码明确报错，不自动清除签名。
+推理签名当前只支持 dense TensorInfo；稀疏或复合编码明确报错，不自动清除签名。
+TensorFlow 保留的 `__saved_model_init_op`、`__saved_model_train_op` 必须无输入、仅有同名输出，
+可以引用 Operation 或 Tensor。Operation 按裸操作名保留或映射，检查节点存在性，不拼接端口；
+允许官方格式中的 DT_INVALID 和未知 rank，不接受 Tensor dtype 或已知 shape 声明。
+Tensor 引用保留端口并执行已知 dtype/shape 校验。
+报告中 `metadata.signature_observations.kind` 区分 `operation` 与 `tensor`。
+非法 Tensor 引用格式通过 `MergeError` 诊断，CLI 返回 2，不输出未捕获异常堆栈。
 
 ### 3.3 资源策略
 
@@ -160,6 +166,9 @@ Python API `merge_models()` 仅生成合并模型。需要绑定配置时，显�
 - 保留已有强连通分量内的循环；拒绝改接形成跨原分量的新环或新自环。不证明循环执行等价。
 - 只检查已知类型/形状兼容；字符串协议、batch 语义、稀疏布局、请求顺序需用户确认。
 - owner 的集合/SaverDef 保留并检查可直接解析的节点引用；opaque bytes 集合只列出供核验，不猜解。
+  `node_list` 逐项保留引用类别：裸操作名映射为裸操作名，Tensor 名保留目标端口；混合集合合法。
+  一个操作的输出映射到多个不同操作时，裸操作引用存在歧义，拒绝猜选；多个端口映射到同一操作时允许。
+- OpDef 输出类型解析保留 `is_ref` 标志，包括类型列表；Ref dtype 不降为普通值类型，合并边界明确拒绝 Ref。
 - TF2 object graph/captures 不支持：检测后报错，需恢复并重新导出；其他 MetaGraph 不随输出保留。
 - 合并成功不绕过原切分的自定义算子、资源、控制流及通信能力校验。
 
@@ -173,6 +182,8 @@ Python API `merge_models()` 仅生成合并模型。需要绑定配置时，显�
 `tests/test_merge.py` 覆盖输入不可变、确定性、多端口、控制边、冲突、资源和元信息。
 `tests/test_merge_e2e.py` 黑盒验证 CLI 完整合并再切分；设置
 `ANNC_PARTITION_TEST_MERGE_NUMERIC=1` 后执行可运行合成图的数值检查，不推广到用户自定义算子图。
+回归还覆盖集合导入后的 Operation/Tensor 类别、非零端口、引用类型边界、操作签名、非法签名引用和 CLI 错误码；
+上述开关也启用 TensorFlow 导出、合并后加载及初始化/训练签名保留的验证。
 
 ```bash
 python -m unittest discover -s tests -p test_merge.py -v
