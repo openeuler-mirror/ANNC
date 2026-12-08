@@ -10,6 +10,7 @@
 - 每次 CLI 运行执行推理活性剪枝、独立切分校验、通信计划、caller/callee 图重写与通信复核；产物固定 `deployable=false`。
 - 可执行通信支持两个目标：一个 caller 与一个 callee。三目标配置保留解析与校验能力，通信阶段明确报错。
 - 公开接口自动选择 `serving_default` 或唯一 SignatureDef；零签名模型通过 PartitionSpec v5 的 `model.interface` 内联声明。
+- TensorFlow 未注册的算子由 customop 契约描述（模型同目录的 `customop/`，或 `--custom-ops PATH`），一个算子一份；契约 `io` 里的输出 dtype 是该算子跨目标边界的证据。
 
 ## 安装
 

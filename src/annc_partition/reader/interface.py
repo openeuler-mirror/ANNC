@@ -108,12 +108,13 @@ ResolvedInterface = ModelInterfaceSpec
 
 
 def resolve_explicit_interface(
-    model: SavedModelFile, declaration: Any
+    model: SavedModelFile, declaration: Any, *, custom_ops: Any = None
 ) -> ResolvedInterface:
     """Bind one explicit declaration to the original MetaGraph.
 
     Only protobuf facts are inspected. Errors are raised before pruning so that
     configuration mistakes are not hidden behind derived graph failures.
+    ``custom_ops`` supplies the output dtypes of ops TensorFlow does not register.
     """
     if model.meta_graph.signature_def:
         available = sorted(model.meta_graph.signature_def)
@@ -121,7 +122,9 @@ def resolve_explicit_interface(
             "model.interface is only valid when the selected MetaGraph has no "
             f"SignatureDef; available={available}"
         )
-    view = GraphView.from_graph_def(model.graph_def, label=model.path)
+    view = GraphView.from_graph_def(
+        model.graph_def, label=model.path, custom_ops=custom_ops
+    )
     defs = node_defs(model.graph_def)
     inputs = tuple(
         _bind_tensor(item, f"model.interface.inputs[{index}]", view, defs, True)

@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-11-30
+updated: 2026-12-07
 tags: [module, communication]
 related:
   - ../README.md
@@ -42,7 +42,7 @@ related:
 
 ### 3.1 门面
 
-`CommunicationInserter().insert(model, validated)` 依次执行：
+`CommunicationInserter().insert(model, validated, custom_ops=...)` 依次执行；`custom_ops` 是可选的 `CustomOpCatalog`，让未注册算子的输出 dtype 在区域发现与独立复核中一致，见 [spec.md](../spec.md) §3.9：
 
 1. `CommunicationPlanner().plan()` 生成接口、区域、调用与 callee 身份。
 2. `CommunicationGraphTransformer().connect()` 重写双侧独立副本。
@@ -139,11 +139,12 @@ callee：
 | `tests/test_communication.py` | 接口解析、区域划分、契约生成、图重写、独立复核、输出路径。 |
 | `tests/test_communication_contracts.py` | 计划序列化、字段校验、环境字段拒绝。 |
 | `tests/test_interface_communication.py` | 零签名显式接口到通信契约的贯通。 |
+| `tests/test_custom_ops.py` | 契约给出的输出 dtype 进入通信计划；契约声明的类型不受传输支持时拒绝。 |
 | `tests/test_communication_runtime.py` | 部署配置、运行时与线协议转换。 |
 
 ```bash
 python -m unittest tests.test_communication tests.test_communication_contracts \
-  tests.test_interface_communication -v
+  tests.test_interface_communication tests.test_custom_ops -v
 ```
 
 ## 7. 关联项

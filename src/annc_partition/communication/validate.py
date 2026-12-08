@@ -43,10 +43,14 @@ class CommunicationValidator:
         model: SavedModelFile,
         validated: ValidatedPlan,
         connected: ConnectedPlan,
+        *,
+        custom_ops: Any = None,
     ) -> ValidationReport:
         plan = connected.plan
         candidate = validated.candidate
-        view = GraphView.from_graph_def(model.graph_def, label=model.path)
+        view = GraphView.from_graph_def(
+            model.graph_def, label=model.path, custom_ops=custom_ops
+        )
         defs = node_defs(model.graph_def)
         entries: list[ReportEntry] = []
 
@@ -54,7 +58,7 @@ class CommunicationValidator:
         self._check_environment(plan.to_json_dict(), entries)
         self._check_callees(candidate, plan, entries)
         trusted = self._check_resolved_interface(
-            model, validated, plan, entries
+            model, validated, plan, entries, custom_ops=custom_ops
         )
         if trusted:
             try:
@@ -179,6 +183,8 @@ class CommunicationValidator:
         validated: ValidatedPlan,
         plan: CommunicationPlan,
         entries: list[ReportEntry],
+        *,
+        custom_ops: Any = None,
     ) -> bool:
         """Compare spec, bound and plan interfaces; return whether they agree."""
         spec = validated.candidate.spec
@@ -204,7 +210,9 @@ class CommunicationValidator:
             )
             return False
         try:
-            expected = resolve_explicit_interface(model, spec.interface)
+            expected = resolve_explicit_interface(
+                model, spec.interface, custom_ops=custom_ops
+            )
         except (PartitionResolveError, CommunicationContractError) as exc:
             _error(
                 entries,

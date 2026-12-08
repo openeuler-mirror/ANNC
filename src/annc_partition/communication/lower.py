@@ -47,9 +47,13 @@ class CommunicationPlanner:
         self,
         model: SavedModelFile,
         validated: ValidatedPlan,
+        *,
+        custom_ops: Any = None,
     ) -> CommunicationPlan:
         candidate = validated.candidate
-        view = GraphView.from_graph_def(model.graph_def, label=model.path)
+        view = GraphView.from_graph_def(
+            model.graph_def, label=model.path, custom_ops=custom_ops
+        )
         defs = node_defs(model.graph_def)
         declared = candidate.spec.interface
         bound = validated.resolved_interface

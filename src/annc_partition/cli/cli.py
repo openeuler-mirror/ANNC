@@ -64,6 +64,14 @@ class Cli(argparse.ArgumentParser):
         self.add_argument("--merge-config", metavar="PATH", help="strict merge contract JSON (requires --merge)")
         self.add_argument("--merge-output", metavar="DIR", help="new, independent directory for merged SavedModel and audit report (requires --merge)")
         self.add_argument(
+            "--custom-ops",
+            metavar="PATH",
+            help="custom op contracts for ops TensorFlow does not register "
+            "(config/customop/customop-spec.json), one operator per file; PATH "
+            "is one contract or a directory of them, default is the customop "
+            "directory next to SAVED_MODEL when present",
+        )
+        self.add_argument(
             "-o",
             "--output",
             metavar="DIR",
@@ -111,6 +119,10 @@ class Cli(argparse.ArgumentParser):
         """Optional operator-affinity policy path."""
         return self._options["op_affinity"]
 
+    def get_custom_ops(self) -> str | None:
+        """Optional path to the custom operator descriptions."""
+        return self._options["custom_ops"]
+
     def get_output(self) -> str | None:
         """Return the artifact output directory, or None when unset."""
         return self._options["output"]
@@ -142,5 +154,6 @@ class Cli(argparse.ArgumentParser):
             "hardware": args.hardware,
             "op_affinity": args.op_affinity,
             "merge_options": {"secondary": args.merge_model, "contract": args.merge_config, "output": args.merge_output} if args.merge else None,
+            "custom_ops": args.custom_ops,
         }
         return self

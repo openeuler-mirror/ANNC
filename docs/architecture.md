@@ -26,6 +26,7 @@ annc_partition 将一份 TensorFlow 2.20 SavedModel 转换为可独立加载的 
 - CLI 的唯一产物路径是通信模型对，不再提供 Placeholder-only 纯静态输出。
 - 通信支持两个目标。三目标的 PartitionSpec、解析和独立校验保留用于后续多 callee 扩展，当前不写三目标模型。
 - 公开接口自动选择 `serving_default` 或唯一 SignatureDef；没有独立接口配置，也不猜测公开输入输出。
+- TensorFlow 未注册的算子可以由 customop 契约描述；切分只读取契约 `io` 里的输出 dtype，它是这类算子跨目标边界的证据。
 - 切分通信不支持 legacy 远程调用桩、`partition.remote` 或外置 callee；前置合并可显式恢复两个源模型的张量连接。
 - 静态证据固定 `deployable=false`，部署与数值结论必须来自绑定同一产物哈希的真实执行报告。
 
@@ -53,14 +54,14 @@ output：原子写出 caller/callee 与审计文件
 runtime：分别恢复变量、握手、gRPC 请求/响应、数值验收
 ```
 
-`main.py` 只负责编排与错误映射。人工配置和 `-g scope --hardware PATH` 都进入同一管线，`GraphPartitioner` 同时保留 `resolve()/validate()` 分层接口与 `plan()/design()` 组合接口。任何切分或通信错误都在写出前终止，输出目录通过临时目录原子发布；成功结果由 `emit_result()` 写 stdout NOTICE，进度、警告和错误由统一日志写 stderr。
+`main.py` 只负责编排与错误映射。人工配置和 `-g scope --hardware PATH` 都进入同一管线，`GraphPartitioner` 同时保留 `resolve()/validate()` 分层接口与 `plan()/design()` 组合接口。模型同目录的 `customop/` 或 `--custom-ops PATH` 在读取模型后加载，并沿切分、校验与通信透传。任何切分或通信错误都在写出前终止，输出目录通过临时目录原子发布；成功结果由 `emit_result()` 写 stdout NOTICE，进度、警告和错误由统一日志写 stderr。
 
 ## 3. 核心数据结构
 
 | 结构 | 位置 | 职责 |
 |---|---|---|
 | `SavedModelFile` | `reader/reader.py` | 原始文件身份、选中 MetaGraph、GraphDef 与原始字节。 |
-| `GraphView` | `reader/graph.py` | 节点、数据/控制边、scope、设备、函数与共享基础设施事实。 |
+| `GraphView` | `reader/graph.py` | 节点、数据/控制边、scope、设备、函数与共享基础设施事实；有契约的自定义算子带契约声明的输出 dtype。 |
 | `CutCandidate` | `partition/partition.py` | 完整互斥的目标节点集合、跨目标边和静态指标。 |
 | `ValidatedPlan` | `partition/partition.py` | 零 error 的候选、图身份及剪枝后模型绑定。 |
 | `CommunicationPlan` | `communication/plan.py` | schema v2 的公开接口、区域、调用契约和 callee 身份。 |
@@ -116,7 +117,7 @@ scope 入口由 `hardware`、`affinity`、`analysis`、`placement` 和 `specific
 
 - 目标覆盖、互斥、空目标与共享闭包；
 - 悬挂引用、控制流和 colocation 原子性；
-- 跨目标数据边、控制边、resource/variant 与自定义算子约束；
+- 跨目标数据边、控制边、resource/variant 与自定义算子约束；有契约的自定义算子以契约声明的输出 dtype 作为跨边界证据，并记录 info 条目；
 - 边界 dtype、shape 和端口证据；
 - 调用区域 DAG。`host 前处理 → device → host 后处理` 是合法链，只有真实区域依赖成环才拒绝。
 
@@ -143,7 +144,7 @@ scope 入口由 `hardware`、`affinity`、`analysis`、`placement` 和 `specific
 - 有序输入、输出及消费者映射；
 - caller/callee 张量身份、dtype、shape 与证据来源。
 
-区域输入来自 host→区域边和区域需要的公开输入；区域输出来自区域→host 边和区域产生的公开输出。相同源张量只传一次，非零端口和 fan-out 保留映射。控制边界、resource/variant 句柄和未知 dtype 在首版拒绝。
+区域输入来自 host→区域边和区域需要的公开输入；区域输出来自区域→host 边和区域产生的公开输出。相同源张量只传一次，非零端口和 fan-out 保留映射。控制边界、resource/variant 句柄和未知 dtype 在首版拒绝；自定义算子的输出只有在契约声明了受支持的 dtype 时才可成为区域输入。
 
 计划只绑定模型与 PartitionSpec 哈希，不包含 endpoint、凭证、超时或传输名称。schema v2 删除 legacy `origin.kind`、`origin.node` 和 external callee 字段。
 
@@ -209,6 +210,8 @@ manifest 的顶层 `interface` 记录接口来源、签名名和规范化映射�
 - 审计身份固定：manifest 绑定模型哈希、计划哈希和接口映射哈希；静态阶段 `runtime_ready` 与 `numerically_validated` 固定为 false，`deployable=false`。
 - 硬件 SPEC 与 scope 投影分离：scope 只消费拓扑子集，GPU/NPU 统一映射为加速器 `gpu`；资源、成本、物理节点与通信域留给后续规划。已知限制见 [scope 模块](modules/partition/scope.md) §7。
 - 旧硬件格式 `{devices, links, host}` 不再接受；迁移到 `cpu`/`xpu`/`communication` 结构，旧格式兼容适配列为 TODO。
+- 自定义算子用契约文件而不是加载算子库或改写模型：`tf.load_op_library()` 要求与规划进程 ABI 匹配的 `.so` 并在规划期执行客户代码，给节点补 `OutputTypes` 会修改输入模型，把有契约的算子改归类为 `standard` 会丢失外部声明的审计信息。契约只在节点缺少 `OutputTypes` 时生效，矛盾即报错，已注册算子不受影响；来源与所读内容的 SHA256 记入 manifest。
+- 契约复用规划器的 customop 模板而不另建格式：切分只读其中 `io` 的类型信息，为此在模板里加一个字段 `output_dtypes`（按端口列出固定类型）；类型因节点而异的算子用模板已有的 `output_types_attr` 指向节点属性，做法与 OpDef 的 `type_attr` 相同——属性名由模型提供方按算子给出，程序不枚举，同一个属性名可以是一个算子的输出类型、另一个算子的输入类型。所指属性缺失或不存类型时报错。
 
 ## Changelog
 
@@ -218,3 +221,4 @@ manifest 的顶层 `interface` 记录接口来源、签名名和规范化映射�
 | 新增 schema v5 零签名显式接口：前置图绑定、显式活性剪枝、通信独立复核与 manifest 接口审计 | 2026-11-27 | @li-yancheng |
 | 补充文档 frontmatter、模块地图入口与门户链接 | 2026-11-30 | @li-yancheng |
 | 将显式接口、独立校验与审计决策并入架构；记录硬件 SPEC 投影限制 | 2026-12-02 | @li-yancheng |
+| 新增自定义算子契约读取：复用 `config/customop` 模板并在其 `io` 增加 `output_dtypes`，为 TensorFlow 未注册的算子提供输出 dtype，作为跨边界证据并记入 manifest | 2026-12-07 | @zcode |

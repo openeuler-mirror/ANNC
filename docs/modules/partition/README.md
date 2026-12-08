@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-01
+updated: 2026-12-07
 tags: [module, partition]
 related:
   - ../README.md
@@ -51,13 +51,13 @@ related:
 
 | 方法 | 行为 |
 |---|---|
-| `plan(model, config_path=..., heuristic=..., prune_dead=False)` | 解析唯一候选来源，可选剪枝，返回 `PartitionPlan`；本方法不做独立校验。 |
+| `plan(model, config_path=..., heuristic=..., prune_dead=False, custom_ops=None)` | 解析唯一候选来源，可选剪枝，返回 `PartitionPlan`；本方法不做独立校验。 |
 | `resolve(...)` | `plan()` 的别名，语义保持“只解析、不断言合法”。 |
 | `design(...)` | `plan()` 后执行 `PartitionValidator`，存在 error 时抛 `PartitionValidationError`。 |
 | `validate(model, resolved)` | 校验已有候选并返回 `ValidatedPlan`。 |
-| `evaluate(model, heuristics=[...])` | 按同一路径批量评估多个启发式，失败以 `HeuristicResult.error` 返回。 |
+| `evaluate(model, heuristics=[...], prune_dead=False, custom_ops=None)` | 按同一路径批量评估多个启发式，失败以 `HeuristicResult.error` 返回。 |
 
-`config_path` 与 `heuristic` 恰好提供一个。`config_path` 可为 JSON 路径或已经解析的内存 `PartitionSpec`；两者均经过同一模型身份校验。合并 CLI 使用后者，避免绑定并写回配置后再次读取文件。CLI 固定使用 `prune_dead=True`；库调用方可以解析未剪枝候选用于静态分析。
+`config_path` 与 `heuristic` 恰好提供一个。`config_path` 可为 JSON 路径或已经解析的内存 `PartitionSpec`；两者均经过同一模型身份校验。合并 CLI 使用后者，避免绑定并写回配置后再次读取文件。CLI 固定使用 `prune_dead=True`；库调用方可以解析未剪枝候选用于静态分析。`custom_ops` 是 `CustomOpCatalog`，为 TensorFlow 未注册的算子提供输出 dtype；省略时这类算子的边界 dtype 保持 unknown。
 
 启用剪枝时，自动入口先剪枝，再在同一副本上生成 spec 与解析归属；配置入口先读取 spec 与显式接口，再剪枝并解析归属。
 
@@ -96,10 +96,11 @@ related:
 |---|---|
 | `tests/test_partition.py` | 归属展开、特异性、原子区域、unassigned、边界重算、指标、空侧、分层接口。 |
 | `tests/test_prune.py` | 签名/显式接口剪枝、元数据闭包、对象图分支。 |
+| `tests/test_custom_ops.py` | 自定义算子契约进入边界边 dtype，以及 `resolve()`、`evaluate()` 对契约的透传。 |
 | `tests/test_scope_planner.py`、`tests/test_scope_cli.py` | 自动 scope 与配置重放，见 [scope.md](scope.md)。 |
 
 ```bash
-python -m unittest tests.test_partition tests.test_prune -v
+python -m unittest tests.test_partition tests.test_prune tests.test_custom_ops -v
 ```
 
 ## 7. 关联项

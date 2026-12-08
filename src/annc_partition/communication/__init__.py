@@ -65,14 +65,18 @@ class CommunicationInserter:
         self,
         model: Any,
         validated: Any,
+        *,
+        custom_ops: Any = None,
     ) -> ConnectedPlan:
         source_model = getattr(validated, "model", None) or model
-        plan = CommunicationPlanner().plan(source_model, validated)
+        plan = CommunicationPlanner().plan(
+            source_model, validated, custom_ops=custom_ops
+        )
         connected = CommunicationGraphTransformer().connect(
             source_model, validated, plan
         )
         report = CommunicationValidator().validate(
-            source_model, validated, connected
+            source_model, validated, connected, custom_ops=custom_ops
         )
         if report.errors:
             raise CommunicationValidationError(report)

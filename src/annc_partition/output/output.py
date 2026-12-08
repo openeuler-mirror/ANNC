@@ -57,6 +57,7 @@ def write_partitioned_model(
     output_dir: str | Path,
     *,
     connected: "ConnectedPlan",
+    custom_ops: Any = None,
 ) -> Path:
     """Write connected target models and their audit artifacts atomically."""
     source_model = plan.model if plan.model is not None else model
@@ -96,6 +97,12 @@ def write_partitioned_model(
                 f"{len(plan.pruned_nodes)} dead node(s) unreachable from "
                 f"{roots} were pruned before partitioning"
             )
+        if custom_ops is not None:
+            origin = custom_ops.path or "an in-memory description"
+            notes.append(
+                f"{len(custom_ops.ops)} custom op(s) are described by {origin}; "
+                "their declared outputs may cross boundaries"
+            )
         manifest = {
             "source": {
                 "path": source_model.path,
@@ -133,6 +140,8 @@ def write_partitioned_model(
                     stable_json_bytes(list(plan.pruned_nodes))
                 ).hexdigest(),
             }
+        if custom_ops is not None:
+            manifest["custom_ops"] = custom_ops.to_json_dict()
         (staging / "output-manifest.json").write_bytes(
             stable_json_bytes(manifest)
         )

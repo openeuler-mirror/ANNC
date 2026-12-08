@@ -75,14 +75,14 @@ python tests/tools/coverage_report.py --no-subprocess   # 快速，但 CLI 子�
 
 | 模块 | 必须覆盖的行为 |
 |---|---|
-| `cli` / `main` | 选项解析、互斥与必选、accessor、`-v`/`-vv` 分级、`[annc]` 前缀、成功时 stdout 仅 NOTICE、各模块 warning 进 stderr、读/切分/校验/通信/输出各阶段错误映射到退出码 2、成功退出码 0、失败时 `-v` 输出完整报告 |
+| `cli` / `main` | 选项解析、互斥与必选、accessor、`-v`/`-vv` 分级、`[annc]` 前缀、成功时 stdout 仅 NOTICE、各模块 warning 进 stderr、读/切分/校验/通信/输出各阶段错误映射到退出码 2、成功退出码 0、失败时 `-v` 输出完整报告、`--custom-ops` 解析与契约出错时退出码 2 |
 | `log` | 默认 WARNING、`-v` INFO、`-vv` DEBUG 的级别映射；`[annc]` 格式；多行与异常行前缀；`configure` 幂等、保留外部 handler、清除 NullHandler、不触碰 root；`emit_result` 写 stdout |
 | `config` / `errors` | 包内 `infrastructure.json` 默认值与排序去重、非法配置报错、`stable_json_bytes` 稳定序列化、`PartitionValidationError` 摘要截断 |
-| `spec` | schema v5 全部分支：未知字段、版本与 v1–v4 迁移提示、`model.interface` 严格解析/规范化/哈希、零签名显式接口与已有签名拒绝、SHA256、tags、`partition.targets` 目标与单元、目标 id 整串匹配与保留值（`shared`/`remote`/`model`）、直接构造校验、`partition.host`、旧 `partition.remote` 与声明式 `communication` 字段拒绝、`partition.unassigned` 目标 id、function 单元延后、origin、infrastructure 覆盖、重复项、文件不存在/读取失败/JSON 解析失败、稳定字节往返 |
+| `spec` | schema v5 全部分支：未知字段、版本与 v1–v4 迁移提示、`model.interface` 严格解析/规范化/哈希、零签名显式接口与已有签名拒绝、SHA256、tags、`partition.targets` 目标与单元、目标 id 整串匹配与保留值（`shared`/`remote`/`model`）、直接构造校验、`partition.host`、旧 `partition.remote` 与声明式 `communication` 字段拒绝、`partition.unassigned` 目标 id、function 单元延后、origin、infrastructure 覆盖、重复项、文件不存在/读取失败/JSON 解析失败、稳定字节往返；自定义算子契约的版本与 `spec_kind`、`output_dtypes` 与 `output_types_attr` 二选一、dtype 名称规范化、重复算子、单文件与目录加载、空目录与读取失败、显式路径与同目录 `customop/` 的查找顺序 |
 | `reader` | 单/多 MetaGraph、tags 精确匹配、空 tags、字符串 tags 拒绝、无匹配/歧义、空图、缺失文件、读取失败、解码失败、SHA/大小/版本/签名/函数计数、`copy_*` 隔离 |
-| `graph` | OpClassifier 五类分类（含未注册 custom）、GraphView 节点/边/控制边/端口、scope_index 祖先与前缀、colocation 组、控制流原子区域、共享基础设施闭包（变量、写、读、传递生产者、SaverDef/初始化 collection 根）、dtype/shape unknown、FunctionCatalog |
-| `partition` | 身份与 tags 校验、N 目标 node/scope 展开、多子图归入同一目标、未知/空作用域、特异性消解与同特异性冲突、`unassigned` 取目标 id 或 reject、仅基础设施单元拒绝、控制流扩展记录、边界重算（数据/控制、dtype/shape、端口、未知 dtype）、指标、空侧、至少两个部署目标、显式与自动 scope、公开输入 host 约束、同设备部署目标合并、`resolve()/validate()` 分层、`plan()` 只生成不校验、`design()` 组合独立校验、`evaluate()` 失败与成功 |
-| `validator` | 每个诊断码至少一例：`overlap`、`coverage`、`unknown_side`、`empty_side`、`shared_infrastructure_mismatch`、`shared_infrastructure_input`、`unresolved_input`、`control_flow_cut`、`colocation_cut`、`quotient_cycle`（host→device→host 合法链与真实区域环拒绝）、`boundary_edge_mismatch`、`control_flow_crossing`、`resource_crossing`、`save_restore_crossing`、`custom_crossing`、`boundary_dtype_unknown`、`boundary_signature_unknown`（warning）；报告排序、severity 分组、JSON/字节序列化 |
+| `graph` | OpClassifier 五类分类（含未注册 custom）、GraphView 节点/边/控制边/端口、scope_index 祖先与前缀、colocation 组、控制流原子区域、共享基础设施闭包（变量、写、读、传递生产者、SaverDef/初始化 collection 根）、dtype/shape unknown、FunctionCatalog、自定义算子契约只填充未注册算子的输出 dtype、`io.output_types_attr` 逐节点读取（单个类型、类型列表、缺属性/不存类型报错）、同一算子不同节点各取各的类型、节点 `OutputTypes` 优先与矛盾报错 |
+| `partition` | 身份与 tags 校验、N 目标 node/scope 展开、多子图归入同一目标、未知/空作用域、特异性消解与同特异性冲突、`unassigned` 取目标 id 或 reject、仅基础设施单元拒绝、控制流扩展记录、边界重算（数据/控制、dtype/shape、端口、未知 dtype）、指标、空侧、至少两个部署目标、显式与自动 scope、公开输入 host 约束、同设备部署目标合并、`resolve()/validate()` 分层、`plan()` 只生成不校验、`design()` 组合独立校验、`evaluate()` 失败与成功、`resolve()`/`evaluate()` 对自定义算子契约的透传 |
+| `validator` | 每个诊断码至少一例：`overlap`、`coverage`、`unknown_side`、`empty_side`、`shared_infrastructure_mismatch`、`shared_infrastructure_input`、`unresolved_input`、`control_flow_cut`、`colocation_cut`、`quotient_cycle`（host→device→host 合法链与真实区域环拒绝）、`boundary_edge_mismatch`、`control_flow_crossing`、`resource_crossing`、`save_restore_crossing`、`custom_crossing`（无契约时报错并给出提示，有契约时转为 info `custom_op_described`）、`boundary_dtype_unknown`、`boundary_signature_unknown`（warning）；报告排序、severity 分组、JSON/字节序列化 |
 | `output` | 输出目录校验（等于输入目录、非目录、非空、空目录）、ConnectedPlan 双目标写出、AnncRemoteCall/callee 边界与共享基础设施、manifest `host`/`sides`/通信摘要、SignatureDef 与 Collection 删除记录、资源复制与 SHA、原子发布与失败清理、非法目标 id、确定性 protobuf 与 JSON 序列化；不再覆盖纯静态或纯远程输出 |
 | `viewer` / `tools/partition-viewer.html` | 完整节点/内部边/控制边/shared 与各目标归属、稳定 graph JSON 与 SHA；目录消歧、四件一致性校验、`partition-spec.json` v1–v5 接受与未知版本拒绝；环/自环布局、同侧连通分量不重叠、fit、内存 side 调整重算；按目标动态区域与图例、host 置首与目标 id 排序、跨目标切分边、共享置底、折叠后跨区域聚合边；大图默认区域展开与主组件展开、scope 前缀树/剪枝/标签、常量组聚合与 Top op 排除常量、override 优先级、自动下钻预算、聚合边样式、搜索展开上限、多层嵌套 bounds、宽 rank 换行/高瘦平衡；固定 HTML 无模型数据 |
 | `inspect` / `communication` | 报告字段、设备/算子/custom op、全部告警分支、`format_text` 文本渲染、`ModelReadError` 转 `InspectError`；通信：默认签名与唯一签名解析、无签名/多非默认签名拒绝、调用区域划分与 host→device→host 合法链、多输入多输出、非零端口、未知秩/动态维度、schema v2 计划稳定序列化、caller/callee 重写、签名重建、独立复核、部署配置与线协议转换 |
@@ -109,6 +109,7 @@ python tests/tools/coverage_report.py --no-subprocess   # 快速，但 CLI 子�
 | E2E-16 | DLRM 真实模型（env-gated） | 两目标默认通信产物可加载，节点/共享基础设施/调用计数与固定证据一致；三目标明确拒绝且无静态回退 |
 | E2E-17 | legacy 配置与缺签名模型 | `partition.remote` 按未知字段拒绝；零签名且无 `model.interface` 或多个非默认签名失败且无输出目录 |
 | E2E-18 | v5 零签名显式接口 | 显式接口驱动剪枝、切分与通信；caller 有 `serving_default`，callee 只有调用签名；manifest interface 审计可重算；已有签名时拒绝 `model.interface` |
+| E2E-19 | 自定义算子契约：`--custom-ops PATH`（文件或目录）与模型同目录的 `customop/` | 有契约的未注册算子跨边界成功，调用输入 dtype 等于契约值或节点 `output_types_attr` 属性的值，manifest `custom_ops` 记录来源路径与 SHA256，`deployable=false`；无契约或契约非法时退出码 2、stderr 含对应 code 或位置、不产生部分输出；模型与契约文件字节不变 |
 
 ## 覆盖率门禁
 
@@ -151,29 +152,30 @@ diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
 - 测试运行期不得访问网络；`coverage`/`diff-cover` 通过 dev extra 预装。CI 缓存 venv，但覆盖率数据必须每次重跑，不复用旧数据。
 - 所有 subprocess 测试设置 timeout；禁止用 sleep 等待；skip 必须带原因；不复用跨用例的可变全局状态。
 
-## 现状基线（2026-11-30，tests/tools/coverage_report.py）
+## 现状基线（2026-12-08，tests/tools/coverage_report.py）
 
-282 个测试；全量子进程口径整体行覆盖率 86.7%（3666/4229 可执行行），显式接口模块纳入覆盖统计。全量用例在提供完整 libstdc++ 的 node 环境下执行通过；instrumentation 注入的 `LD_LIBRARY_PATH` 可能遮蔽系统 libstdc++，导致 `GLIBCXX` 版本缺失时需显式清理该变量，或先用 `--no-subprocess` 定位业务缺口。默认跳过 3 个用例：gRPC loopback（`ANNC_PARTITION_TEST_REMOTE=1` 开启）和两项 DLRM 回归（`ANNC_PARTITION_TEST_DLRM` 指定模型，`ANNC_PARTITION_OP_LIBRARY` 可选指定算子库以加载 caller）。逐模块缺口：
+384 个测试；全量子进程口径整体行覆盖率 88.3%（4465/5059 可执行行），显式接口模块、前置合并与自定义算子契约纳入覆盖统计。全量用例在提供完整 libstdc++ 的 node 环境下执行通过；instrumentation 注入的 `LD_LIBRARY_PATH` 可能遮蔽系统 libstdc++，导致 `GLIBCXX` 版本缺失时需显式清理该变量，或先用 `--no-subprocess` 定位业务缺口。默认跳过 3 个用例：gRPC loopback（`ANNC_PARTITION_TEST_REMOTE=1` 开启）和两项 DLRM 回归（`ANNC_PARTITION_TEST_DLRM` 指定模型，`ANNC_PARTITION_OP_LIBRARY` 可选指定算子库以加载 caller）；合并功能的数值加载用例同样默认跳过（`ANNC_PARTITION_TEST_MERGE_NUMERIC=1` 开启）；未安装 Node.js 时查看器的 35 个 JavaScript 用例同样跳过。逐模块缺口：
 
 | 模块 | 行覆盖 | 优先补齐 |
 |---|---|---|
 | `communication/runtime/callee.py` | 45.3% | 真实 Session 执行、错误映射、并发上限 |
 | `communication/runtime/operator.py` | 36.6% | C++ 库加载与能力握手（需服务器构建） |
-| `communication/transform.py` | 77.8% | 多输出/非零端口、引用冲突与失败清理 |
+| `communication/transform.py` | 77.4% | 多输出/非零端口、引用冲突与失败清理 |
 | `communication/runtime/client.py` | 70.3% | RPC 错误映射与响应契约 |
 | `communication/runtime/grpc_stub.py` | 72.0% | 真实 gRPC 服务注册 |
-| `output/output.py` | 88.4% | 原子发布与资源错误路径 |
+| `output/output.py` | 88.9% | 原子发布与资源错误路径 |
 | `main.py` | 100.0% | 保持 |
 | `reader/inspect.py` | 62.5% | 文本渲染与告警分支 |
 | `communication/proto/annc_remote_pb2.py` | 42.3% | 生成代码；由 wire 往返用例覆盖 |
-| `partition/prune.py` | 86.3% | 显式/签名剪枝分支 |
+| `partition/prune.py` | 91.3% | 显式/签名剪枝分支 |
 | `validate/validator.py` / `partition/partition.py` / `reader/graph.py` / `reader/reader.py` | 93%+ | 保持 |
 | `reader/interface.py` | 93.3% | 显式接口图绑定与错误分支 |
 | `reader/tensors.py` | 82.2% | OpDef dtype/端口回退分支 |
-| `communication/validate.py` | 86.1% | 接口三方核对与异常转报告 |
+| `communication/validate.py` | 85.8% | 接口三方核对与异常转报告 |
 | `spec/interface.py` | 96.2% | 规范化与直接构造错误分支 |
+| `spec/custom_ops.py` | 100.0% | 保持 |
 | `spec/loader.py` | 89.0% | 文件读取、标签与未分配策略错误分支 |
-| **TOTAL** | **86.7%**（3666/4229） | 优先补 callee/operator/transform |
+| **TOTAL** | **88.3%**（4465/5059） | 优先补 callee/operator/transform |
 
 ## 风险与对策
 
@@ -232,3 +234,4 @@ diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
 | 显式接口检视修复：OpDef 输出 dtype 解析、validator 三方接口核对与异常转报告、subprocess CLI E2E；基线更新为 282 测试 / 86.7% | 2026-11-28 | @li-yancheng |
 | 新增 cost 启发式测试：profile 严格解析与溢出、广播/转置/NCHW/backprop 代价、seed 与割边生长、双向边界修复、控制边单区域闭合、host 冲突、子进程确定性与重放；基线更新为 323 测试 / 87.4% | 2026-11-28 | @li-yancheng |
 | 剪枝回归测试：共置引用传递闭包、数据与控制依赖、循环终止、幂等性、张量 collection 保留及输入不可变 | 2026-12-01 | @codex |
+| 新增自定义算子契约读取：`spec/custom_ops.py` 与 `tests/test_custom_ops.py` 复用 `config/customop` 模板的 `io`（新增 `output_dtypes`），覆盖严格解析、契约填充输出 dtype、`output_types_attr` 逐节点读取、单文件与目录加载、跨边界证据、CLI 两种来源与失败原子性；补齐 `custom_crossing` 提示、`custom_op_described`、`boundary_signature_unknown` 用例与 E2E-19；基线更新为 384 测试 / 88.3% | 2026-12-07 | @zcode |

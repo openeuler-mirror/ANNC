@@ -1,16 +1,29 @@
-"""Custom operator contracts: loading and the node dtypes they supply."""
+"""Custom operator contracts: loading, node dtypes, boundary evidence and CLI supply."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+from annc_partition.cli import Cli
 from annc_partition.common import errors
+from annc_partition.communication import CommunicationInserter
+from annc_partition.output import write_partitioned_model
+from annc_partition.partition import (
+    ExplicitInterfaceSpec,
+    ExplicitTensorSpec,
+    GraphPartitioner,
+)
 from annc_partition.reader import GraphView, SavedModelReader
-from annc_partition.spec import CUSTOM_OP_DIRNAME, CustomOpCatalog
-
+from annc_partition.reader.interface import resolve_explicit_interface
+from annc_partition.spec import CUSTOM_OP_DIRNAME, CustomOpCatalog, load_partition_spec
+from annc_partition.validate import PartitionValidator
 
 try:
     import tensorflow  # noqa: F401
@@ -24,6 +37,9 @@ if HAS_TF:
         from tests.helpers import write_inference_model, write_model
     except ImportError:  # discovered as top-level modules
         from helpers import write_inference_model, write_model
+
+#: What the validator tells the user to do about an operator without a contract.
+HINT = "add a customop contract for the operator (--custom-ops)"
 
 
 def _node(name, op, inputs=(), **attrs):
@@ -67,9 +83,43 @@ def _write(directory, *contracts):
     return directory
 
 
+def _units(*names):
+    return [{"kind": "node", "id": name} for name in names]
+
+
+def _spec(path, model_sha, cpu_units=(), gpu_unit="side/scale"):
+    """Write a two-target PartitionSpec with ``cpu`` hosting the public input."""
+    gpu_units = (gpu_unit,) if isinstance(gpu_unit, str) else gpu_unit
+    payload = {
+        "schema_version": 5,
+        "model": {"graph_sha256": model_sha, "tags": ["serve"]},
+        "partition": {
+            "host": "cpu",
+            "unassigned": "cpu",
+            "targets": [
+                {"id": "cpu", "units": _units(*cpu_units)},
+                {"id": "gpu", "units": _units(*gpu_units)},
+            ],
+        },
+    }
+    Path(path).write_text(json.dumps(payload))
+    return str(path)
+
+
+def _entry(report, severity, code):
+    return next(item for item in getattr(report, severity) if item.code == code)
+
+
 def _dtypes(view, *names):
     """The output dtypes of ``names`` in ``view``, in order."""
     return [view.node(name).output_dtypes for name in names]
+
+
+def _call_inputs(plan):
+    """``(tensor, dtype)`` of every call input of a communication plan."""
+    return [
+        (item.caller_tensor, item.dtype) for call in plan.calls for item in call.inputs
+    ]
 
 
 class CustomOpCatalogTests(unittest.TestCase):
@@ -174,6 +224,18 @@ class CustomOpCatalogTests(unittest.TestCase):
         self.assertIsNone(CustomOpCatalog.discover(model))
 
 
+class _FileHeuristic:
+    """Propose the spec stored next to the model; enough for ``evaluate()``."""
+
+    id = "file"
+
+    def __init__(self, path):
+        self.path = path
+
+    def propose(self, model):
+        return load_partition_spec(self.path)
+
+
 @unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class ContractTypingTests(unittest.TestCase):
     """How a contract turns into the output dtypes of a node."""
@@ -251,6 +313,234 @@ class ContractTypingTests(unittest.TestCase):
                     f"io.output_types_attr '\\w+' {message}",
                 ):
                     self._view([node], contract)
+
+
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
+class DescribedCustomOpTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.directory = Path(self._temp.name)
+        model_path = write_inference_model(self.directory, GRAPH, name="model.pb")
+        self.model = SavedModelReader().read(model_path)
+        self.spec_path = _spec(self.directory / "spec.json", self.model.sha256)
+        self.catalog = _catalog(DECODE)
+        self.partitioner = GraphPartitioner()
+
+    def test_only_described_custom_ops_cross_a_boundary(self):
+        with self.assertRaises(errors.PartitionValidationError) as caught:
+            self.partitioner.design(
+                self.model, config_path=self.spec_path, prune_dead=True
+            )
+        report = caught.exception.report
+        self.assertEqual(
+            {item.code for item in report.errors},
+            {"custom_crossing", "boundary_dtype_unknown"},
+        )
+        self.assertIn(
+            HINT, _entry(report, "errors", "custom_crossing").message
+        )
+        plan = self.partitioner.design(
+            self.model,
+            config_path=self.spec_path,
+            prune_dead=True,
+            custom_ops=self.catalog,
+        )
+        # Mul consumes the same tensor at two input ports: two edges, one tensor.
+        self.assertEqual(
+            {(edge.tensor, edge.dtype) for edge in plan.candidate.boundary_edges},
+            {("prep/decode", "float32")},
+        )
+        info = [item for item in plan.report.info if item.code == "custom_op_described"]
+        self.assertEqual([item.subject for item in info], ["prep/decode"] * 2)
+        self.assertIn(
+            "custom op 'ToyDecodeSparse' has a customop contract "
+            "and produces boundary tensor 'prep/decode'",
+            info[0].message,
+        )
+        self.assertEqual((plan.report.errors, plan.report.warnings), ((), ()))
+
+    def test_contract_reaches_the_call_contract_and_the_manifest(self):
+        plan = self.partitioner.resolve(
+            self.model, config_path=self.spec_path, custom_ops=self.catalog
+        )
+        report = PartitionValidator().validate(
+            plan.candidate, plan.view, self.model.graph_def, self.model.meta_graph
+        )
+        self.assertEqual(report.errors, ())
+        connected = CommunicationInserter().insert(
+            self.model, plan.validated(report), custom_ops=self.catalog
+        )
+        self.assertEqual(_call_inputs(connected.plan), [("prep/decode:0", "float32")])
+        out = self.directory / "out"
+        write_partitioned_model(
+            self.model,
+            plan.validated(report),
+            out,
+            connected=connected,
+            custom_ops=self.catalog,
+        )
+        manifest = json.loads((out / "output-manifest.json").read_bytes())
+        self.assertEqual(
+            manifest["custom_ops"],
+            {"path": None, "sha256": self.catalog.sha256, "ops": ["ToyDecodeSparse"]},
+        )
+        self.assertIn(
+            "1 custom op(s) are described by an in-memory description",
+            " ".join(manifest["notes"]),
+        )
+        results = self.partitioner.evaluate(
+            self.model,
+            heuristics=[_FileHeuristic(self.spec_path)],
+            prune_dead=True,
+            custom_ops=self.catalog,
+        )
+        self.assertEqual((len(results), results[0].error), (1, None))
+        self.assertEqual(
+            results[0].plan.candidate.boundary_edges[0].dtype, "float32"
+        )
+
+    def test_declared_dtype_still_needs_transport_support(self):
+        variant = _catalog(_contract("ToyDecodeSparse", dtypes=["variant"]))
+        # The described output is the public output: nothing contradicts the
+        # contract, only the transport matrix rejects it.
+        path = write_model(
+            self.directory,
+            GRAPH[:2],
+            name="variant.pb",
+            signature={
+                "inputs": {"x": ("input:0", 1)},
+                "outputs": {"y": ("prep/decode:0", 21)},
+            },
+        )
+        model = SavedModelReader().read(path)
+        spec_path = _spec(
+            self.directory / "variant.json", model.sha256, (), "prep/decode"
+        )
+        plan = self.partitioner.design(model, config_path=spec_path, custom_ops=variant)
+        with self.assertRaisesRegex(
+            errors.CommunicationCapabilityError, "dtype 'variant'"
+        ):
+            CommunicationInserter().insert(model, plan, custom_ops=variant)
+
+    def test_node_attribute_types_reach_the_call_contract(self):
+        nodes = [
+            _node("input", "Placeholder", dtype=1),
+            _node("cpu/ids", "ToyConvert", ["input"], out_type=9),
+            _node("gpu/ids", "Identity", ["cpu/ids"], T=9),
+        ]
+        path = write_inference_model(self.directory, nodes, name="poly.pb")
+        model = SavedModelReader().read(path)
+        spec_path = _spec(
+            self.directory / "poly.json", model.sha256, ("input", "cpu/ids"), "gpu/ids"
+        )
+        catalog = _catalog(CONVERT)
+        plan = self.partitioner.design(
+            model, config_path=spec_path, prune_dead=True, custom_ops=catalog
+        )
+        self.assertEqual((plan.report.errors, plan.report.warnings), ((), ()))
+        self.assertEqual(
+            {edge.tensor: edge.dtype for edge in plan.candidate.boundary_edges},
+            {"cpu/ids": "int64"},
+        )
+        connected = CommunicationInserter().insert(model, plan, custom_ops=catalog)
+        self.assertEqual(connected.report.errors, ())
+        self.assertEqual(_call_inputs(connected.plan), [("cpu/ids:0", "int64")])
+
+    def test_explicit_interface_binds_a_described_output(self):
+        nodes = [
+            _node("input", "Placeholder", dtype=1),
+            _node("cpu/decode", "ToyDecodeSparse", ["input"]),
+        ]
+        path = write_model(self.directory, nodes, name="bind.pb")
+        model = SavedModelReader().read(path)
+        declared = ExplicitInterfaceSpec(
+            inputs=(ExplicitTensorSpec("x", "input:0", "float32", None),),
+            outputs=(ExplicitTensorSpec("y", "cpu/decode:0", "float32", None),),
+        )
+        with self.assertRaises(errors.PartitionResolveError):
+            resolve_explicit_interface(model, declared)
+        bound = resolve_explicit_interface(model, declared, custom_ops=self.catalog)
+        self.assertEqual(
+            [(item.tensor, item.dtype) for item in bound.outputs],
+            [("cpu/decode:0", "float32")],
+        )
+
+
+class CustomOpsCliTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.directory = Path(self._temp.name)
+        self.model = write_inference_model(self.directory, GRAPH, name="model.pb")
+        sha = hashlib.sha256(Path(self.model).read_bytes()).hexdigest()
+        self.spec = _spec(self.directory / "spec.json", sha)
+        self.sidecar = self.directory / CUSTOM_OP_DIRNAME
+
+    def cli(self, *args):
+        return subprocess.run(
+            [sys.executable, "-m", "annc_partition", self.model, *map(str, args)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+            env={**os.environ, "TF_CPP_MIN_LOG_LEVEL": "2", "CUDA_VISIBLE_DEVICES": ""},
+        )
+
+    def custom_ops(self, out):
+        """The ``custom_ops`` record of the manifest written to ``out``."""
+        manifest = json.loads((out / "output-manifest.json").read_bytes())
+        return manifest["custom_ops"]
+
+    def test_contracts_reach_the_cli_from_the_sidecar_or_an_explicit_path(self):
+        _write(self.sidecar, DECODE, CONVERT)
+        before = Path(self.model).read_bytes()
+        # The directory next to the model is the default source.
+        out = self.directory / "out"
+        result = self.cli("-c", self.spec, "-o", out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.custom_ops(out)["ops"], ["ToyConvert", "ToyDecodeSparse"])
+        plan = json.loads((out / "communication-plan.json").read_bytes())
+        item = plan["calls"][0]["inputs"][0]
+        self.assertEqual(
+            (item["caller_tensor"], item["dtype"]), ("prep/decode:0", "float32")
+        )
+        self.assertEqual(Path(self.model).read_bytes(), before)
+        # An explicit file wins over that directory.
+        explicit = self.sidecar / "ToyDecodeSparse.json"
+        out = self.directory / "explicit"
+        result = self.cli("-c", self.spec, "-o", out, "--custom-ops", explicit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.custom_ops(out),
+            {
+                "path": str(explicit),
+                "sha256": _catalog(DECODE).sha256,
+                "ops": ["ToyDecodeSparse"],
+            },
+        )
+        self.assertIn("--custom-ops PATH", self.cli("--help").stdout)
+        options = ["model.pb", "-c", "s.json", "-o", "out", "--custom-ops", "customop"]
+        self.assertEqual(Cli().parse(options).get_custom_ops(), "customop")
+
+    def test_without_or_with_broken_contracts_the_cli_fails_before_any_output(self):
+        untyped = {"schema_version": 1, "spec_kind": "custom_op", "op_type": "X"}
+        for text, message in (
+            (None, "custom_crossing: prep/decode"),
+            (json.dumps(_contract("X", dtypes=["nonsense"])), "TensorFlow dtype names"),
+            (json.dumps(untyped), "io must be a JSON object"),
+            ("{broken", "cannot read JSON"),
+        ):
+            with self.subTest(message=message):
+                if text is not None:
+                    _write(self.sidecar, {"op_type": "x"})
+                    (self.sidecar / "x.json").write_text(text)
+                out = self.directory / "out"
+                result = self.cli("-c", self.spec, "-o", out)
+                self.assertEqual(
+                    (result.returncode, result.stdout, out.exists()), (2, "", False)
+                )
+                self.assertIn(message, result.stderr)
 
 
 if __name__ == "__main__":

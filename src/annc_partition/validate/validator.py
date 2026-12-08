@@ -363,14 +363,31 @@ class PartitionValidator:
             if source is None:
                 continue
             code = code_by_category.get(source.category)
-            if code is not None:
+            if source.described:
+                # A customop contract declares this operator's outputs; that
+                # contract is the explicit evidence for crossing a boundary.
+                self._entry(
+                    entries,
+                    "info",
+                    "custom_op_described",
+                    edge.source,
+                    f"custom op {source.op!r} has a customop contract "
+                    f"and produces boundary tensor {edge.tensor!r}",
+                )
+            elif code is not None:
+                hint = (
+                    "; add a customop contract for the operator (--custom-ops) "
+                    "or keep it inside one target"
+                    if code == "custom_crossing"
+                    else ""
+                )
                 self._entry(
                     entries,
                     "error",
                     code,
                     edge.source,
                     f"{source.category.value} op produces boundary tensor "
-                    f"{edge.tensor!r}",
+                    f"{edge.tensor!r}{hint}",
                 )
             elif edge.evidence == "unknown" and not edge.control:
                 self._entry(

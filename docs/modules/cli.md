@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-06
+updated: 2026-12-08
 tags: [module, cli]
 related:
   - README.md
@@ -46,6 +46,7 @@ related:
 | `-g`、`--heuristic ID` | 二选一 | 内置启发式 id，当前为 `scope`。 |
 | `--hardware PATH` | 否 | 模拟设备、链路与 host 的 JSON，仅与 `-g scope` 搭配。 |
 | `--op-affinity PATH` | 否 | 覆盖包内算子亲和策略的 JSON，仅与 `-g scope` 搭配。 |
+| `--custom-ops PATH` | 否 | TensorFlow 未注册算子的 customop 契约：`PATH` 为单个契约文件或契约目录；缺省读取被切分模型同目录的 `customop/`（未给 `--merge` 时即 `SAVED_MODEL` 同目录），两种来源都可缺省。 |
 | `-o`、`--output DIR` | 是 | 产物目录；每次运行原子发布一份完整结果。 |
 | `-v`、`--verbose` | 否 | 可重复；`-v` 输出 INFO，`-vv` 输出 DEBUG。 |
 | `-V`、`--version` | 否 | 输出版本号并退出。 |
@@ -59,7 +60,7 @@ related:
 `main()` 的阶段顺序固定：
 
 1. `Cli().parse()` 解析参数，随后 `log.configure(cli.verbosity)`。
-2. `SavedModelReader().read()` 静态读取模型。
+2. `SavedModelReader().read()` 静态读取模型；`CustomOpCatalog.discover()` 加载自定义算子契约，契约不合法时以 `PartitionSpecError` 退出。
 3. `GraphPartitioner().plan(..., prune_dead=True)` 解析配置或启发式，并在分区前剪枝。
 4. `PartitionValidator().validate()` 独立重算；存在 error 时在通信前终止。
 5. `CommunicationInserter().insert()` 生成计划、重写双侧模型并独立复核。
@@ -68,6 +69,7 @@ related:
 ## 4. 不变量与跨模块约束
 
 - 参数来源互斥：`-c` 与 `-g` 恰好提供一个；`--hardware` 与 `--op-affinity` 仅配合 `-g scope` 使用。
+- `--custom-ops` 对配置与启发式两种来源都生效；它与同目录的缺省 `customop/` 只能二选一，显式路径优先。
 - `--heuristic` 的取值来自 `partition.BUILTIN_HEURISTICS`，新增启发式通过注册表扩展，CLI 不维护独立名单。
 - 参数解析成功后立即配置日志；`src/annc_partition` 内只通过 `common/log.py` 输出，禁止 `print` 与自建 handler。
 - 失败路径统一返回退出码 `2`；`-v` 时附加完整校验报告，报告内容由阶段模块序列化。
@@ -87,16 +89,18 @@ related:
 |---|---|
 | `tests/test_cli.py` | 选项解析、互斥与必填、访问器、`-v` 分级、退出码、stdout/stderr 契约。 |
 | `tests/test_log.py` | `[annc]` 格式、级别映射、`configure()` 与 `emit_result()`。 |
+| `tests/test_custom_ops.py` | `--custom-ops` 解析、同目录 `customop/` 的查找、契约出错时的退出码与输出原子性。 |
 
 ```bash
-python -m unittest tests.test_cli tests.test_log -v
+python -m unittest tests.test_cli tests.test_log tests.test_custom_ops -v
 ```
 
-E2E 场景 E2E-01、E2E-02、E2E-12 覆盖帮助、参数错误与输出契约，矩阵见 [tests/AGENTS.md](../../tests/AGENTS.md)。
+E2E 场景 E2E-01、E2E-02、E2E-12、E2E-19 覆盖帮助、参数错误、输出契约与自定义算子契约，矩阵见 [tests/AGENTS.md](../../tests/AGENTS.md)。
 
 ## 7. 关联项
 
 - 选项对应的配置字段：[spec.md](spec.md)。
+- 自定义算子契约的格式：[spec.md](spec.md) §3.9。
 - 启发式实现：[partition/scope.md](partition/scope.md)。
 - 失败诊断与日志规则：[common.md](common.md)、[troubleshooting](../guides/troubleshooting.md)。
 - 安装与最小示例：[getting-started](../guides/getting-started.md)。

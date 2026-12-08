@@ -4,12 +4,13 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-02
+updated: 2026-12-07
 tags: [guide, install, quickstart]
 related:
   - ../README.md
   - deployment.md
   - ../modules/spec.md
+  - ../architecture.md
 ---
 
 # 快速上手
@@ -61,6 +62,23 @@ annc-partition /path/to/dlrm/saved_model.pb \
 真实 DLRM 剪除 248 个推理不可达节点后，切分结果由 CPU 2,045 个计算节点、GPU 102 个计算节点与双方各 481 个共享基础设施节点组成，生成一次远程调用，包含两个 CPU→GPU 输入与一个 GPU→CPU 公开输出。
 
 三目标示例 `config/partition/dlrm-three-target.json` 作为后续多 callee 扩展输入保留；当前执行会返回“通信仅支持两个目标”的领域错误，并保持输出目录不变。
+
+### 模型含 TensorFlow 未注册的算子
+
+自定义算子在图里没有可观测的输出 dtype，默认既不能成为边界张量（`custom_crossing`），也无法确定 dtype（`boundary_dtype_unknown`）。由模型提供方按[契约模板](../../config/customop/customop-spec.json)为每个算子写一份契约，一个算子一个文件；固定类型的算子按输出端口列出 dtype：
+
+```json
+{
+  "schema_version": 1,
+  "spec_kind": "custom_op",
+  "op_type": "ToyDecodeSparse",
+  "io": {"output_types_attr": null, "output_dtypes": ["float32", "int32"]}
+}
+```
+
+类型因节点而异的算子改为指向节点上存放类型的属性：`"output_types_attr": "OUT_TYPE", "output_dtypes": null`。
+
+把契约放进 `saved_model.pb` 同目录的 `customop/` 即可自动生效，也可以用 `--custom-ops PATH` 显式指定一个文件或目录。契约只补节点缺少的信息：节点自带 `OutputTypes` 时以节点为准，两者矛盾时报错；类型取自节点属性，属性名由契约给出。有契约算子的输出可以跨目标边界：`validation-report.json` 以 info 条目 `custom_op_described` 记录这一证据，`output-manifest.json` 的 `custom_ops` 记录契约来源及其 SHA256。完整字段见 [spec 模块](../modules/spec.md) §3.9。
 
 ## 4. 自动 scope 规划
 
