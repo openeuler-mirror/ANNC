@@ -162,6 +162,61 @@ class PruneTests(unittest.TestCase):
         self.assertIs(pruned, model)
         self.assertEqual(dropped, ())
 
+    def test_colocation_anchors_and_their_dependencies_are_retained(self):
+        nodes = self._nodes() + [
+            {"name": "anchor/input", "op": "Placeholder", "attrs": {"dtype": 1}},
+            {"name": "anchor/control", "op": "NoOp"},
+            {"name": "anchor", "op": "Identity",
+             "inputs": ["anchor/input", "^anchor/control"],
+             "attrs": {"T": 1, "_class": [b"loc:@anchor/next"]}},
+            {"name": "anchor/next", "op": "NoOp",
+             "attrs": {"_class": [b"loc:@anchor"]}},
+        ]
+        nodes[1]["attrs"]["_class"] = [b"loc:@anchor"]
+        model = self._model(self._bytes(nodes, signature=self._signature()))
+        original = model.copy_saved_model().SerializeToString(deterministic=True)
+
+        pruned, dropped = prune_dead_nodes(model, _spec(model))
+
+        self.assertEqual(dropped, ("dead/out",))
+        self.assertEqual(
+            {node.name for node in pruned.graph_def.node},
+            {node["name"] for node in nodes} - {"dead/out"},
+        )
+        out = next(node for node in pruned.graph_def.node if node.name == "out")
+        self.assertEqual(list(out.attr["_class"].list.s), [b"loc:@anchor"])
+        self.assertEqual(
+            model.copy_saved_model().SerializeToString(deterministic=True), original
+        )
+        repeated, repeated_dropped = prune_dead_nodes(pruned, _spec(pruned))
+        self.assertIs(repeated, pruned)
+        self.assertEqual(repeated_dropped, ())
+
+    def test_collection_tensor_references_follow_their_retained_nodes(self):
+        from tensorflow.core.protobuf import saved_model_pb2
+
+        saved = saved_model_pb2.SavedModel()
+        saved.ParseFromString(self._bytes(self._nodes(), signature=self._signature()))
+        meta = saved.meta_graphs[0]
+        meta.collection_def["tensors"].node_list.value.extend(
+            ["input:0", "out:0", "dead/out:0"]
+        )
+        meta.collection_def["dead_tensors"].node_list.value.append("dead/out:0")
+        model = self._model(saved.SerializeToString())
+
+        pruned, dropped = prune_dead_nodes(model, _spec(model))
+
+        self.assertEqual(dropped, ("dead/out",))
+        self.assertEqual(
+            list(pruned.meta_graph.collection_def["tensors"].node_list.value),
+            ["input:0", "out:0"],
+        )
+        self.assertNotIn("dead_tensors", pruned.meta_graph.collection_def)
+        self.assertEqual(
+            list(model.meta_graph.collection_def["tensors"].node_list.value),
+            ["input:0", "out:0", "dead/out:0"],
+        )
+
     def test_dead_nodes_collections_and_library_are_pruned(self):
         model = self._model(
             self._bytes(

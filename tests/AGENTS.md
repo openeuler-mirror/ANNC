@@ -231,3 +231,4 @@ diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
 | schema v5 零签名显式接口：spec 严格解析、前置图绑定、显式活性剪枝、通信独立复核、manifest interface 审计与查看器 v5；新增 `test_interface.py` | 2026-11-27 | @li-yancheng |
 | 显式接口检视修复：OpDef 输出 dtype 解析、validator 三方接口核对与异常转报告、subprocess CLI E2E；基线更新为 282 测试 / 86.7% | 2026-11-28 | @li-yancheng |
 | 新增 cost 启发式测试：profile 严格解析与溢出、广播/转置/NCHW/backprop 代价、seed 与割边生长、双向边界修复、控制边单区域闭合、host 冲突、子进程确定性与重放；基线更新为 323 测试 / 87.4% | 2026-11-28 | @li-yancheng |
+| 剪枝回归测试：共置引用传递闭包、数据与控制依赖、循环终止、幂等性、张量 collection 保留及输入不可变 | 2026-12-01 | @codex |
