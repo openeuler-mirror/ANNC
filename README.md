@@ -25,6 +25,16 @@ annc-partition --help
 
 远程运行依赖安装为 `pip install -e ".[tf,remote]"`。环境要求 Python 3.11+ 与 TensorFlow 2.20.x。
 
+### 可选安装 Sketch
+
+使用 `-g sketch` 或 `-g sketch-v2` 时，在已安装 ANNC 的 Python 环境中用 `pip` 安装与系统、CPU 架构和 Python 版本匹配的 Sketch wheel。将 Linux ARM64 和 CPython 3.11 的 wheel 放在 `artifacts/sketch/` 后，可以在仓库根目录运行以下命令。
+
+```bash
+python -m pip install artifacts/sketch/annc_sketch-1.0.0-cp311-cp311-linux_aarch64.whl
+```
+
+ANNC 在选择 Sketch 策略时按需加载扩展。运行参数见 [CLI 文档](docs/modules/cli.md#可选-sketch-二进制)。
+
 ## 最短示例
 
 ```bash

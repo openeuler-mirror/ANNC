@@ -43,7 +43,7 @@ related:
 | `--merge-config PATH` | 合并时 | [merge 契约](merge.md)，与切分规则独立；合并后自动绑定并写回 `--config` 中的真实 PB 哈希。 |
 | `--merge-output DIR` | 合并时 | 新目录，保存合并 PB 和报告；与输入、切分输出分离。 |
 | `-c`、`--config PATH` | 二选一 | PartitionSpec v5 JSON 文件。 |
-| `-g`、`--heuristic ID` | 二选一 | 内置启发式 id，当前为 `scope`。 |
+| `-g`、`--heuristic ID` | 二选一 | `scope`、`sketch` 或 `sketch-v2`。 |
 | `--hardware PATH` | 否 | 模拟设备、链路与 host 的 JSON，仅与 `-g scope` 搭配。 |
 | `--fetch [NAME=]NODE[:PORT]` | 否 | 运行切分时为零签名模型声明输出，可重复使用。省略端口时取 0。可配合自动切分或未声明接口的手动 SPEC。 |
 | `--op-affinity PATH` | 否 | 覆盖包内算子亲和策略的 JSON，仅与 `-g scope` 搭配。 |
@@ -68,6 +68,34 @@ related:
 4. `PartitionValidator().validate()` 独立重算；存在 error 时在通信前终止。
 5. `CommunicationInserter().insert()` 生成计划、重写双侧模型并独立复核。
 6. `write_partitioned_model()` 原子写出产物，成功后 `emit_result()`。
+
+### 可选 Sketch 二进制
+
+安装 Sketch wheel 后，用 `-g sketch` 或 `-g sketch-v2` 运行自动切分。生成的 SPEC 保存在 `-o DIR` 指定目录的 `partition-spec.json` 中。 [ANNC 安装说明](../../README.md#可选安装-sketch)
+
+```bash
+python -m annc_partition saved_model.pb -g sketch -o out
+```
+
+`-g sketch` 使用 v1，`-g sketch-v2` 允许扩展格式变换节点。零签名模型用 `--fetch` 声明公开输出，ANNC 根据输出推导公开输入。
+
+省略 CPU 核数或频率时，Sketch 会探测运行切分命令的机器。对应值无法取得时，分别回退到 8 核或 2,500 MHz。Sketch 1.0.0 默认使用 32 GB/s 的 CPU 内存带宽和 V100 GPU 预设。实际使用的设备参数记录在 SPEC 的 `origin.device`。
+
+`--unknown-dim N` 指定成本估算时采用的未知维度大小，取正整数，Sketch 1.0.0 默认取 1。两种策略均支持，模型张量形状保留未知维度。显式传入时，SPEC 的 `origin.unknown_dim` 记录该值。
+
+| 部署硬件参数 | 用途 |
+|---|---|
+| `--cpu-cores`、`--cpu-freq-mhz`、`--cpu-bandwidth-gbps` | 设置主图可用的 CPU 核数、频率（MHz）和内存带宽（GB/s）。 |
+| `--gpu-preset` | 选择 GPU 基础参数。版本 1.0.0 支持 v100、a100、a10、t4、rtx3090、none。 |
+| `--gpu-cores`、`--gpu-freq-mhz`、`--gpu-bandwidth-gbps`、`--gpu-arch` | 按项覆盖预设的 SM 数量、频率（MHz）、显存带宽（GB/s）及计算能力。 |
+
+```bash
+python -m annc_partition saved_model.pb -g sketch-v2 \
+  --cpu-cores 16 --cpu-freq-mhz 2500 --cpu-bandwidth-gbps 75 \
+  --gpu-preset a100 --gpu-freq-mhz 1200 -o out
+```
+
+候选方案仍需通过 ANNC 的独立校验和通信检查。没有可用 GPU 子图或控制边跨调用区域时会报错。用 `-c` 重放已导出的 SPEC 无需安装扩展。
 
 ## 4. 不变量与跨模块约束
 

@@ -34,6 +34,11 @@ class SavedModelFile:
     meta_graph: Any
     _data: bytes = field(repr=False, compare=False)
 
+    @property
+    def serialized_bytes(self) -> bytes:
+        """Bytes for this snapshot, including any pruning applied to it."""
+        return self._data
+
     def copy_saved_model(self) -> Any:
         """Return an independent SavedModel parsed from the original bytes."""
         return SavedModelReader._decode(self._data, self.path)

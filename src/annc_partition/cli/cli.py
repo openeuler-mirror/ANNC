@@ -65,6 +65,17 @@ class Cli(argparse.ArgumentParser):
         self.add_argument("--merge-model", metavar="SAVED_MODEL", help="secondary SavedModel protobuf (requires --merge)")
         self.add_argument("--merge-config", metavar="PATH", help="strict merge contract JSON (requires --merge)")
         self.add_argument("--merge-output", metavar="DIR", help="new, independent directory for merged SavedModel and audit report (requires --merge)")
+        sketch = self.add_argument_group("Sketch cost model")
+        sketch.add_argument("--unknown-dim", type=int, metavar="N",
+                            help="positive size assumed for unknown dimensions when estimating cost (default: 1)")
+        sketch.add_argument("--cpu-cores", type=int, help="override the CPU count detected by Sketch")
+        sketch.add_argument("--cpu-freq-mhz", type=float, help="override the CPU clock detected by Sketch (MHz)")
+        sketch.add_argument("--cpu-bandwidth-gbps", type=float, help="CPU memory bandwidth in GB/s (default: 32)")
+        sketch.add_argument("--gpu-preset", help="GPU model preset (default: v100)")
+        sketch.add_argument("--gpu-cores", type=int, help="override GPU SM count")
+        sketch.add_argument("--gpu-freq-mhz", type=float, help="override GPU clock in MHz")
+        sketch.add_argument("--gpu-bandwidth-gbps", type=float, help="override GPU memory bandwidth in GB/s")
+        sketch.add_argument("--gpu-arch", help="override GPU compute capability, e.g. 8.0")
         self.add_argument(
             "--custom-ops",
             metavar="PATH",
@@ -117,6 +128,9 @@ class Cli(argparse.ArgumentParser):
         """Injected simulated hardware path, if given."""
         return self._options["hardware"]
 
+    def get_sketch_options(self) -> dict[str, int | float | str]:
+        return self._options["sketch_options"]
+
     def get_fetches(self) -> tuple[str, ...]:
         return tuple(self._options["fetches"])
 
@@ -148,9 +162,18 @@ class Cli(argparse.ArgumentParser):
             self.error("--merge requires --merge-model, --merge-config and --merge-output")
         if not args.merge and any(x is not None for x in merge_args):
             self.error("--merge-model/--merge-config/--merge-output require --merge")
+        sketch_options = {
+            key: value for key, value in vars(args).items()
+            if value is not None and (key == "unknown_dim" or key.startswith(("cpu_", "gpu_")))
+        }
+        if sketch_options and args.heuristic not in {"sketch", "sketch-v2"}:
+            if args.unknown_dim is not None:
+                self.error("--unknown-dim requires --heuristic sketch or sketch-v2")
+            self.error("CPU/GPU hardware options require --heuristic sketch or sketch-v2")
         if (args.hardware is not None or args.op_affinity is not None) and args.heuristic != "scope":
             self.error("--hardware/--op-affinity requires --heuristic scope")
         self._options = {
+            "sketch_options": sketch_options,
             "fetches": args.fetch or [],
             "model": args.model,
             "config": args.config,

@@ -27,6 +27,7 @@ from annc_partition.reader.interface import (
 )
 from annc_partition.reader.reader import SavedModelFile
 from annc_partition.partition.prune import prune_dead_nodes
+from annc_partition.partition.sketch import SketchHeuristic
 from annc_partition.partition.spec import (
     PartitionSpec,
     PartitionUnitSpec,
@@ -644,7 +645,11 @@ class ScopeHeuristic:
         )
 
 
-BUILTIN_HEURISTICS = {"scope": ScopeHeuristic}
+BUILTIN_HEURISTICS = {
+    "scope": ScopeHeuristic,
+    "sketch": SketchHeuristic,
+    "sketch-v2": lambda: SketchHeuristic("v2"),
+}
 
 
 @dataclass(frozen=True)
@@ -761,7 +766,11 @@ class GraphPartitioner:
         if manual is not None:
             spec = manual
         else:
-            spec = self._heuristic(heuristic).propose(pruned_model)
+            strategy = self._heuristic(heuristic)
+            if isinstance(strategy, SketchHeuristic):
+                spec = strategy.propose(pruned_model, interface=interface)
+            else:
+                spec = strategy.propose(pruned_model)
             if interface is not None:
                 spec = replace(spec, interface=interface)
             elif spec.interface is not None:
