@@ -179,8 +179,8 @@ Python API `merge_models()` 仅生成合并模型。需要绑定配置时，显�
 
 ## 6. 测试与验证
 
-`tests/test_merge.py` 覆盖输入不可变、确定性、多端口、控制边、冲突、资源和元信息。
-`tests/test_merge_e2e.py` 黑盒验证 CLI 完整合并再切分；设置
+`tests/test_merge.py` 覆盖确定性、多端口、控制边、冲突、资源和元信息；多 MetaGraph 读取拒绝复用 `tests/test_reader.py`。
+`tests/test_merge_e2e.py` 黑盒验证 CLI 完整合并再切分、输入不可变及失败产物处理；设置
 `ANNC_PARTITION_TEST_MERGE_NUMERIC=1` 后执行可运行合成图的数值检查，不推广到用户自定义算子图。
 回归还覆盖集合导入后的 Operation/Tensor 类别、非零端口、引用类型边界、操作签名、非法签名引用和 CLI 错误码；
 上述开关也启用 TensorFlow 导出、合并后加载及初始化/训练签名保留的验证。

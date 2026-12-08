@@ -215,3 +215,9 @@ def write_merge_pair(directory: str | Path) -> tuple[str, str, dict[str, Any]]:
                    "metadata_owner": "primary", "non_owner_metadata": "reject", "resources": "none",
                    "allow_unknown_signatures": True, "colocation_policy": "reject"}
     return primary, secondary, contract
+
+
+def add_identity_outputs(meta, name="multi", inputs=("gin", "gin")):
+    """Add float32 IdentityN outputs to a synthetic MetaGraph."""
+    node = meta.graph_def.node.add(name=name, op="IdentityN", input=inputs)
+    node.attr["T"].list.type.extend([1] * len(inputs))

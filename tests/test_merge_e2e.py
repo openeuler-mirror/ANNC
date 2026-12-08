@@ -12,9 +12,9 @@ import unittest
 from tensorflow.core.protobuf import saved_model_pb2
 
 try:
-    from tests.helpers import write_merge_pair
+    from tests.helpers import add_identity_outputs, write_merge_pair
 except ImportError:
-    from helpers import write_merge_pair
+    from helpers import add_identity_outputs, write_merge_pair
 
 
 class MergeCliTests(unittest.TestCase):
@@ -32,6 +32,11 @@ class MergeCliTests(unittest.TestCase):
     def run_cli(self, output, *args):
         return subprocess.run([sys.executable, "-m", "annc_partition", self.primary, "--merge", "--merge-model", self.secondary, "--merge-config", str(self.contract), "--merge-output", str(output), "-o", str(self.root / "partitioned"), *args], capture_output=True, text=True, timeout=120, env=self.env)
 
+    def run_script(self, script, *args):
+        result = subprocess.run([sys.executable, "-c", script, *map(str, args)], capture_output=True, text=True, timeout=120, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
     def preview(self):
         output = self.root / "preview"
         result = self.run_cli(output, "-g", "scope")
@@ -41,7 +46,7 @@ class MergeCliTests(unittest.TestCase):
         self.assertFalse((self.root / "partitioned").exists())
         return output / "saved_model.pb"
 
-    def test_full_merge_partition_and_failure_preserves_merge(self):
+    def test_full_merge_partition_and_source_immutability(self):
         before = [Path(p).read_bytes() for p in (self.primary, self.secondary)]
         spec = {"schema_version": 5, "model": {}, "partition": {"targets": [{"id": "cpu", "units": []}, {"id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}], "host": "cpu", "unassigned": "cpu"}}
         config = self.root / "partition.json"
@@ -88,13 +93,6 @@ class MergeCliTests(unittest.TestCase):
         self.assertIn("does not match", result.stderr)
         self.assertEqual(config.read_bytes(), original)
 
-    def test_merge_failure_maps_to_exit_two(self):
-        self.contract.write_text('{"unknown":true}')
-        result = self.run_cli(self.root / "bad", "-g", "scope")
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("merge_config:", result.stderr)
-        self.assertFalse((self.root / "bad").exists())
-
     def test_malformed_signature_exits_two_without_traceback(self):
         model = saved_model_pb2.SavedModel.FromString(Path(self.primary).read_bytes())
         model.meta_graphs[0].signature_def["serving_default"].outputs["y"].name = "input:bad"
@@ -110,8 +108,7 @@ class MergeCliTests(unittest.TestCase):
         caller.meta_graphs[0].collection_def["results"].node_list.value.extend(["stub", "stub:0", "cpu/prep"])
         Path(self.primary).write_bytes(caller.SerializeToString(deterministic=True))
         callee = saved_model_pb2.SavedModel.FromString(Path(self.secondary).read_bytes())
-        node = callee.meta_graphs[0].graph_def.node.add(name="multi", op="IdentityN", input=["gin", "gin"])
-        node.attr["T"].list.type.extend([1, 1])
+        add_identity_outputs(callee.meta_graphs[0])
         Path(self.secondary).write_bytes(callee.SerializeToString(deterministic=True))
         config = json.loads(self.contract.read_text())
         config["secondary_output"] = "multi:1"
@@ -128,9 +125,8 @@ with graph.as_default(): tf.compat.v1.train.import_meta_graph(model.meta_graphs[
 print(json.dumps([[v.name,"Operation" if isinstance(v,tf.Operation) else "Tensor"]
                   for v in graph.get_collection("results")]))
 '''
-        result = subprocess.run([sys.executable, "-c", script, str(model)], capture_output=True, text=True, timeout=120, env=self.env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), [["multi", "Operation"], ["multi:1", "Tensor"], ["cpu/prep", "Operation"]])
+        self.assertEqual(json.loads(self.run_script(script, model)),
+                         [["multi", "Operation"], ["multi:1", "Tensor"], ["cpu/prep", "Operation"]])
 
     @unittest.skipUnless(os.environ.get("ANNC_PARTITION_TEST_MERGE_NUMERIC") == "1", "set ANNC_PARTITION_TEST_MERGE_NUMERIC=1 to load a merged graph with operation signatures")
     def test_tensorflow_exported_operation_signatures_merge_and_load(self):
@@ -157,8 +153,7 @@ model=saved_model_pb2.SavedModel.FromString(path.read_bytes())
 next(n for n in model.meta_graphs[0].graph_def.node if n.name=="stub").attr["NameList"].list.s.append(b"feature")
 path.write_bytes(model.SerializeToString(deterministic=True))
 '''
-        result = subprocess.run([sys.executable, "-c", prepare, str(export_dir)], capture_output=True, text=True, timeout=120, env=self.env)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.run_script(prepare, export_dir)
         self.primary = str(export_dir / "saved_model.pb")
         config = json.loads(self.contract.read_text())
         config["resources"] = "primary"
@@ -176,24 +171,5 @@ with graph.as_default():
                     {graph.get_tensor_by_name("input:0"):[2.,-3.]})
   print(json.dumps({"operations":refs,"score":score.tolist()}))
 '''
-        result = subprocess.run([sys.executable, "-c", load, str(model.parent)], capture_output=True, text=True, timeout=120, env=self.env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"operations": ["initialize", "train:0"], "score": [4., 9.]})
-
-    @unittest.skipUnless(os.environ.get("ANNC_PARTITION_TEST_MERGE_NUMERIC") == "1", "set ANNC_PARTITION_TEST_MERGE_NUMERIC=1 to execute a synthetic merged graph")
-    def test_numeric_merged_graph(self):
-        model = self.preview()
-        script = '''
-import json,sys,tensorflow as tf
-from tensorflow.core.protobuf import saved_model_pb2
-with open(sys.argv[1],'rb') as stream:
- m=saved_model_pb2.SavedModel.FromString(stream.read())
-g=tf.Graph()
-with g.as_default(): tf.compat.v1.import_graph_def(m.meta_graphs[0].graph_def,name='')
-with tf.compat.v1.Session(graph=g) as session:
- result=session.run(g.get_tensor_by_name('gpu/out:0'), {g.get_tensor_by_name('input:0'):[2.,-3.]})
-print(json.dumps(result.tolist()))
-'''
-        result = subprocess.run([sys.executable, "-c", script, str(model)], capture_output=True, text=True, timeout=120, env=self.env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), [4., 9.])
+        self.assertEqual(json.loads(self.run_script(load, model.parent)),
+                         {"operations": ["initialize", "train:0"], "score": [4., 9.]})

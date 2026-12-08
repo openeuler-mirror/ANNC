@@ -13,9 +13,9 @@ from annc_partition.reader import SavedModelReader
 from tensorflow.core.protobuf import saved_model_pb2
 
 try:
-    from tests.helpers import write_merge_pair
+    from tests.helpers import add_identity_outputs, write_merge_pair
 except ImportError:
-    from helpers import write_merge_pair
+    from helpers import add_identity_outputs, write_merge_pair
 
 
 class MergeTests(unittest.TestCase):
@@ -39,6 +39,18 @@ class MergeTests(unittest.TestCase):
         fn(sm.meta_graphs[0])
         Path(path).write_bytes(sm.SerializeToString(deterministic=True))
 
+    def add_second_field(self, ref="input:0"):
+        def caller(meta):
+            node = meta.graph_def.node[2]
+            node.input.append(ref)
+            node.attr["NameList"].list.s.append(b"another")
+        def callee(meta):
+            node = meta.graph_def.node[0]
+            node.attr["NameList"].list.s.append(b"another:0")
+            node.attr["T"].list.type.append(1)
+        self.change("primary", caller)
+        self.change("secondary", callee)
+
     def assert_failure(self, code, subject=None):
         with self.assertRaises(MergeError) as caught:
             self.merge()
@@ -49,29 +61,18 @@ class MergeTests(unittest.TestCase):
             self.assertIn(subject, message)
         self.assertFalse(self.output.exists())
 
-    def test_determinism_immutability_and_signature(self):
-        before = [Path(p).read_bytes() for p in (self.primary, self.secondary)]
+    def test_determinism_and_signature(self):
         path = self.merge()
         model = SavedModelReader().read(path)
         self.assertEqual(model.meta_graph.signature_def["serving_default"].outputs["y"].name, "gpu/out:0")
         second = self.merge(self.root / "again")
         self.assertEqual(Path(path).read_bytes(), Path(second).read_bytes())
-        self.assertEqual(before, [Path(p).read_bytes() for p in (self.primary, self.secondary)])
         report = json.loads((self.output / "merge-report.json").read_text())
         self.assertEqual(report["node_count"], 4)
         self.assertNotIn("control_bindings", report["contract"])
         self.assertNotIn("control_consumer_counts", report)
         self.assertFalse(report["states"]["deployable"])
         self.assertEqual(report["sha256"], hashlib.sha256(Path(path).read_bytes()).hexdigest())
-
-    def test_explicit_nonzero_output(self):
-        def edit(meta):
-            n = meta.graph_def.node.add(name="split", op="IdentityN", input=["gin", "gin"])
-            n.attr["T"].list.type.extend([1, 1])
-        self.change("secondary", edit)
-        self.config["secondary_output"] = "split:1"
-        path = self.merge()
-        self.assertEqual(SavedModelReader().read(path).meta_graph.signature_def["serving_default"].outputs["y"].name, "split:1")
 
     def test_unknown_observations_require_consent(self):
         self.config["allow_unknown_signatures"] = False
@@ -97,10 +98,6 @@ class MergeTests(unittest.TestCase):
     def test_duplicate_fields_rejected(self):
         self.change("primary", lambda m: m.graph_def.node[2].attr["NameList"].list.s.extend([b"feature"]))
         self.assert_failure("merge_boundary", "unique")
-
-    def test_unknown_config_field(self):
-        self.config["typo"] = True
-        self.assert_failure("merge_config", "unknown keys")
 
     def test_deleted_source(self):
         self.change("primary", lambda m: m.graph_def.node[2].input.__setitem__(0, "stub:0"))
@@ -254,11 +251,7 @@ class MergeTests(unittest.TestCase):
             check_new_cycles([merged], {"primary": [original]},
                              {"result": ("primary", "result")})
 
-    def test_owner_collection_reference_rewritten_and_dangling_rejected(self):
-        self.change("primary", lambda m: m.collection_def["results"].node_list.value.append("stub:0"))
-        path = self.merge()
-        self.assertEqual(list(SavedModelReader().read(path).meta_graph.collection_def["results"].node_list.value), ["gpu/out:0"])
-        self.output = self.root / "bad-collection"
+    def test_collection_missing_reference_rejected(self):
         self.change("primary", lambda m: m.collection_def["results"].node_list.value.append("missing"))
         self.assert_failure("merge_collection", "results")
 
@@ -269,43 +262,24 @@ class MergeTests(unittest.TestCase):
                          ["gpu/out", "gpu/out:0", "cpu/prep"])
 
     def test_collection_preserves_nonzero_tensor_port(self):
-        def edit(meta):
-            node = meta.graph_def.node.add(name="multi", op="IdentityN", input=["gin", "gin"])
-            node.attr["T"].list.type.extend([1, 1])
-        self.change("secondary", edit)
+        self.change("secondary", add_identity_outputs)
         self.change("primary", lambda m: m.collection_def["results"].node_list.value.extend(["stub", "stub:0"]))
         self.config["secondary_output"] = "multi:1"
         meta = SavedModelReader().read(self.merge()).meta_graph
         self.assertEqual(list(meta.collection_def["results"].node_list.value), ["multi", "multi:1"])
+        self.assertEqual(meta.signature_def["serving_default"].outputs["y"].name, "multi:1")
 
     def test_operation_reference_with_multiple_targets_rejected(self):
-        def caller(meta):
-            node = meta.graph_def.node[2]
-            node.input.append("input:0")
-            node.attr["NameList"].list.s.append(b"another")
-        def callee(meta):
-            node = meta.graph_def.node[0]
-            node.attr["NameList"].list.s.append(b"another:0")
-            node.attr["T"].list.type.append(1)
-            meta.collection_def["results"].node_list.value.append("gin")
-        self.change("primary", caller)
-        self.change("secondary", callee)
+        self.add_second_field()
+        self.change("secondary", lambda m: m.collection_def["results"].node_list.value.append("gin"))
         self.config["metadata_owner"] = "secondary"
         self.assert_failure("merge_metadata_reference", "ambiguous replacement operations")
 
     def test_operation_reference_multiple_ports_of_one_target_preserved(self):
-        def caller(meta):
-            node = meta.graph_def.node.add(name="features", op="IdentityN", input=["input", "input"])
-            node.attr["T"].list.type.extend([1, 1])
-            meta.graph_def.node[2].input[:] = ["features:0", "features:1"]
-            meta.graph_def.node[2].attr["NameList"].list.s.append(b"another")
-        def callee(meta):
-            node = meta.graph_def.node[0]
-            node.attr["NameList"].list.s.append(b"another:0")
-            node.attr["T"].list.type.append(1)
-            meta.collection_def["results"].node_list.value.append("gin")
-        self.change("primary", caller)
-        self.change("secondary", callee)
+        self.change("primary", lambda m: add_identity_outputs(m, "features", ("input", "input")))
+        self.change("primary", lambda m: m.graph_def.node[2].input.__setitem__(0, "features:0"))
+        self.add_second_field("features:1")
+        self.change("secondary", lambda m: m.collection_def["results"].node_list.value.append("gin"))
         self.config["metadata_owner"] = "secondary"
         meta = SavedModelReader().read(self.merge()).meta_graph
         self.assertEqual(list(meta.collection_def["results"].node_list.value), ["features"])
@@ -483,15 +457,6 @@ class MergeTests(unittest.TestCase):
         self.change("primary", lambda m: m.signature_def["serving_default"].outputs["y"].coo_sparse.__setattr__("values_tensor_name", "stub:0"))
         self.assert_failure("merge_signature", "dense")
 
-    def test_multiple_metagraphs_rejected(self):
-        model = saved_model_pb2.SavedModel.FromString(Path(self.primary).read_bytes())
-        model.meta_graphs.add().CopyFrom(model.meta_graphs[0])
-        Path(self.primary).write_bytes(model.SerializeToString())
-        from annc_partition.reader import ModelReadError
-        with self.assertRaises(ModelReadError):
-            self.merge()
-        self.assertFalse(self.output.exists())
-
     def test_operation_names_do_not_determine_boundary_support(self):
         def rename(meta):
             for node in meta.graph_def.node:
@@ -608,15 +573,10 @@ class MergeTests(unittest.TestCase):
         self.assert_failure("merge_boundary", "single-return")
 
     def test_named_mapping_reorders_fields(self):
-        def primary(meta):
-            call = meta.graph_def.node[2]
-            call.input.append("input:0")
-            call.attr["NameList"].list.s.append(b"another")
         def secondary(meta):
             entry = meta.graph_def.node[0]
             entry.attr["NameList"].list.s[:] = [b"another:1", b"feature:0"]
-            entry.attr["T"].list.type.append(1)
-        self.change("primary", primary)
+        self.add_second_field()
         self.change("secondary", secondary)
         self.merge()
         report = json.loads((self.output / "merge-report.json").read_text())
@@ -660,7 +620,7 @@ class MergeTests(unittest.TestCase):
         self.assert_failure("merge_control", "dependencies")
 
     def test_unsupported_configuration_keys_rejected(self):
-        for key in ("schema_version", "tags", "control_bindings", "bindings", "drop_nodes", "expected_sha256", "signature_policy"):
+        for key in ("typo", "schema_version", "tags", "control_bindings", "bindings", "drop_nodes", "expected_sha256", "signature_policy"):
             with self.subTest(key=key):
                 self.config[key] = None
                 self.assert_failure("merge_config", "unknown keys")
