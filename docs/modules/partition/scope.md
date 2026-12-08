@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-02
+updated: 2026-12-07
 tags: [module, partition, scope]
 related:
   - README.md
@@ -136,7 +136,7 @@ ANNC_PARTITION_TEST_DLRM=model/saved_model.pb PYTHONPATH=src \
 | `schema_version` 类型 | 使用相等比较，`true` 与 `1.0` 可通过。 | 严格校验为整数并排除布尔值。 |
 | 旧硬件格式 | `{devices, links, host}` 直接报 unknown fields，不提供迁移提示。 | 增加旧格式识别与迁移诊断；是否保留兼容适配层待定。 |
 | 完整资源校验 | scope 只投影拓扑，不校验 compute/memory/cost/physical_nodes/domains。 | 另设硬件 SPEC 完整校验层，或在 `Hardware` 之外扩展。 |
-| custom op SPEC | `config/customop/customop-spec.json` 尚无加载器或 CLI 消费入口。 | 接入前保持草案状态，不把其中的设备支持与远程替换声明视为当前能力。 |
+| custom op SPEC | 只有 `io` 的输出类型（`output_dtypes`、`output_types_attr`）由切分管线经 `--custom-ops` 读取；放置、依赖、成本与执行各块尚无消费者。 | 接入规划器前保持草案状态，不把其中的设备支持与远程替换声明视为当前能力。 |
 | 配置级测试 | 未锁定随附硬件 SPEC 的设备 id、真实 kind、host、有向边和版本类型。 | 增加黑盒断言，覆盖正向、反向、缺字段、布尔与浮点版本。 |
 
 ## 8. 关联项

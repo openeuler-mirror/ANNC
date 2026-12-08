@@ -7,10 +7,13 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 from annc_partition.common.config import default_init_collections
-from annc_partition.common.errors import PartitionResolveError
+from annc_partition.common.errors import PartitionResolveError, PartitionSpecError
+
+if TYPE_CHECKING:
+    from annc_partition.spec.custom_ops import CustomOpCatalog
 
 
 class OpCategory(str, Enum):
@@ -105,6 +108,9 @@ class GraphNode:
     output_dtypes: tuple[str, ...] = ()
     output_shapes: tuple[Any, ...] = ()
     function: str | None = None
+    #: TensorFlow does not register this op and a customop contract describes
+    #: it; the contract is the evidence that its outputs may cross a boundary.
+    described: bool = False
 
 
 @dataclass(frozen=True)
@@ -172,21 +178,30 @@ class GraphView:
         *,
         label: str = "",
         classifier: OpClassifier | None = None,
+        custom_ops: "CustomOpCatalog | None" = None,
     ) -> "GraphView":
+        """Build the view; ``custom_ops`` describes ops TensorFlow does not register."""
         classifier = classifier or OpClassifier()
         nodes: dict[str, GraphNode] = {}
         edges: list[GraphEdge] = []
         for node in graph_def.node:
+            category = classifier.classify(node.op)
+            described = (
+                custom_ops.get(node.op)
+                if custom_ops is not None and category is OpCategory.CUSTOM
+                else None
+            )
             nodes[node.name] = GraphNode(
                 name=node.name,
                 op=node.op,
-                category=classifier.classify(node.op),
+                category=category,
                 device=node.device or None,
                 scope=node.name.rsplit("/", 1)[0] if "/" in node.name else "",
                 input_dtypes=tuple(_dtype_names(node.attr.get("InputTypes"))),
-                output_dtypes=tuple(_dtype_names(node.attr.get("OutputTypes"))),
+                output_dtypes=_output_dtypes(node, described),
                 output_shapes=tuple(_output_shapes(node.attr.get("_output_shapes"))),
                 function=_function_name(node),
+                described=described is not None,
             )
             for index, ref in enumerate(node.input):
                 source, control = _parse_ref(ref)
@@ -508,6 +523,55 @@ def _dtype_names(attr: Any) -> list[str]:
     if attr is None:
         return []
     return [_dtype_name(value) for value in attr.list.type]
+
+
+def _output_dtypes(node: Any, described: Any) -> tuple[str, ...]:
+    """Output dtypes of one node: its own ``OutputTypes``, else the contract.
+
+    The graph stays the source of truth. A contract only fills what the node
+    does not carry, and a node that contradicts it is a configuration error.
+    A contract that names a node attribute takes each node's types from it,
+    so one operator can serve nodes of different types.
+    """
+    attr = node.attr.get("OutputTypes")
+    # The node's own OutputTypes is a list of types, or a single type.
+    observed = (
+        (_dtype_name(attr.type),) if attr is not None and attr.type
+        else tuple(_dtype_names(attr))
+    )
+    if described is None:
+        return observed
+    declared = _contract_dtypes(node, described)
+    if observed and observed != declared:
+        raise PartitionSpecError(
+            f"custom op {node.op!r} node {node.name!r}: OutputTypes "
+            f"{list(observed)} differ from the contract {list(declared)}"
+        )
+    return declared
+
+
+def _contract_dtypes(node: Any, contract: Any) -> tuple[str, ...]:
+    """The output dtypes the operator's contract states for this node."""
+    attribute = contract.output_types_attr
+    if attribute is None:
+        return contract.output_dtypes
+    value = node.attr.get(attribute)
+    where = (
+        f"custom op {node.op!r} node {node.name!r}: "
+        f"io.output_types_attr {attribute!r}"
+    )
+    if value is None:
+        raise PartitionSpecError(f"{where} names an attribute the node does not carry")
+    # One type for the only output, or one per output as an OpDef's type_list_attr.
+    enums = [value.type] if not value.HasField("list") else list(value.list.type)
+    if not enums:
+        raise PartitionSpecError(f"{where} does not carry a dtype")
+    try:
+        return tuple(_dtype_name(enum) for enum in enums)
+    except TypeError:
+        raise PartitionSpecError(
+            f"{where} stores {enums}, which are not TensorFlow dtypes"
+        ) from None
 
 
 def _output_shapes(attr: Any) -> list[Any]:

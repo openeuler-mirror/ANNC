@@ -27,6 +27,7 @@ from annc_partition.output import OutputError, write_partitioned_model
 from annc_partition.partition import GraphPartitioner, ScopeHeuristic
 from annc_partition.reader import ModelReadError, SavedModelReader
 from annc_partition.merge import MergeError, bind_partition_config, merge_models
+from annc_partition.spec import CustomOpCatalog
 from annc_partition.validate import PartitionValidator
 
 EXIT_OK = 0
@@ -61,6 +62,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (MergeError, ModelReadError, PartitionSpecError, OSError) as exc:
         return _fail(str(exc), verbosity=cli.verbosity)
 
+    # Descriptions of ops TensorFlow does not register; they only supply facts
+    # the graph does not carry itself and are recorded in the manifest. They
+    # are looked up next to the model being partitioned, merged or not.
+    try:
+        custom_ops = CustomOpCatalog.discover(model_path, cli.get_custom_ops())
+    except PartitionSpecError as exc:
+        return _fail(str(exc), verbosity=cli.verbosity)
+
     # Step 3: resolve the manual or heuristic PartitionSpec into one candidate;
     # assignment and control-flow failures exit before validation.
     try:
@@ -75,6 +84,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             config_path=partition_config,
             heuristic=heuristic,
             prune_dead=True,
+            custom_ops=custom_ops,
         )
     except (PartitionSpecError, PartitionResolveError) as exc:
         return _fail(str(exc), verbosity=cli.verbosity)
@@ -99,7 +109,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Step 5: lower the plan into remote calls, rewrite independent caller/callee
     # copies and validate the result independently.
     try:
-        connected = CommunicationInserter().insert(model, plan)
+        connected = CommunicationInserter().insert(
+            model, plan, custom_ops=custom_ops
+        )
     except (
         CommunicationContractError,
         CommunicationCapabilityError,
@@ -116,7 +128,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     # and manifest; the directory is built atomically.
     output = cli.get_output()
     try:
-        write_partitioned_model(model, plan, output, connected=connected)
+        write_partitioned_model(
+            model, plan, output, connected=connected, custom_ops=custom_ops
+        )
     except (OutputError, OSError) as exc:
         return _fail(str(exc), verbosity=cli.verbosity)
     log.emit_result(NOTICE)

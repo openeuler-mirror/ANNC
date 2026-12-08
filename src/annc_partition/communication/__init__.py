@@ -9,6 +9,7 @@ from typing import Any
 from annc_partition.common.errors import CommunicationValidationError
 from annc_partition.communication.lower import (
     CommunicationPlanner,
+    plan_contracts,
     resolve_interface,
 )
 from annc_partition.communication.plan import (
@@ -65,14 +66,19 @@ class CommunicationInserter:
         self,
         model: Any,
         validated: Any,
+        *,
+        custom_ops: Any = None,
     ) -> ConnectedPlan:
         source_model = getattr(validated, "model", None) or model
-        plan = CommunicationPlanner().plan(source_model, validated)
+        custom_ops = plan_contracts(validated, custom_ops)
+        plan = CommunicationPlanner().plan(
+            source_model, validated, custom_ops=custom_ops
+        )
         connected = CommunicationGraphTransformer().connect(
             source_model, validated, plan
         )
         report = CommunicationValidator().validate(
-            source_model, validated, connected
+            source_model, validated, connected, custom_ops=custom_ops
         )
         if report.errors:
             raise CommunicationValidationError(report)

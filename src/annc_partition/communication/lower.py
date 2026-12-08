@@ -40,6 +40,23 @@ logger = logging.getLogger(__name__)
 _PLACEHOLDER_OPS = frozenset({"Placeholder", "PlaceholderWithDefault"})
 
 
+def plan_contracts(validated: ValidatedPlan, custom_ops: Any) -> Any:
+    """The contracts a plan was typed with, unless others are given.
+
+    Other contracts than the plan's own would let the stages disagree, so
+    they are refused.
+    """
+    planned = getattr(validated, "custom_ops", None)
+    if custom_ops is None:
+        return planned
+    if planned is not None and planned.sha256 != custom_ops.sha256:
+        raise CommunicationContractError(
+            "custom_ops differs from the contracts the plan was typed with; "
+            "pass the same catalog or omit the argument"
+        )
+    return custom_ops
+
+
 class CommunicationPlanner:
     """Region identification, contract generation and capability checks."""
 
@@ -47,9 +64,14 @@ class CommunicationPlanner:
         self,
         model: SavedModelFile,
         validated: ValidatedPlan,
+        *,
+        custom_ops: Any = None,
     ) -> CommunicationPlan:
+        custom_ops = plan_contracts(validated, custom_ops)
         candidate = validated.candidate
-        view = GraphView.from_graph_def(model.graph_def, label=model.path)
+        view = GraphView.from_graph_def(
+            model.graph_def, label=model.path, custom_ops=custom_ops
+        )
         defs = node_defs(model.graph_def)
         declared = candidate.spec.interface
         bound = validated.resolved_interface

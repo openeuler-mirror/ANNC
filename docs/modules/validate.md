@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-11-30
+updated: 2026-12-07
 tags: [module, validate]
 related:
   - README.md
@@ -71,8 +71,9 @@ if report.errors:
 | `control_flow_crossing` | 控制边跨越目标边界。 |
 | `resource_crossing` | resource/variant 句柄跨越目标边界。 |
 | `save_restore_crossing` | save/restore 结构跨越目标边界。 |
-| `custom_crossing` | 自定义算子跨越目标边界。 |
-| `boundary_dtype_unknown` | 边界张量 dtype 无法观测。 |
+| `custom_crossing` | 自定义算子跨越目标边界且没有可用的契约证据：没有契约、跨界的是控制边、或端口超出契约声明的输出数；消息给出原因。 |
+| `boundary_dtype_conflict` | 有契约的自定义算子产生的边界张量，其 dtype 与消费端 OpDef 对该输入要求的类型不一致；消息给出消费节点、输入序号与两端类型。 |
+| `boundary_dtype_unknown` | 边界张量 dtype 无法观测；生产者是自定义算子时为其补充契约。 |
 
 ### 4.2 warning
 
@@ -81,6 +82,13 @@ if report.errors:
 | `boundary_signature_unknown` | 边界 shape 或端口证据不足，保留 unknown。 |
 
 `host 前处理 → device → host 后处理` 是合法链，只有形成真实区域环时产生 `quotient_cycle`。
+
+### 4.3 info
+
+| 诊断码 | 判定内容 |
+|---|---|
+| `custom_op_described` | 有契约的自定义算子产生的数据边，端口在契约声明的输出范围内，且消费端接受其类型；契约是该算子跨边界的明确证据，每条边界边一条。 |
+
 
 ## 5. 不变量与跨模块约束
 
@@ -103,9 +111,10 @@ if report.errors:
 |---|---|
 | `tests/test_partition.py` | 诊断码矩阵、合法链与区域环、报告排序与序列化、`PartitionValidationError` 摘要。 |
 | `tests/test_communication.py`、`tests/test_communication_contracts.py` | 通信阶段对 `ValidationReport` 的复用与错误传递。 |
+| `tests/test_custom_ops.py` | `custom_crossing` 的提示语、控制边与越界端口、`boundary_dtype_conflict`、`custom_op_described` 证据与 `boundary_signature_unknown`。 |
 
 ```bash
-python -m unittest tests.test_partition -v
+python -m unittest tests.test_partition tests.test_custom_ops -v
 ```
 
 ## 8. 关联项

@@ -127,6 +127,8 @@ class ValidatedPlan:
     resolved_interface: ResolvedInterface | None = field(
         default=None, compare=False, repr=False
     )
+    #: Contracts the plan was typed with; later stages reuse them.
+    custom_ops: Any = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.report.errors:
@@ -180,6 +182,7 @@ class PartitionPlan:
     resolved_interface: ResolvedInterface | None = field(
         default=None, compare=False, repr=False
     )
+    custom_ops: Any = field(default=None, compare=False, repr=False)
 
     def validated(self, report: ValidationReport) -> ValidatedPlan:
         """Bind one validation report and return the downstream plan."""
@@ -191,6 +194,7 @@ class PartitionPlan:
             model=self.model,
             pruned_nodes=self.pruned_nodes,
             resolved_interface=self.resolved_interface,
+            custom_ops=self.custom_ops,
         )
 
 
@@ -207,9 +211,13 @@ def _unit_rank(unit: PartitionUnitSpec) -> tuple[int, int]:
 class PartitionSpecResolver:
     """One model context; resolve() is deterministic per spec."""
 
-    def __init__(self, model: SavedModelFile) -> None:
+    def __init__(
+        self, model: SavedModelFile, *, custom_ops: Any = None
+    ) -> None:
         self.model = model
-        self.view = GraphView.from_graph_def(model.graph_def, label=model.path)
+        self.view = GraphView.from_graph_def(
+            model.graph_def, label=model.path, custom_ops=custom_ops
+        )
         self.node_defs = {node.name: node for node in model.graph_def.node}
         self._scopes = scope_index(self.view)
         self._regions = control_flow_regions(self.view)
@@ -664,6 +672,7 @@ class GraphPartitioner:
         config_path: str | Path | PartitionSpec | None = None,
         heuristic: Heuristic | str | None = None,
         prune_dead: bool = False,
+        custom_ops: Any = None,
     ) -> ResolvedCandidate:
         """Resolve one candidate source; validity is never claimed here."""
         return self.plan(
@@ -671,6 +680,7 @@ class GraphPartitioner:
             config_path=config_path,
             heuristic=heuristic,
             prune_dead=prune_dead,
+            custom_ops=custom_ops,
         )
 
     def validate(
@@ -694,6 +704,7 @@ class GraphPartitioner:
             model=bound_model,
             pruned_nodes=resolved.pruned_nodes,
             resolved_interface=resolved.resolved_interface,
+            custom_ops=resolved.custom_ops,
         )
 
     def plan(
@@ -703,6 +714,7 @@ class GraphPartitioner:
         config_path: str | Path | PartitionSpec | None = None,
         heuristic: Heuristic | str | None = None,
         prune_dead: bool = False,
+        custom_ops: Any = None,
     ) -> PartitionPlan:
         """Resolve exactly one candidate source without independent validation.
 
@@ -711,6 +723,7 @@ class GraphPartitioner:
         still resolve unpruned candidates for inspection and future extensions.
         ``config_path`` also accepts an already validated in-memory PartitionSpec;
         its model identity is checked by the same resolver as a file-based spec.
+        ``custom_ops`` describes ops TensorFlow does not register.
         """
         if (config_path is None) == (heuristic is None):
             raise PartitionSpecError(
@@ -726,7 +739,9 @@ class GraphPartitioner:
         else:
             spec = self._heuristic(heuristic).propose(pruned_model)
         resolved_interface = (
-            resolve_explicit_interface(pruned_model, spec.interface)
+            resolve_explicit_interface(
+                pruned_model, spec.interface, custom_ops=custom_ops
+            )
             if spec.interface is not None
             else None
         )
@@ -734,7 +749,7 @@ class GraphPartitioner:
             pruned_model, pruned_nodes = prune_dead_nodes(
                 model, spec, resolved_interface=resolved_interface
             )
-        resolver = PartitionSpecResolver(pruned_model)
+        resolver = PartitionSpecResolver(pruned_model, custom_ops=custom_ops)
         candidate = resolver.resolve(spec)
         side_summary = ",".join(
             f"{side.id}:{len(side.nodes)}" for side in candidate.sides
@@ -752,6 +767,7 @@ class GraphPartitioner:
             view=resolver.view,
             pruned_nodes=pruned_nodes,
             resolved_interface=resolved_interface,
+            custom_ops=custom_ops,
         )
         _log_plan(plan)
         return plan
@@ -763,6 +779,7 @@ class GraphPartitioner:
         config_path: str | Path | PartitionSpec | None = None,
         heuristic: Heuristic | str | None = None,
         prune_dead: bool = False,
+        custom_ops: Any = None,
     ) -> ValidatedPlan:
         """Resolve one candidate source and run independent validation."""
         plan = self.plan(
@@ -770,6 +787,7 @@ class GraphPartitioner:
             config_path=config_path,
             heuristic=heuristic,
             prune_dead=prune_dead,
+            custom_ops=custom_ops,
         )
         report = PartitionValidator().validate(
             plan.candidate,
@@ -787,6 +805,7 @@ class GraphPartitioner:
         *,
         heuristics: list[Heuristic],
         prune_dead: bool = False,
+        custom_ops: Any = None,
     ) -> tuple[HeuristicResult, ...]:
         """Run several sources through the same resolve+validate path."""
         validator = PartitionValidator()
@@ -811,11 +830,13 @@ class GraphPartitioner:
                 continue
             try:
                 resolved_interface = (
-                    resolve_explicit_interface(pruned_model, spec.interface)
+                    resolve_explicit_interface(
+                        pruned_model, spec.interface, custom_ops=custom_ops
+                    )
                     if spec.interface is not None
                     else None
                 )
-                resolver = PartitionSpecResolver(pruned_model)
+                resolver = PartitionSpecResolver(pruned_model, custom_ops=custom_ops)
                 candidate = resolver.resolve(spec)
             except (PartitionSpecError, PartitionResolveError) as exc:
                 results.append(
@@ -860,6 +881,7 @@ class GraphPartitioner:
                         model=pruned_model,
                         pruned_nodes=pruned_nodes,
                         resolved_interface=resolved_interface,
+                        custom_ops=custom_ops,
                     ),
                     report=report,
                     error=None,

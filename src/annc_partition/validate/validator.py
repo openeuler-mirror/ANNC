@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING, Any
 
 from annc_partition.common.errors import stable_json_bytes
 from annc_partition.reader.graph import (
+    GraphNode,
     GraphView,
     OpCategory,
     shared_infrastructure_nodes,
 )
+from annc_partition.reader.tensors import node_defs, tensor_port
 
 if TYPE_CHECKING:
     from annc_partition.partition import CutCandidate
@@ -102,7 +104,7 @@ class PartitionValidator:
         self._check_boundary_edges(
             candidate, view, side_of, compute, entries
         )
-        self._check_op_crossing(candidate, view, entries)
+        self._check_op_crossing(candidate, view, graph_def, entries)
         self._check_boundary_signatures(candidate, entries)
         report = ValidationReport.build(entries)
         logger.debug(
@@ -350,6 +352,7 @@ class PartitionValidator:
         self,
         candidate: "CutCandidate",
         view: GraphView,
+        graph_def: Any,
         entries: list,
     ) -> None:
         code_by_category = {
@@ -358,20 +361,40 @@ class PartitionValidator:
             OpCategory.SAVE_RESTORE: "save_restore_crossing",
             OpCategory.CUSTOM: "custom_crossing",
         }
+        defs = node_defs(graph_def)
         for edge in candidate.boundary_edges:
             source = view.node(edge.source)
             if source is None:
                 continue
             code = code_by_category.get(source.category)
-            if code is not None:
-                self._entry(
-                    entries,
-                    "error",
-                    code,
-                    edge.source,
-                    f"{source.category.value} op produces boundary tensor "
-                    f"{edge.tensor!r}",
+            if source.described:
+                fault = _contract_fault(edge, source, defs.get(edge.target))
+                if fault is None:
+                    # A customop contract declares this output, and the consumer
+                    # asks for it: the explicit evidence for crossing a boundary.
+                    self._entry(
+                        entries,
+                        "info",
+                        "custom_op_described",
+                        edge.source,
+                        f"custom op {source.op!r} has a customop contract "
+                        f"and produces boundary tensor {edge.tensor!r}",
+                    )
+                    continue
+                code, message = fault
+            else:
+                hint = (
+                    "; add a customop contract for the operator (--custom-ops) "
+                    "or keep it inside one target"
+                    if code == "custom_crossing"
+                    else ""
                 )
+                message = (
+                    f"{source.category.value} op produces boundary tensor "
+                    f"{edge.tensor!r}{hint}"
+                )
+            if code is not None:
+                self._entry(entries, "error", code, edge.source, message)
             elif edge.evidence == "unknown" and not edge.control:
                 self._entry(
                     entries,
@@ -396,6 +419,85 @@ class PartitionValidator:
                 f"producer {edge.source!r} has no determinable output dtype; "
                 "boundary dtype must be known",
             )
+
+def _contract_fault(
+    edge: Any, source: GraphNode, consumer: Any
+) -> tuple[str, str] | None:
+    """Why a boundary edge of a described custom op cannot cross, or ``None``.
+
+    Only a data edge that carries a declared output is evidence, and what it
+    carries has to be what the consumer asks for.
+    """
+    if edge.control:
+        return (
+            "custom_crossing",
+            f"custom op {source.op!r} has a control edge crossing to "
+            f"{edge.target!r}; keep the operator and what depends on it inside "
+            "one target",
+        )
+    port = tensor_port(edge.tensor)
+    if port >= len(source.output_dtypes):
+        return (
+            "custom_crossing",
+            f"custom op {source.op!r} produces boundary tensor {edge.tensor!r}; "
+            f"its contract declares {len(source.output_dtypes)} output(s), so "
+            f"port {port} has no dtype",
+        )
+    if consumer is None:
+        return None
+    # OpDef input positions count data inputs only.
+    index = sum(1 for ref in consumer.input[: edge.index] if not ref.startswith("^"))
+    expected = _consumer_input_dtype(consumer, index)
+    if expected is not None and expected != edge.dtype:
+        return (
+            "boundary_dtype_conflict",
+            f"consumer {edge.target!r} expects {expected} at input {index}, but "
+            f"custom op {source.op!r} declares {edge.dtype} for boundary tensor "
+            f"{edge.tensor!r}",
+        )
+    return None
+
+
+def _consumer_input_dtype(consumer: Any, index: int) -> str | None:
+    """Dtype a registered consumer demands for its data input ``index``."""
+    from tensorflow.python.framework import dtypes, op_def_registry
+
+    op_def = op_def_registry.get(consumer.op)
+    if op_def is None:
+        return None
+    position = 0
+    for arg in op_def.input_arg:
+        types, count = None, 1
+        if arg.number_attr or arg.type_list_attr:
+            attr = consumer.attr.get(arg.number_attr or arg.type_list_attr)
+            if attr is None:
+                return None
+            types = list(attr.list.type) if arg.type_list_attr else None
+            count = len(types) if types is not None else int(attr.i)
+        if position <= index < position + count:
+            enum = 0 if arg.is_ref else (
+                types[index - position]
+                if types is not None
+                else _argument_type(consumer, op_def, arg)
+            )
+            return dtypes.as_dtype(enum).name if enum else None
+        position += count
+    return None
+
+
+def _argument_type(consumer: Any, op_def: Any, arg: Any) -> int:
+    """A fixed input type, else the node's type attribute or its default."""
+    if arg.type:
+        return arg.type
+    attr = consumer.attr.get(arg.type_attr)
+    if attr is not None and attr.type:
+        return attr.type
+    return next(
+        (item.default_value.type for item in op_def.attr
+         if item.name == arg.type_attr and item.HasField("default_value")),
+        0,
+    )
+
 
 def _weak_components(
     view: GraphView, members: frozenset[str]

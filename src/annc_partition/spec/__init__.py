@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from annc_partition.spec.custom_ops import (
+    CUSTOM_OP_DIRNAME,
+    CustomOpCatalog,
+    CustomOpSpec,
+)
 from annc_partition.spec.interface import (
     ExplicitInterfaceSpec,
     ExplicitTensorSpec,
@@ -18,7 +23,10 @@ from annc_partition.spec.partition import (
 )
 
 __all__ = [
+    "CUSTOM_OP_DIRNAME",
     "SCHEMA_VERSION",
+    "CustomOpCatalog",
+    "CustomOpSpec",
     "ExplicitInterfaceSpec",
     "ExplicitTensorSpec",
     "PartitionSpec",

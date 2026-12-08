@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-11-30
+updated: 2026-12-07
 tags: [module, output, artifacts]
 related:
   - README.md
@@ -73,7 +73,8 @@ out-connected/
 | `resources` | 每侧资源文件路径、大小与 SHA256。 |
 | `communication` | 计划哈希、call 列表、callee 身份、模型哈希与四态状态。 |
 | `pruning` | 删除节点数与删除名单哈希；无删除时省略。 |
-| `notes` | 静态结论边界与部署提示。 |
+| `custom_ops` | 自定义算子契约的来源路径（文件或目录）、所读取内容的 SHA256 与算子名单；默认取计划携带的契约，计划没有契约时省略。 |
+| `notes` | 静态结论边界与部署提示；使用契约时追加一行说明。 |
 
 `communication.states` 固定记录 `partition_validated=true`、`communication_validated=true`、`runtime_ready=false`、`numerically_validated=false`；后两项由真实执行报告独立更新。
 
@@ -90,6 +91,7 @@ out-connected/
 - 发布保持原子性：成功时目录完整，失败时不留下暂存目录或部分产物。
 - 写出的模型与资源来自源文件快照；资源文件逐字节复制并记录 SHA256。
 - 同一输入重复运行产生字节一致的 JSON 与各侧 `saved_model.pb`。
+- `custom_ops` 只在加载了自定义算子契约时出现：`path` 是契约文件或目录，`sha256` 取所读取 `io` 内容的规范哈希；库调用方传入内存中的 `CustomOpCatalog` 时 `path` 为 `null`。
 - `deployable` 固定为 `false`；通信计划保持部署无关。
 - 目标 id 作为子目录名前先经过 `is_valid_target_id()` 校验。
 
@@ -105,6 +107,7 @@ out-connected/
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `tests/test_output.py` | 目录校验、双侧写出、manifest、资源复制、原子发布、确定性。 |
+| `tests/test_custom_ops.py` | manifest 的 `custom_ops` 键与 `notes` 说明在有无描述时的差别。 |
 | `tests/test_viewer.py`、`tests/test_viewer_html.py` | 图 JSON 完整性、哈希一致性与查看器契约。 |
 
 ```bash

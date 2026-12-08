@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-11-30
+updated: 2026-12-07
 tags: [module, spec, configuration]
 related:
   - README.md
@@ -17,9 +17,9 @@ related:
 
 ## 1. 职责与边界
 
-`spec/` 定义 PartitionSpec v5 契约：模型身份、目标归属、host、未分配策略、共享初始化覆盖与零签名模型的显式接口。它负责严格解析、规范化、不可变构造与哈希；节点归属语义由 partition 执行，部署地址由运行时配置承担。
+`spec/` 定义 PartitionSpec v5 契约：模型身份、目标归属、host、未分配策略、共享初始化覆盖与零签名模型的显式接口；并读取 TensorFlow 未注册的自定义算子契约。它负责严格解析、规范化、不可变构造与哈希；节点归属语义由 partition 执行，部署地址由运行时配置承担。
 
-- 输入：PartitionSpec JSON 文件或已解码 payload。
+- 输入：PartitionSpec JSON 文件或已解码 payload；自定义算子契约（`customop/*.json`）单独加载。
 - 输出：不可变 `PartitionSpec`、规范化 JSON 字节与 `spec_sha256`。
 - 边界：本模块校验字段形状与跨字段一致性；图级引用、目标覆盖与切分合法性由 partition 与 validate 判定。
 
@@ -30,6 +30,7 @@ related:
 | `spec/partition.py` | `PartitionSpec`、`TargetSpec`、`PartitionUnitSpec`、`SCHEMA_VERSION`、目标 id 规则、`spec_sha256()`。 |
 | `spec/loader.py` | `load_partition_spec()`、`spec_from_payload()`；未知字段、版本、tags、单元与 collection 校验。 |
 | `spec/interface.py` | `ExplicitInterfaceSpec`、`ExplicitTensorSpec` 与 dtype/shape/张量引用规范化。 |
+| `spec/custom_ops.py` | `CustomOpCatalog`：自定义算子契约的严格解析、查找与审计记录。 |
 | `spec/__init__.py` | 导出公共类型与加载函数。 |
 
 ## 3. 公共接口
@@ -138,6 +139,39 @@ related:
 - v2 → v5：把 `partition.cpu.units` 与 `partition.gpu.units` 改写为 `partition.targets` 数组；补充 `partition.host`；把 `unassigned` 改为目标 id 或 `reject`；删除 `partition.remote`。
 - 零签名模型在迁移后补充 `model.interface`；已有签名模型保持签名路径。
 
+### 3.9 自定义算子契约 `customop/*.json`
+
+TensorFlow 未注册的算子在图里没有可观测的输出 dtype。模型提供方按[契约模板](../../config/customop/customop-spec.json)为每个算子写一份契约，一个算子一个文件，放在模型同目录的 `customop/` 下。切分管线只读取其中的 `io`：固定类型的算子用 `output_dtypes` 按端口列出 dtype，类型因节点而异的算子用 `output_types_attr` 指向节点上存放类型的属性，做法与 OpDef 的 `type_attr` 相同。放置、依赖、成本、执行与证据各块原样保留，尚无消费者。方案取舍见 [架构设计](../architecture.md) §10。
+
+```json
+{
+  "schema_version": 1,
+  "spec_kind": "custom_op",
+  "op_type": "ToyDecodeSparse",
+  "io": {"output_types_attr": null, "output_dtypes": ["float32", "int32"]}
+}
+```
+
+| 字段 | 必填 | 规则 |
+|---|---|---|
+| `schema_version` | 是 | 固定为 `1`。 |
+| `spec_kind` | 是 | 固定为 `custom_op`。 |
+| `op_type` | 是 | 与图中 `NodeDef.op` 完全一致的算子名。 |
+| `io` | 是 | JSON 对象；其中只有下列两项参与读取。 |
+| `io.output_dtypes` | 二选一 | 按输出端口顺序排列的 dtype 名称列表，规范化为标准写法（如 `float` → `float32`）。 |
+| `io.output_types_attr` | 二选一 | 节点上存放输出类型的属性名，逐节点读取：单个类型对应唯一的输出，类型列表按端口一一对应。 |
+
+其余键（`category`、`role`、`value_source`、`placement`、`dependencies`、`cost`、`execution`、`evidence`，以及 `io` 里未被读取的键）原样保留，不校验、不参与切分；模板增加字段时加载器无需改动。
+
+生效规则：
+
+- 来源：`--custom-ops PATH` 优先，`PATH` 可以是一个契约文件或一个目录；未给出时读取模型同目录的 `customop/*.json`；都没有时所有行为与此前一致。
+- 图优先：契约只对类别为 `custom` 的算子生效，且只在节点不带 `OutputTypes`（类型列表或单个类型）时提供输出 dtype；两者矛盾时抛 `PartitionSpecError`。
+- 逐节点：`output_types_attr` 的属性名由契约给出，程序不枚举属性名。节点不带该属性或属性不存类型时抛 `PartitionSpecError`。
+- 证据：有契约的算子，只有数据边且端口在契约声明的输出范围内才可以跨目标边界，并且类型须与消费端 OpDef 对该输入要求的类型一致；满足时 `validation-report.json` 记录 info 条目 `custom_op_described`，类型不一致时报 `boundary_dtype_conflict`。dtype 仍须在通信支持的范围内。
+- 审计：`output-manifest.json` 的 `custom_ops` 键记录契约来源路径、所读取内容的 SHA256 与算子名单。
+- 非法 dtype、`output_dtypes` 与 `output_types_attr` 并存或都缺省、同一算子出现多份、空目录与无法读取的文件都抛 `PartitionSpecError`，消息以出错的文件名开头。
+
 ## 4. 不变量与跨模块约束
 
 - 目标 id 必须同时满足正则与保留值限制，保证其可直接作为输出目录名。
@@ -145,6 +179,7 @@ related:
 - `model.interface` 与 SignatureDef 互斥；接口声明与图观测必须一致。
 - 规范化 JSON 的键排序、缩进与数组顺序由 `stable_json_bytes` 统一，参与 `partition_spec_sha256` 与产物审计。
 - schema 版本升级必须同步 loader、viewer 兼容范围、通信计划中的 `partition_spec_sha256` 与本文件。
+- 自定义算子契约是补充证据，不是事实源：节点自带 `OutputTypes` 时以节点为准，契约不改写输入模型，也不为 TensorFlow 已注册的算子补充 dtype；`output_types_attr` 的类型取自节点自身，契约只指明属性名。
 
 ## 5. 修改与扩展指引
 
@@ -152,6 +187,7 @@ related:
 - 新增单元类型：扩展 `_validate_unit()`、resolver 展开逻辑与归属冲突测试；当前只支持 `node` 与 `scope`。
 - 调整接口规则：同步 [reader.md](reader.md) 的绑定语义与 [communication/README.md](communication/README.md) 的复核项。
 - 调整默认 collection：修改 `common/infrastructure.json`，更新本节缺省值说明与 `tests/test_spec.py`。
+- 扩展自定义算子契约读取的字段：同步 `spec/custom_ops.py` 的 `CustomOpSpec.from_payload()`、`to_json_dict()` 与 `reader/graph.py` 的 `_contract_dtypes()`，补用例并更新 §3.9。
 
 ## 6. 测试与验证
 
@@ -160,14 +196,16 @@ related:
 | `tests/test_spec.py` | 全部字段分支、未知字段、版本迁移提示、目标 id、host、unassigned、collection、稳定往返。 |
 | `tests/test_interface.py` | 显式接口规范化、继承字段与冲突分支。 |
 | `tests/test_scope_cli.py` | 自动规划配置的重放与哈希一致性。 |
+| `tests/test_custom_ops.py` | 自定义算子契约的解析、结构错误、`output_types_attr` 逐节点读取、单文件与目录加载与查找顺序。 |
 
 ```bash
-python -m unittest tests.test_spec tests.test_interface tests.test_scope_cli -v
+python -m unittest tests.test_spec tests.test_interface tests.test_scope_cli tests.test_custom_ops -v
 ```
 
 ## 7. 关联项
 
 - 配置示例：`config/partition/dlrm-mlp-gpu.json`、`config/partition/dlrm-three-target.json`。
+- 契约模板：`config/customop/customop-spec.json`。
 - 归属语义与候选结构：[partition/README.md](partition/README.md)。
 - 部署配置（endpoint、超时、凭证）：[communication/runtime.md](communication/runtime.md)。
 - 版本迁移与常见配置错误：[troubleshooting](../guides/troubleshooting.md)。

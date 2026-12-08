@@ -40,7 +40,11 @@ def build_model(
         node.device = spec.get("device", "")
         node.input.extend(spec.get("inputs", ()))
         for key, value in spec.get("attrs", {}).items():
-            if key in ("T", "dtype", "out_type", "DstT", "Tout"):
+            is_type = key in ("T", "dtype", "out_type", "DstT", "Tout")
+            if is_type and isinstance(value, (list, tuple)):
+                # A list-valued type attribute, as a custom op's contract may name.
+                node.attr[key].list.type.extend(value)
+            elif is_type:
                 node.attr[key].type = value
             elif key in ("InputTypes", "OutputTypes"):
                 node.attr[key].list.type.extend(value)
@@ -51,7 +55,7 @@ def build_model(
                     shape = node.attr[key].list.shape.add()
                     for dim in shape_spec:
                         shape.dim.add().size = dim
-            elif key in ("num_split", "num"):
+            elif key in ("num_split", "num", "N"):
                 node.attr[key].i = value
             elif key in ("transpose_a", "transpose_b", "adj_x", "adj_y"):
                 node.attr[key].b = bool(value)

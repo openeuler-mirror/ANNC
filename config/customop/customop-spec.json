@@ -98,6 +98,7 @@
     "logical_name_attr": null,
     "input_types_attr": null,
     "output_types_attr": null,
+    "output_dtypes": null,
     "output_shapes_attr": null,
     "input_groups": [],
     "outputs": [],

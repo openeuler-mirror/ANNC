@@ -4,7 +4,7 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-02
+updated: 2026-12-07
 tags: [guide, troubleshooting]
 related:
   - getting-started.md
@@ -68,6 +68,10 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 | `model.interface is only valid when ...` | 已有签名时删除 `model.interface`。 |
 | `public inputs must be placeholders` | 接口输入指向 Placeholder 或 PlaceholderWithDefault。 |
 | `declares ... but the graph observes` | 修正声明的 dtype 或 shape。 |
+| `<契约文件>: ...` / `io takes either output_dtypes or output_types_attr` / `are not TensorFlow dtype names` / `contract describes ... more than once` | 按 [spec 模块](../modules/spec.md) §3.9 修正 customop 契约；消息以出错的契约文件名开头。 |
+| `OutputTypes [...] differ from the contract [...]` | 节点自带的 dtype 与契约矛盾；以图为准修正或删除该算子的契约。 |
+| `io.output_types_attr ... names an attribute the node does not carry` | 契约写错了属性名，或该节点没有这个属性：改成节点上实际存放输出类型的属性名，或改用 `io.output_dtypes` 写固定类型。 |
+| `io.output_types_attr ... does not carry a dtype` | 所指属性不是类型；按节点实际属性修正契约。 |
 
 字段定义与 v2→v5 迁移步骤见 [spec 模块](../modules/spec.md) §3.7–§3.8。
 
@@ -84,9 +88,11 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 | `quotient_cycle` | 调整归属，消除目标间真实有向环；host 前后处理链合法。 |
 | `boundary_edge_mismatch` | 重新生成候选；配置与模型版本需一致。 |
 | `resource_crossing` / `save_restore_crossing` | 把 resource 与 save/restore 结构保留在同一目标。 |
-| `custom_crossing` | 把自定义算子区域归入同一目标。 |
-| `boundary_dtype_unknown` | 补齐 dtype 证据，或调整边界位置。 |
+| `custom_crossing` | 该算子没有契约：在模型同目录的 `customop/`（或 `--custom-ops PATH`）下为它添加一份契约并给出输出 dtype，或把自定义算子区域归入同一目标。有契约但跨界的是控制边、或端口超出契约声明的输出数时，把依赖它的节点归入同一目标，或补充契约的输出。 |
+| `boundary_dtype_conflict` | 契约声明的输出类型与消费端要求的输入类型不一致：按消费端 OpDef 修正契约，或确认模型本身。 |
+| `boundary_dtype_unknown` | 补齐 dtype 证据（自定义算子见上一行），或调整边界位置。 |
 | `boundary_signature_unknown` | warning；确认未知 shape 是否影响部署契约。 |
+| `custom_op_described` | info；自定义算子的输出按契约跨边界，`-v` 可见。 |
 
 ## 5. 通信与产物
 
@@ -94,7 +100,7 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 |---|---|
 | `target ... has no invocation region with both boundary inputs and observable outputs` | 检查非 host 区域是否同时产生可观测输出。 |
 | `consumes inputs but exposes no observable output` | 调整切分，使区域输出被 host 消费或成为公开输出。 |
-| `transfers dtype ... schema v1 supports` | 仅在边界传输受支持 dtype，或调整切分。 |
+| `transfers dtype ... schema v1 supports` | 仅在边界传输受支持 dtype，或调整切分；契约里声明的 dtype 不受支持时同样拒绝。 |
 | `control edge ... crosses the communication boundary` | 把控制边两端归入同一目标。 |
 | `communication requires serving_default or exactly one SignatureDef` | 与配置阶段的接口规则一致，补签名或显式接口。 |
 | `refuses to write into an existing non-empty directory` | 换用空目录或先清理目标目录。 |
