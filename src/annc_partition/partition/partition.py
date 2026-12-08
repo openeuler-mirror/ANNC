@@ -661,7 +661,7 @@ class GraphPartitioner:
         self,
         model: SavedModelFile,
         *,
-        config_path: str | Path | None = None,
+        config_path: str | Path | PartitionSpec | None = None,
         heuristic: Heuristic | str | None = None,
         prune_dead: bool = False,
     ) -> ResolvedCandidate:
@@ -700,7 +700,7 @@ class GraphPartitioner:
         self,
         model: SavedModelFile,
         *,
-        config_path: str | Path | None = None,
+        config_path: str | Path | PartitionSpec | None = None,
         heuristic: Heuristic | str | None = None,
         prune_dead: bool = False,
     ) -> PartitionPlan:
@@ -709,6 +709,8 @@ class GraphPartitioner:
         ``prune_dead`` removes SignatureDef-unreachable nodes before planning.
         The CLI always enables it for connected output; library callers can
         still resolve unpruned candidates for inspection and future extensions.
+        ``config_path`` also accepts an already validated in-memory PartitionSpec;
+        its model identity is checked by the same resolver as a file-based spec.
         """
         if (config_path is None) == (heuristic is None):
             raise PartitionSpecError(
@@ -717,11 +719,12 @@ class GraphPartitioner:
         pruned_model, pruned_nodes = model, ()
         if config_path is None and prune_dead:
             pruned_model, pruned_nodes = prune_dead_nodes(model)
-        spec = (
-            load_partition_spec(config_path)
-            if config_path is not None
-            else self._heuristic(heuristic).propose(pruned_model)
-        )
+        if isinstance(config_path, PartitionSpec):
+            spec = config_path
+        elif config_path is not None:
+            spec = load_partition_spec(config_path)
+        else:
+            spec = self._heuristic(heuristic).propose(pruned_model)
         resolved_interface = (
             resolve_explicit_interface(pruned_model, spec.interface)
             if spec.interface is not None
@@ -757,7 +760,7 @@ class GraphPartitioner:
         self,
         model: SavedModelFile,
         *,
-        config_path: str | Path | None = None,
+        config_path: str | Path | PartitionSpec | None = None,
         heuristic: Heuristic | str | None = None,
         prune_dead: bool = False,
     ) -> ValidatedPlan:

@@ -36,6 +36,19 @@ annc-partition /path/to/dlrm/saved_model.pb \
 
 把模型哈希写入配置的 `model.graph_sha256` 后执行。完整步骤、自动 scope 规划与产物判读见 [快速上手](docs/guides/getting-started.md)。
 
+可选先合并两个手工拆分的图式 SavedModel，再执行同一切分流程：
+
+```bash
+annc-partition inputs/a.pb --merge --merge-model inputs/b.pb \
+  --merge-config merge.json --merge-output merged \
+  --config partition.json --output partitioned
+```
+
+合并使用显式逐端口映射，不猜测特征或权重关系。一条命令完成合并与切分：合并后自动
+绑定真实 PB 哈希，并原子更新传入 `partition.json` 的 `model.graph_sha256`；该字段可预先省略。
+其他配置字段值保持，配置文件及其目录需可写。普通切分模式不改写配置。
+合并产物与审计报告写在独立目录。完整语义及使用约束见 [模型合并](docs/modules/merge.md)。
+
 ## 产物速览
 
 ```text

@@ -4,7 +4,7 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-02
-updated: 2026-12-02
+updated: 2026-12-07
 tags: [docs, index]
 related:
   - architecture.md
@@ -57,6 +57,7 @@ related:
 |---|---|
 | [模块地图](modules/README.md) | 全部模块的索引、依赖方向与测试入口。 |
 | [cli](modules/cli.md) | `main.py`、`cli/` |
+| [merge](modules/merge.md) | `merge/`，可选的切分前模型合并 |
 | [common](modules/common.md) | `common/` |
 | [reader](modules/reader.md) | `reader/` |
 | [spec](modules/spec.md) | `spec/` |

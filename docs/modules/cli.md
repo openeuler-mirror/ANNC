@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-11-30
+updated: 2026-12-06
 tags: [module, cli]
 related:
   - README.md
@@ -38,6 +38,10 @@ related:
 | 选项 | 必填 | 说明 |
 |---|---|---|
 | `SAVED_MODEL` | 是 | 单个 `saved_model.pb` 文件路径。 |
+| `--merge` | 否 | 在原切分流程前合并两个图式 SavedModel。 |
+| `--merge-model PATH` | 合并时 | 第二个模型 PB。 |
+| `--merge-config PATH` | 合并时 | [merge 契约](merge.md)，与切分规则独立；合并后自动绑定并写回 `--config` 中的真实 PB 哈希。 |
+| `--merge-output DIR` | 合并时 | 新目录，保存合并 PB 和报告；与输入、切分输出分离。 |
 | `-c`、`--config PATH` | 二选一 | PartitionSpec v5 JSON 文件。 |
 | `-g`、`--heuristic ID` | 二选一 | 内置启发式 id，当前为 `scope`。 |
 | `--hardware PATH` | 否 | 模拟设备、链路与 host 的 JSON，仅与 `-g scope` 搭配。 |

@@ -188,3 +188,36 @@ ACYCLIC_PIPELINE = [
      "device": "/device:GPU:0", "attrs": {"T": 1}},
     {"name": "cpu/out", "op": "Identity", "inputs": ["input"], "attrs": {"T": 1}},
 ]
+
+
+def write_merge_pair(directory: str | Path) -> tuple[str, str, dict[str, Any]]:
+    """Write a synthetic named-field caller/callee pair and its eight-field contract."""
+    primary = write_model(directory, [
+        {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
+        {"name": "cpu/prep", "op": "Identity", "inputs": ["input"], "attrs": {"T": 1}},
+        {"name": "stub", "op": "NamedFieldCall", "inputs": ["cpu/prep"], "attrs": {"NameList": [b"feature"], "OutputTypes": [1]}},
+    ], name="a.pb", signature={"inputs": {"x": ("input:0", 1)}, "outputs": {"y": ("stub:0", 1)}})
+    secondary = write_model(directory, [
+        {"name": "gin", "op": "NamedFieldInputs", "attrs": {"NameList": [b"feature:0"]}},
+        {"name": "gpu/body", "op": "Square", "inputs": ["gin"], "attrs": {"T": 1}},
+        {"name": "gpu/out", "op": "Identity", "inputs": ["gpu/body"], "attrs": {"T": 1}},
+    ], name="b.pb")
+    # Public synthetic boundary protocol, removed before TF execution.
+    for path, op_name, attr_name in ((primary, "NamedFieldCall", "OutputTypes"), (secondary, "NamedFieldInputs", "T")):
+        model = saved_model_pb2.SavedModel.FromString(Path(path).read_bytes())
+        meta = model.meta_graphs[0]
+        op = meta.meta_info_def.stripped_op_list.op.add(name=op_name)
+        op.output_arg.add(name="values", type_list_attr=attr_name)
+        if op_name == "NamedFieldInputs":
+            meta.graph_def.node[0].attr["T"].list.type.append(1)
+        Path(path).write_bytes(model.SerializeToString(deterministic=True))
+    contract = {"primary_call": "stub", "secondary_inputs": "gin", "secondary_output": "gpu/out:0",
+                   "metadata_owner": "primary", "non_owner_metadata": "reject", "resources": "none",
+                   "allow_unknown_signatures": True, "colocation_policy": "reject"}
+    return primary, secondary, contract
+
+
+def add_identity_outputs(meta, name="multi", inputs=("gin", "gin")):
+    """Add float32 IdentityN outputs to a synthetic MetaGraph."""
+    node = meta.graph_def.node.add(name=name, op="IdentityN", input=inputs)
+    node.attr["T"].list.type.extend([1] * len(inputs))
