@@ -14,10 +14,8 @@ from annc_partition.common.errors import (
     PartitionValidationError,
     stable_json_bytes,
 )
-from annc_partition.reader import tensors
 from annc_partition.reader.graph import (
     GraphView,
-    OpCategory,
     control_flow_regions,
     scope_index,
     shared_infrastructure_nodes,
@@ -472,12 +470,7 @@ class PartitionSpecResolver:
             if edge.control:
                 dtype, shape = None, None
             else:
-                node = self.view.nodes[edge.source]
                 dtype, shape = self._tensor_signature(edge.source, edge.tensor)
-                if dtype is None and node.category != OpCategory.CUSTOM:
-                    port = tensors.tensor_port(edge.tensor)
-                    dtype = tensors.observed_dtype(node, self.node_defs[node.name], port)
-                    shape = tensors.observed_shape(node, self.node_defs[node.name], port)
             edges.append(
                 BoundaryEdge(
                     tensor=edge.tensor,
