@@ -26,6 +26,7 @@ from annc_partition.reader.interface import (
     resolve_explicit_interface,
 )
 from annc_partition.reader.reader import SavedModelFile
+from annc_partition.reader.tensors import node_defs, observed_dtype, observed_shape, tensor_port
 from annc_partition.partition.prune import prune_dead_nodes
 from annc_partition.partition.sketch import SketchHeuristic
 from annc_partition.partition.spec import (
@@ -36,8 +37,6 @@ from annc_partition.partition.spec import (
     validate_target_id,
 )
 from annc_partition.validate.validator import PartitionValidator, ValidationReport
-
-_DTYPE_ATTRS = ("T", "dtype", "out_type")
 
 logger = logging.getLogger(__name__)
 
@@ -220,7 +219,7 @@ class PartitionSpecResolver:
         self.view = GraphView.from_graph_def(
             model.graph_def, label=model.path, custom_ops=custom_ops
         )
-        self.node_defs = {node.name: node for node in model.graph_def.node}
+        self.node_defs = node_defs(model.graph_def)
         self._scopes = scope_index(self.view)
         self._regions = control_flow_regions(self.view)
         self._region_index = {
@@ -500,24 +499,13 @@ class PartitionSpecResolver:
     def _tensor_signature(
         self, source_name: str, tensor: str
     ) -> tuple[str | None, tuple | None]:
+        """The reader's dtype and shape: the edge states what the plan transfers."""
         node = self.view.node(source_name)
         if node is None:
             return None, None
-        index = _tensor_port(tensor)
-        if index < len(node.output_dtypes):
-            shape = node.output_shapes[index] if index < len(
-                node.output_shapes
-            ) else None
-            return node.output_dtypes[index], shape
         node_def = self.node_defs.get(source_name)
-        if node_def is not None:
-            for attr_name in _DTYPE_ATTRS:
-                attr = node_def.attr.get(attr_name)
-                if attr is not None and attr.type:
-                    from tensorflow.python.framework import dtypes
-
-                    return dtypes.as_dtype(attr.type).name, None
-        return None, None
+        port = tensor_port(tensor)
+        return observed_dtype(node, node_def, port), observed_shape(node, node_def, port)
 
     def _metrics(
         self,
@@ -552,11 +540,6 @@ class PartitionSpecResolver:
             ),
             shared_infrastructure_node_count=len(infrastructure),
         )
-
-
-def _tensor_port(tensor: str) -> int:
-    _, _, port = tensor.rpartition(":")
-    return int(port) if port.isdigit() else 0
 
 
 def _dtype_size(dtype: str | None) -> int | None:

@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-07
+updated: 2026-12-09
 tags: [module, communication]
 related:
   - ../README.md
@@ -67,7 +67,7 @@ related:
 - 存在 `serving_default` 时选择该签名；否则唯一的 SignatureDef 被选中；零签名或多个非默认签名报 `CommunicationContractError`。
 - 零签名模型使用 `model.interface` 绑定的 `ResolvedInterface`，计划中 `interface.source=explicit`；有签名模型为 `source=signature`。
 - 签名输入必须是 `Placeholder` 或 `PlaceholderWithDefault`；输入输出按键排序，张量引用规范化为 `node:port`。
-- dtype/shape 优先取图属性，缺失时采用签名证据；未知秩与未知维保持 `null`。
+- dtype 与 shape 由 `reader/tensors.py` 的 `observed_dtype()`、`observed_shape()` 从节点自身证据或已注册 OpDef 确定，与切分阶段同源；图确定不了 dtype 时采用签名的 dtype 与 shape。未知秩与未知维保持 `null`。
 
 ### 3.4 区域与契约
 

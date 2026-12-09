@@ -190,8 +190,13 @@ class ExplicitCommunicationTests(unittest.TestCase):
             {
                 "name": "gpu/topk",
                 "op": "TopKV2",
-                "inputs": ["cpu/prep", "cpu/prep"],
+                "inputs": ["cpu/prep", "gpu/k"],
                 "attrs": {"T": 1},
+            },
+            {
+                "name": "gpu/k",
+                "op": "Const",
+                "attrs": {"dtype": 3, "value": {"dtype": 3, "ints": [1]}},
             },
         ]
         path = _write_model(

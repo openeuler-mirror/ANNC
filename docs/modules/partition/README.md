@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-07
+updated: 2026-12-09
 tags: [module, partition]
 related:
   - ../README.md
@@ -80,6 +80,7 @@ related:
 - 共享基础设施从计算归属中剥离，双方保留同一闭包。
 - 候选至少包含两个非空目标；空侧与未覆盖节点在解析阶段报错。
 - 边界边从原图依赖重算，`evidence` 取 `observed` 或 `unknown`；unknown shape 与 dtype 保持空值。
+- 边界 dtype 与 shape 由 `reader/tensors.py` 的 `observed_dtype()`、`observed_shape()` 解析，与通信计划同源：`Cast`、`GatherV2`、`Equal` 等按 OpDef 取得类型，不按属性名猜测；已知 shape 计入 `known_boundary_bytes`。
 - `ValidatedPlan` 的构造断言报告无 error，避免未校验计划流入通信与输出。
 - 剪枝只修改独立副本，`SavedModelFile.path` 与 `sha256` 维持源身份。
 
@@ -97,10 +98,11 @@ related:
 | `tests/test_partition.py` | 归属展开、特异性、原子区域、unassigned、边界重算、指标、空侧、分层接口。 |
 | `tests/test_prune.py` | 签名/显式接口剪枝、元数据闭包、对象图分支。 |
 | `tests/test_custom_ops.py` | 自定义算子契约进入边界边 dtype，以及 `resolve()`、`evaluate()` 对契约的透传。 |
+| `tests/test_dtype_resolution.py` | 边界边的 dtype 与 shape 同通信计划、OpDef 一致：比较、`Cast`、`Shape` 与非零端口。 |
 | `tests/test_scope_planner.py`、`tests/test_scope_cli.py` | 自动 scope 与配置重放，见 [scope.md](scope.md)。 |
 
 ```bash
-python -m unittest tests.test_partition tests.test_prune tests.test_custom_ops -v
+python -m unittest tests.test_partition tests.test_prune tests.test_custom_ops tests.test_dtype_resolution -v
 ```
 
 ## 7. 关联项

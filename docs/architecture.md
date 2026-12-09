@@ -4,7 +4,7 @@ type: architecture
 status: active
 owner: "@li-yancheng"
 created: 2026-10-16
-updated: 2026-12-08
+updated: 2026-12-09
 tags: [architecture]
 related:
   - README.md
@@ -120,7 +120,7 @@ scope 入口由 `hardware`、`affinity`、`analysis`、`placement` 和 `specific
 - 目标覆盖、互斥、空目标与共享闭包；
 - 悬挂引用、控制流和 colocation 原子性；
 - 跨目标数据边、控制边、resource/variant 与自定义算子约束；有契约的自定义算子以契约声明的输出 dtype 作为跨边界证据，并记录 info 条目；
-- 边界 dtype、shape 和端口证据；
+- 边界 dtype、shape 和端口证据；dtype 由 `reader/tensors.py::observed_dtype()` 统一解析（节点证据 → 已注册 OpDef），切分与通信同源，校验器再按消费端 OpDef 核对；
 - 调用区域 DAG。`host 前处理 → device → host 后处理` 是合法链，只有真实区域依赖成环才拒绝。
 
 任何 error 都阻止通信和写出，warning 保留为可审计诊断。

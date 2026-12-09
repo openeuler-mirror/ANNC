@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-07
+updated: 2026-12-09
 tags: [module, validate]
 related:
   - README.md
@@ -49,7 +49,7 @@ if report.errors:
 | `build(entries)` | 类方法 | 按 `severity`、`code`、`subject`、`message` 全序排序后分组。 |
 | `serialize()` | 方法 | 确定性 JSON 字节，写入 `validation-report.json`。 |
 
-`ReportEntry` 包含 `severity`、`code`、`subject`、`message` 四个字段，诊断以机器可读 `code` 与定位 `subject` 为主，消息提供人类可读说明。
+`ReportEntry` 包含 `severity`、`code`、`subject`、`message` 四个字段，诊断以机器可读 `code` 与定位 `subject` 为主，消息提供人类可读说明。`*_crossing` 与 `boundary_dtype_conflict` 的 `subject` 是生产节点，`boundary_dtype_unknown` 与 `boundary_signature_unknown` 的是边界张量。
 
 ## 4. 诊断码
 
@@ -72,8 +72,8 @@ if report.errors:
 | `resource_crossing` | resource/variant 句柄跨越目标边界。 |
 | `save_restore_crossing` | save/restore 结构跨越目标边界。 |
 | `custom_crossing` | 自定义算子跨越目标边界且没有可用的契约证据：没有契约、跨界的是控制边、或端口超出契约声明的输出数；消息给出原因。 |
-| `boundary_dtype_conflict` | 有契约的自定义算子产生的边界张量，其 dtype 与消费端 OpDef 对该输入要求的类型不一致；消息给出消费节点、输入序号与两端类型。 |
-| `boundary_dtype_unknown` | 边界张量 dtype 无法观测；生产者是自定义算子时为其补充契约。 |
+| `boundary_dtype_conflict` | 边界张量的 dtype 与消费端 OpDef 对该数据输入要求的类型不一致：生产者是有契约的自定义算子时，消息指明算子与契约类型；是其他算子时，指明生产节点与边界张量。消费端未注册、输入类型无法确定，或该槽位是控制输入时不判定。 |
+| `boundary_dtype_unknown` | 边界张量没有可确定的输出 dtype：未注册算子的输出既没有契约声明也没有 `OutputTypes`，或已注册算子缺少 OpDef 要求的类型属性；前者补充契约，后者核对模型。有契约算子的越界端口只报 `custom_crossing`。 |
 
 ### 4.2 warning
 
@@ -112,9 +112,10 @@ if report.errors:
 | `tests/test_partition.py` | 诊断码矩阵、合法链与区域环、报告排序与序列化、`PartitionValidationError` 摘要。 |
 | `tests/test_communication.py`、`tests/test_communication_contracts.py` | 通信阶段对 `ValidationReport` 的复用与错误传递。 |
 | `tests/test_custom_ops.py` | `custom_crossing` 的提示语、控制边与越界端口、`boundary_dtype_conflict`、`custom_op_described` 证据与 `boundary_signature_unknown`。 |
+| `tests/test_dtype_resolution.py` | 已注册算子的 `boundary_dtype_conflict`：控制输入不占数据输入位置，控制槽位被声称为数据边时不算冲突；消费端无法判定时不误报。 |
 
 ```bash
-python -m unittest tests.test_partition tests.test_custom_ops -v
+python -m unittest tests.test_partition tests.test_custom_ops tests.test_dtype_resolution -v
 ```
 
 ## 8. 关联项

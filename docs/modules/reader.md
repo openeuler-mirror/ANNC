@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-07
+updated: 2026-12-09
 tags: [module, reader]
 related:
   - README.md
@@ -60,10 +60,11 @@ MetaGraph 选择规则：单 MetaGraph 直接选中；多 MetaGraph 必须提供
 - `signature_live_nodes()` 与 `tensor_live_nodes()` 分别从签名与显式张量回溯活性闭包。
 - `OpClassifier` 把算子分为计算、控制流、资源、save/restore、自定义与基础设施类别。
 - `GraphView.from_graph_def(graph_def, custom_ops=...)`：算子类别为 `custom` 且在 `CustomOpCatalog` 中时，契约里的输出 dtype 写入 `GraphNode.output_dtypes`，`GraphNode.described` 置为真。节点自带 `OutputTypes`（类型列表或单个类型）时以节点为准，矛盾时抛 `PartitionSpecError`；契约不提供 shape。契约写 `io.output_types_attr` 时从节点该属性读取：单个类型对应唯一的输出，类型列表按端口一一对应。
+- 输出 dtype 由 `observed_dtype(node, node_def, port)` 统一解析：节点自带 `OutputTypes` 或自定义算子契约 → 已注册算子按 OpDef 的 `output_arg`（固定类型、类型属性及其默认值、`number_attr`/`type_list_attr`，按端口）→ unknown。不按属性名猜测，`T`、`dtype` 等属性类型操作数与类型结果一样常见。定宽属性缺失时宽度未知，末位输出参数的类型仍按规则解析；类型属性缺失，或算子未注册且没有证据时保持 unknown。
 
 ### 3.3 显式接口
 
-`resolve_explicit_interface(model, declaration)` 把声明绑定到原图，返回 `ResolvedInterface`。输入生产节点要求 `Placeholder` 或 `PlaceholderWithDefault`；输出 dtype 必须可确定：图属性、节点 `OutputTypes` 或自定义算子契约；声明 shape 与已知 rank/维冲突时报错。`interface_mapping_sha256()` 给出不含来源与证据的逻辑映射哈希。
+`resolve_explicit_interface(model, declaration)` 把声明绑定到原图，返回 `ResolvedInterface`。输入生产节点要求 `Placeholder` 或 `PlaceholderWithDefault`；输出 dtype 必须可确定：按 OpDef 解析的结果、节点 `OutputTypes` 或自定义算子契约；声明 shape 与已知 rank/维冲突时报错。`interface_mapping_sha256()` 给出不含来源与证据的逻辑映射哈希。
 
 ### 3.4 静态检视
 
@@ -73,6 +74,7 @@ MetaGraph 选择规则：单 MetaGraph 直接选中；多 MetaGraph 必须提供
 
 - 原始字节是唯一事实源：读取后不修改输入文件，副本通过 `copy_*` 从字节重建。
 - 未知 shape 与 dtype 保持 unknown；`normalise_shape()` 把未知维映射为 `None`，序列化为 `null`。
+- 切分与通信通过同一个 `observed_dtype()` 取得输出 dtype：已注册算子只认 OpDef，未注册算子只认节点或契约的证据。
 - 显式接口只在所选 MetaGraph 的 `signature_def` 为空时合法；已有签名时由工具自动选择接口。
 - 函数体保持 opaque；统计与图结构只覆盖顶层 GraphDef 与函数调用点。
 - 共享基础设施只提供证据，不进入计算归属；其闭包规则由 `GraphView` 统一计算。
@@ -86,6 +88,7 @@ MetaGraph 选择规则：单 MetaGraph 直接选中；多 MetaGraph 必须提供
 - 调整接口绑定：同步 `spec/interface.py` 的规范化规则、[spec.md](spec.md) 字段说明与通信接口复核。
 - 调整 inspect 输出：保持 JSON 键稳定，更新 `tests/test_inspect.py` 与 [getting-started](../guides/getting-started.md) 的检视说明。
 - 调整自定义算子契约的生效方式：同步 `GraphView.from_graph_def()` 的调用点、[spec.md](spec.md) §3.9 与 [validate.md](validate.md) 的跨边界规则。
+- 调整 dtype 解析：同步 [partition/README.md](partition/README.md) 的边界边、[validate.md](validate.md) 的消费端核对与 `tests/test_dtype_resolution.py`。
 
 ## 6. 测试与验证
 
@@ -97,9 +100,10 @@ MetaGraph 选择规则：单 MetaGraph 直接选中；多 MetaGraph 必须提供
 | `tests/test_interface_e2e.py` | 零签名模型的端到端接口绑定。 |
 | `tests/test_custom_ops.py` | 契约填充 `output_dtypes`、`io.output_types_attr` 逐节点取类型及其报错、节点属性优先与矛盾报错、显式接口绑定有契约的输出。 |
 | `tests/test_partition.py`、`tests/test_prune.py` | GraphView、活性闭包与共享基础设施的消费行为。 |
+| `tests/test_dtype_resolution.py` | 输出 dtype 的解析顺序：OpDef 的固定类型、类型属性与默认值、`number_attr`/`type_list_attr` 与非零端口；判不出保持 unknown。 |
 
 ```bash
-python -m unittest tests.test_reader tests.test_inspect tests.test_interface tests.test_interface_e2e tests.test_custom_ops -v
+python -m unittest tests.test_reader tests.test_inspect tests.test_interface tests.test_interface_e2e tests.test_custom_ops tests.test_dtype_resolution -v
 ```
 
 ## 7. 关联项

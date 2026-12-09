@@ -20,8 +20,17 @@ except ImportError:  # unittest discovery
     from helpers import write_model
 
 
+#: Attributes that type each fixture operator the way its OpDef declares it.
+OP_ATTRS = {
+    'GatherV2': {'Tparams': 1, 'Tindices': 3},
+    'HashTableV2': {'key_dtype': 1, 'value_dtype': 1},
+    'LookupTableFindV2': {'Tin': 1, 'Tout': 1},
+}
+
+
 def node(name, op, *inputs, **attrs):
-    return {'name': name, 'op': op, 'inputs': inputs, 'attrs': {'T': 1, **attrs}}
+    return {'name': name, 'op': op, 'inputs': inputs,
+            'attrs': {**OP_ATTRS.get(op, {'T': 1}), **attrs}}
 
 
 def hardware(links=(('cpu0', 'gpu0'),)):
@@ -291,10 +300,16 @@ class ScopePlannerTests(unittest.TestCase):
         self.assertEqual(Path(model.path).read_bytes(), original)
 
     def test_atomic_boundaries_and_selector_collision(self):
-        for op, edge in (('Identity', '^a/y'), ('LookupTableFindV2', 'a/y'),
-                         ('UserDefinedKernel', 'a/y'), ('Switch', 'a/y')):
+        # A lookup reads a table handle and a default besides its keys.
+        table = [node('a/table', 'HashTableV2'), node('a/default', 'Const')]
+        for op, edge, inputs, extra in (
+            ('Identity', '^a/y', ['a/x'], []),
+            ('LookupTableFindV2', 'a/y', ['a/table', 'a/x', 'a/default'], table),
+            ('UserDefinedKernel', 'a/y', ['a/x'], []),
+            ('Switch', 'a/y', ['a/x'], []),
+        ):
             with self.subTest(op=op):
-                model = self.model([node('a/x', 'GatherV2'), node('a/y', op, 'a/x'),
+                model = self.model(extra + [node('a/x', 'GatherV2'), node('a/y', op, *inputs),
                     node('b/x', 'MatMul', edge), node('c/x', 'MatMul', 'b/x')])
                 plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic(hardware=hardware()))
                 owner = {n: s.id for s in plan.candidate.sides for n in s.nodes}

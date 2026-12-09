@@ -326,7 +326,8 @@ class ResolverTests(unittest.TestCase):
     def test_node_selection_control_flow_extension_is_recorded(self):
         nodes = [
             {"name": "a", "op": "Placeholder", "attrs": {"dtype": 1}},
-            {"name": "s1", "op": "Switch", "inputs": ["a", "a"]},
+            {"name": "p", "op": "Placeholder", "attrs": {"dtype": 10}},
+            {"name": "s1", "op": "Switch", "inputs": ["a", "p"]},
             {"name": "m1", "op": "Merge", "inputs": ["s1"]},
         ]
         model = SavedModelReader().read(

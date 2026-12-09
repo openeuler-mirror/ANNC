@@ -105,7 +105,7 @@ class PartitionValidator:
             candidate, view, side_of, compute, entries
         )
         self._check_op_crossing(candidate, view, graph_def, entries)
-        self._check_boundary_signatures(candidate, entries)
+        self._check_boundary_signatures(candidate, view, graph_def, entries)
         report = ValidationReport.build(entries)
         logger.debug(
             "validation report: errors=%d warnings=%d info=%d",
@@ -406,19 +406,47 @@ class PartitionValidator:
                 )
 
     def _check_boundary_signatures(
-        self, candidate: "CutCandidate", entries: list
+        self,
+        candidate: "CutCandidate",
+        view: GraphView,
+        graph_def: Any,
+        entries: list,
     ) -> None:
+        """A boundary dtype must be known and be what its consumer asks for.
+
+        The resolver types a tensor from its producer; the consumer's OpDef
+        states the same fact from the other end of the edge.
+        """
+        defs = node_defs(graph_def)
         for edge in candidate.boundary_edges:
-            if edge.control or edge.dtype is not None:
+            if edge.control:
                 continue
-            self._entry(
-                entries,
-                "error",
-                "boundary_dtype_unknown",
-                edge.tensor,
-                f"producer {edge.source!r} has no determinable output dtype; "
-                "boundary dtype must be known",
-            )
+            source = view.node(edge.source)
+            if source is None or source.described:
+                # Judged as evidence above, a port beyond its contract included.
+                continue
+            if edge.dtype is None:
+                self._entry(
+                    entries,
+                    "error",
+                    "boundary_dtype_unknown",
+                    edge.tensor,
+                    f"producer {edge.source!r} has no determinable output dtype; "
+                    "boundary dtype must be known",
+                )
+                continue
+            demanded = _consumer_input(defs.get(edge.target), edge)
+            if demanded is not None and demanded[1] != edge.dtype:
+                index, expected = demanded
+                self._entry(
+                    entries,
+                    "error",
+                    "boundary_dtype_conflict",
+                    edge.source,
+                    f"consumer {edge.target!r} expects {expected} at input "
+                    f"{index}, but producer {edge.source!r} exposes {edge.dtype} "
+                    f"for boundary tensor {edge.tensor!r}",
+                )
 
 def _contract_fault(
     edge: Any, source: GraphNode, consumer: Any
@@ -445,10 +473,9 @@ def _contract_fault(
         )
     if consumer is None:
         return None
-    # OpDef input positions count data inputs only.
-    index = sum(1 for ref in consumer.input[: edge.index] if not ref.startswith("^"))
-    expected = _consumer_input_dtype(consumer, index)
-    if expected is not None and expected != edge.dtype:
+    demanded = _consumer_input(consumer, edge)
+    if demanded is not None and demanded[1] != edge.dtype:
+        index, expected = demanded
         return (
             "boundary_dtype_conflict",
             f"consumer {edge.target!r} expects {expected} at input {index}, but "
@@ -456,6 +483,23 @@ def _contract_fault(
             f"{edge.tensor!r}",
         )
     return None
+
+
+def _consumer_input(consumer: Any, edge: Any) -> tuple[int, str] | None:
+    """(data input index, dtype) a registered consumer demands for ``edge``.
+
+    ``None`` when the consumer is not registered or the slot is not a data
+    input. OpDef input positions count data inputs only; a control input
+    holds a NodeDef slot without typing an argument.
+    """
+    if consumer is None:
+        return None
+    inputs = list(consumer.input)
+    if edge.index >= len(inputs) or inputs[edge.index].startswith("^"):
+        return None
+    index = sum(1 for ref in inputs[: edge.index] if not ref.startswith("^"))
+    expected = _consumer_input_dtype(consumer, index)
+    return None if expected is None else (index, expected)
 
 
 def _consumer_input_dtype(consumer: Any, index: int) -> str | None:

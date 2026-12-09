@@ -10,10 +10,6 @@ from annc_partition.reader.graph import GraphNode, GraphView
 
 _TENSOR_RE = re.compile(r"^(?P<node>[^:]+)(?::(?P<port>\d+))?$")
 
-#: Output dtype attributes ordered by specificity: Cast keeps its input dtype
-#: in ``T`` while the result dtype lives in ``DstT``.
-_OUTPUT_DTYPE_ATTRS = ("DstT", "out_type", "Tout", "dtype", "T")
-
 
 def normalise_shape(shape: Any) -> tuple[int | None, ...] | None:
     """Convert fixture/protobuf shapes to ``None`` for every unknown dimension.
@@ -90,31 +86,41 @@ def node_defs(graph_def: Any) -> dict[str, Any]:
 
 
 def observed_dtype(node: GraphNode, node_def: Any, port: int) -> str | None:
+    """Output dtype of one port, or ``None`` when nothing determines it.
+
+    The node's own ``output_dtypes`` (its ``OutputTypes`` or its customop
+    contract) wins. A registered op is then typed by its OpDef: an output
+    argument fixes the dtype, names the attribute carrying it, or repeats a
+    typed argument. An attribute types the operands as often as the result,
+    so its name is never read as an output dtype; an unregistered op without
+    ``OutputTypes`` or a contract therefore stays unknown.
+    """
     if port < len(node.output_dtypes):
         return node.output_dtypes[port]
     if node_def is None:
         return None
-    if port == 0:
-        for attr_name in _OUTPUT_DTYPE_ATTRS:
-            attr = node_def.attr.get(attr_name)
-            if attr is not None and attr.type:
-                return _dtype_name(attr.type)
     return _op_defined_dtype(node_def, port)
 
 
 def _op_defined_dtype(node_def: Any, port: int) -> str | None:
-    """Resolve one output dtype from the registered OpDef."""
+    """Resolve one output dtype from the OpDef of a registered operator."""
     from tensorflow.python.framework import op_def_registry
 
     op_def = op_def_registry.get(node_def.op)
     if op_def is None:
         return None
     index = 0
-    for arg in op_def.output_arg:
+    for position, arg in enumerate(op_def.output_arg):
         if arg.number_attr:
             attr = node_def.attr.get(arg.number_attr)
             if attr is None:
-                return None
+                # The attribute sizing this argument is absent, so its width is
+                # unknown. The type it repeats does not depend on the width,
+                # which settles every port of a last output argument.
+                if position != len(op_def.output_arg) - 1:
+                    return None
+                enum = _op_arg_type(node_def, op_def, arg)
+                return _dtype_name(enum) if enum else None
             count = int(attr.i)
         elif arg.type_list_attr:
             attr = node_def.attr.get(arg.type_list_attr)
@@ -184,8 +190,8 @@ def tensor_signature(
 ) -> tuple[str, tuple[int | None, ...] | None, str]:
     """Resolve dtype and shape without loading the graph.
 
-    The dtype must be observable in node attributes. Shape may stay ``None``
-    for an unknown rank and may contain ``None`` dimensions.
+    The dtype must be determined by the node or its registered OpDef. Shape
+    may stay ``None`` for an unknown rank and may contain ``None`` dimensions.
     """
     name, port = parse_tensor(tensor)
     node = view.node(name)
