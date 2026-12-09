@@ -139,6 +139,12 @@ std::string RunJitTool(const std::vector<std::string>& args,
                                " argc=", args.size()));
   }
 
+  // Any change here must be mirrored in the other three TensorFlow launch
+  // sites:
+  //   addons/tensorflow/plugin/optimizer.cc
+  //   addons/tensorflow/support/jit_compiler.cc
+  //   tensorflow_addons/annc_fused_op_jit.cc
+  //   tensorflow_addons/annc_optimizer.cc
   // Build both vectors before spawning: a fork child of a multithreaded process
   // must not allocate or modify the environment before exec.
   std::vector<char*> argv;

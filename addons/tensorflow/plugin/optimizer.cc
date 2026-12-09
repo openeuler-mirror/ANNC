@@ -423,6 +423,12 @@ Status ANNCOptimizer::InvokePipeline(const std::string& input_file,
             << (pipeline_work_dir.empty() ? "<pipeline-default>"
                                           : pipeline_work_dir);
 
+  // Any change here must be mirrored in the other three TensorFlow launch
+  // sites:
+  //   addons/tensorflow/plugin/optimizer.cc
+  //   addons/tensorflow/support/jit_compiler.cc
+  //   tensorflow_addons/annc_fused_op_jit.cc
+  //   tensorflow_addons/annc_optimizer.cc
   // Build arguments and the sanitized environment in the parent. A fork child
   // of the multithreaded TensorFlow host must not allocate or mutate environ.
   std::vector<char*> argv;
