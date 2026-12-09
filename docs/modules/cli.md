@@ -79,7 +79,7 @@ python -m annc_partition saved_model.pb -g sketch -o out
 
 `-g sketch` 使用 v1，`-g sketch-v2` 允许扩展格式变换节点。零签名模型用 `--fetch` 声明公开输出，ANNC 根据输出推导公开输入。
 
-省略 CPU 核数或频率时，Sketch 会探测运行切分命令的机器。对应值无法取得时，分别回退到 8 核或 2,500 MHz。Sketch 1.0.0 默认使用 32 GB/s 的 CPU 内存带宽和 V100 GPU 预设。实际使用的设备参数记录在 SPEC 的 `origin.device`。
+省略 CPU 核数或频率时，Sketch 会探测运行切分命令的机器。对应值无法取得时，分别回退到 8 核或 2,500 MHz。Sketch 1.0.0 默认使用 32 GB/s 的 CPU 内存带宽和 V100 GPU 预设。实际使用的设备参数记录在 SPEC 的 `origin.device`。Sketch 返回的候选需要提供 `origin.kind`、`origin.variant` 和 `origin.device`。缺少字段时，CLI 报出字段名并返回退出码 `2`。
 
 `--unknown-dim N` 指定成本估算时采用的未知维度大小，取正整数，Sketch 1.0.0 默认取 1。两种策略均支持，模型张量形状保留未知维度。显式传入时，SPEC 的 `origin.unknown_dim` 记录该值。
 

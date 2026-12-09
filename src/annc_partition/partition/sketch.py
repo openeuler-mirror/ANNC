@@ -83,7 +83,13 @@ class SketchHeuristic:
         # Preserve the public ANNC audit fields. The original CLI also emits
         # internal thresholds and diagnostics in its temporary candidate.
         origin = dict(spec.origin or ())
-        public_origin = {key: origin[key] for key in ("kind", "variant", "device")}
+        origin_fields = ("kind", "variant", "device")
+        missing = [key for key in origin_fields if key not in origin]
+        if missing:
+            raise PartitionSpecError(
+                f"{self.id}: Sketch candidate is missing origin fields: {', '.join(missing)}"
+            )
+        public_origin = {key: origin[key] for key in origin_fields}
         try:
             public_origin["version"] = version("annc-sketch")
         except PackageNotFoundError as exc:

@@ -95,6 +95,35 @@ class ScopeCliTests(unittest.TestCase):
             with self.assertRaisesRegex(PartitionSpecError, "model snapshot"):
                 GraphPartitioner().plan(model, heuristic="sketch", fetches=("score=y:0",), prune_dead=True)
 
+    def test_sketch_reports_missing_candidate_origin_fields(self):
+        from annc_partition.main import main
+
+        origin = {"kind": "partition-sketch", "variant": "v1", "device": {}}
+        for missing in (tuple(origin), ("kind",), ("variant",), ("device",)):
+            with self.subTest(missing=missing):
+                package = Mock()
+
+                def write_candidate(argv):
+                    snapshot = Path(argv[0]).read_bytes()
+                    candidate = {
+                        "schema_version": 5,
+                        "model": {"graph_sha256": hashlib.sha256(snapshot).hexdigest()},
+                        "partition": {"host": "cpu", "unassigned": "cpu", "targets": [
+                            {"id": "cpu", "units": []}, {"id": "gpu", "units": []}]},
+                    }
+                    if len(missing) < len(origin):
+                        candidate["origin"] = {key: value for key, value in origin.items()
+                                               if key not in missing}
+                    Path(argv[argv.index("--emit-json") + 1]).write_text(json.dumps(candidate))
+
+                package.partition.main.side_effect = write_candidate
+                out = self.path / "out"
+                with patch.dict(sys.modules, {"annc_sketch": package}):
+                    with self.assertLogs("annc_partition.main", "ERROR") as logs:
+                        self.assertEqual(main([str(self.model), "-g", "sketch", "-o", str(out)]), 2)
+                self.assertIn(f"missing origin fields: {', '.join(missing)}", logs.output[0])
+                self.assertFalse(out.exists())
+
     def test_sketch_option_validation(self):
         from annc_partition.common.errors import PartitionSpecError
         from annc_partition.partition import SketchHeuristic
