@@ -8,6 +8,8 @@ module that owns them.
 from __future__ import annotations
 
 import logging
+import os
+from contextlib import ExitStack, redirect_stdout
 from collections.abc import Sequence
 from typing import Any
 
@@ -24,7 +26,7 @@ from annc_partition.common.errors import (
 )
 from annc_partition.communication import CommunicationInserter
 from annc_partition.output import OutputError, write_partitioned_model
-from annc_partition.partition import GraphPartitioner, ScopeHeuristic
+from annc_partition.partition import GraphPartitioner, ScopeHeuristic, SketchHeuristic
 from annc_partition.reader import ModelReadError, SavedModelReader
 from annc_partition.merge import MergeError, bind_partition_config, merge_models
 from annc_partition.spec import CustomOpCatalog
@@ -79,13 +81,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 hardware=cli.get_hardware(),
                 op_affinity=cli.get_op_affinity(),
             )
-        draft = GraphPartitioner().plan(
-            model,
-            config_path=partition_config,
-            heuristic=heuristic,
-            prune_dead=True,
-            custom_ops=custom_ops,
-        )
+        elif heuristic in {"sketch", "sketch-v2"}:
+            heuristic = SketchHeuristic("v2" if heuristic == "sketch-v2" else "v1",
+                                        options=cli.get_sketch_options())
+        with ExitStack() as stack:
+            if isinstance(heuristic, SketchHeuristic):
+                # The upstream command prints its seed diagnostics on stdout.
+                # Keep CLI stdout reserved for the ANNC result.
+                sink = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+                stack.enter_context(redirect_stdout(sink))
+            draft = GraphPartitioner().plan(
+                model,
+                config_path=partition_config,
+                fetches=cli.get_fetches(),
+                heuristic=heuristic,
+                prune_dead=True,
+                custom_ops=custom_ops,
+            )
     except (PartitionSpecError, PartitionResolveError) as exc:
         return _fail(str(exc), verbosity=cli.verbosity)
 

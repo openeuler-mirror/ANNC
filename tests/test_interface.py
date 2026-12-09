@@ -19,6 +19,7 @@ from annc_partition.partition.spec import (
 )
 from annc_partition.reader import (
     SavedModelReader,
+    interface_from_fetches,
     resolve_explicit_interface,
 )
 from annc_partition.reader.interface import (
@@ -275,6 +276,31 @@ class ExplicitInterfaceTests(unittest.TestCase):
             ModelInterfaceSpec.from_json_dict(
                 {"signature_name": "s", "inputs": {}, "outputs": []}
             )
+
+    def test_fetches_validate_names_ports_and_feed_frontier(self):
+        nodes = [
+            {'name': 'original', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            {'name': 'optional', 'op': 'PlaceholderWithDefault', 'inputs': ['original'],
+             'attrs': {'dtype': 1}},
+            {'name': 'weights', 'op': 'Const', 'attrs': {'dtype': 1}},
+            {'name': 'split', 'op': 'Split', 'inputs': ['weights', 'optional'],
+             'attrs': {'num_split': 2, 'T': 1}},
+        ]
+        model = SavedModelReader().read(_write_model(self._directory.name, nodes))
+        spec = interface_from_fetches(model, ('split:1',))
+        self.assertEqual([t.tensor for t in spec.inputs], ['optional:0'])
+        self.assertEqual(spec.outputs[0].name, 'split:1')
+        for values, error in [
+            (('^split',), 'control reference'),
+            (('split:2',), 'requests port 2'),
+            (('absent',), 'unknown node'),
+            (('a=split', 'a=split:1'), 'duplicate names'),
+            (('weights',), 'no reachable placeholder'),
+        ]:
+            with self.subTest(values=values), self.assertRaisesRegex(
+                (PartitionResolveError, PartitionSpecError), error
+            ):
+                interface_from_fetches(model, values)
 
     def test_arity_fallbacks_for_missing_attributes(self):
         nodes = [

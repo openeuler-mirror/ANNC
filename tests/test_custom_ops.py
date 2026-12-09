@@ -734,6 +734,23 @@ class CustomOpsCliTests(unittest.TestCase):
         options = ["model.pb", "-c", "s.json", "-o", "out", "--custom-ops", "customop"]
         self.assertEqual(Cli().parse(options).get_custom_ops(), "customop")
 
+    def test_fetch_resolves_unregistered_output_from_custom_op_contract(self):
+        self.model = write_model(self.directory, GRAPH, name="unsigned.pb")
+        sha = hashlib.sha256(Path(self.model).read_bytes()).hexdigest()
+        spec = _spec(self.directory / "unsigned.json", sha)
+        _write(self.sidecar, DECODE)
+        out = self.directory / "out"
+        result = self.cli(
+            "-c", spec, "--fetch", "decoded=prep/decode:0",
+            "--fetch", "score=side/scale:0", "-o", out,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        interface = json.loads((out / "partition-spec.json").read_bytes())["model"]["interface"]
+        self.assertEqual(
+            {item["name"]: (item["tensor"], item["dtype"]) for item in interface["outputs"]},
+            {"decoded": ("prep/decode:0", "float32"), "score": ("side/scale:0", "float32")},
+        )
+
     def test_without_or_with_broken_contracts_the_cli_fails_before_any_output(self):
         untyped = {"schema_version": 1, "spec_kind": "custom_op", "op_type": "X"}
         for text, message in (

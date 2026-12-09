@@ -54,7 +54,9 @@ output：原子写出 caller/callee 与审计文件
 runtime：分别恢复变量、握手、gRPC 请求/响应、数值验收
 ```
 
-`main.py` 只负责编排与错误映射。人工配置和 `-g scope --hardware PATH` 都进入同一管线，`GraphPartitioner` 同时保留 `resolve()/validate()` 分层接口与 `plan()/design()` 组合接口。模型同目录的 `customop/` 或 `--custom-ops PATH` 在读取模型后加载，并沿切分、校验与通信透传。任何切分或通信错误都在写出前终止，输出目录通过临时目录原子发布；成功结果由 `emit_result()` 写 stdout NOTICE，进度、警告和错误由统一日志写 stderr。
+`main.py` 只负责编排与错误映射。人工配置和自动切分都进入同一管线，`GraphPartitioner` 同时保留 `resolve()/validate()` 分层接口与 `plan()/design()` 组合接口。模型同目录的 `customop/` 或 `--custom-ops PATH` 在读取模型后加载，并沿切分、校验与通信透传。任何切分或通信错误都在写出前终止，输出目录通过临时目录原子发布；成功结果由 `emit_result()` 写 stdout NOTICE，进度、警告和错误由统一日志写 stderr。
+
+选择 `-g sketch` 或 `-g sketch-v2` 时，ANNC 按需加载预编译的 Sketch 扩展，对剪枝后的模型生成候选 SPEC。候选仍需通过 ANNC 的独立切分校验和通信校验，然后才能导出模型。
 
 ## 3. 核心数据结构
 

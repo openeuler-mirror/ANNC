@@ -12,7 +12,10 @@ dist/
 coverage.xml
 coverage.json
 htmlcov/
-artifacts/
+**/artifacts/*
+!/artifacts/sketch/
+/artifacts/sketch/*
+!/artifacts/sketch/annc_sketch-*-cp311-cp311-linux_aarch64.whl
 data/local/
 .env
 .env.*
