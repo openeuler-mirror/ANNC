@@ -524,7 +524,12 @@ def _consumer_input_dtype(consumer: Any, index: int) -> str | None:
                 if types is not None
                 else _argument_type(consumer, op_def, arg)
             )
-            return dtypes.as_dtype(enum).name if enum else None
+            try:
+                return dtypes.as_dtype(enum).name if enum else None
+            except TypeError:
+                # A type this runtime does not know states no input type, the
+                # same as an unregistered consumer.
+                return None
         position += count
     return None
 

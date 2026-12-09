@@ -154,7 +154,7 @@ diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
 
 ## 现状基线（2026-12-09，tests/tools/coverage_report.py）
 
-407 个测试；全量子进程口径整体行覆盖率 88.8%（4700/5294 可执行行），显式接口模块、前置合并、自定义算子契约与边界 dtype 解析纳入覆盖统计。全量用例在提供完整 libstdc++ 的 node 环境下执行通过；instrumentation 注入的 `LD_LIBRARY_PATH` 可能遮蔽系统 libstdc++，导致 `GLIBCXX` 版本缺失时需显式清理该变量，或先用 `--no-subprocess` 定位业务缺口。默认跳过 3 个用例：gRPC loopback（`ANNC_PARTITION_TEST_REMOTE=1` 开启）和两项 DLRM 回归（`ANNC_PARTITION_TEST_DLRM` 指定模型，`ANNC_PARTITION_OP_LIBRARY` 可选指定算子库以加载 caller）；合并功能的数值加载用例同样默认跳过（`ANNC_PARTITION_TEST_MERGE_NUMERIC=1` 开启）；未安装 Node.js 时查看器的 35 个 JavaScript 用例同样跳过。逐模块缺口：
+407 个测试；全量子进程口径整体行覆盖率 88.8%（4702/5296 可执行行），显式接口模块、前置合并、自定义算子契约与边界 dtype 解析纳入覆盖统计。全量用例在提供完整 libstdc++ 的 node 环境下执行通过；instrumentation 注入的 `LD_LIBRARY_PATH` 可能遮蔽系统 libstdc++，导致 `GLIBCXX` 版本缺失时需显式清理该变量，或先用 `--no-subprocess` 定位业务缺口。默认跳过 3 个用例：gRPC loopback（`ANNC_PARTITION_TEST_REMOTE=1` 开启）和两项 DLRM 回归（`ANNC_PARTITION_TEST_DLRM` 指定模型，`ANNC_PARTITION_OP_LIBRARY` 可选指定算子库以加载 caller）；合并功能的数值加载用例同样默认跳过（`ANNC_PARTITION_TEST_MERGE_NUMERIC=1` 开启）；未安装 Node.js 时查看器的 35 个 JavaScript 用例同样跳过。逐模块缺口：
 
 | 模块 | 行覆盖 | 优先补齐 |
 |---|---|---|
@@ -175,7 +175,7 @@ diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
 | `spec/interface.py` | 97.1% | 规范化与直接构造错误分支 |
 | `spec/custom_ops.py` | 100.0% | 保持 |
 | `spec/loader.py` | 89.0% | 文件读取、标签与未分配策略错误分支 |
-| **TOTAL** | **88.8%**（4700/5294） | 优先补 callee/operator/transform |
+| **TOTAL** | **88.8%**（4702/5296） | 优先补 callee/operator/transform |
 
 ## 风险与对策
 
@@ -237,3 +237,4 @@ diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
 | 新增自定义算子契约读取：`spec/custom_ops.py` 与 `tests/test_custom_ops.py` 复用 `config/customop` 模板的 `io`（新增 `output_dtypes`），覆盖严格解析、契约填充输出 dtype、`output_types_attr` 逐节点读取、单文件与目录加载、跨边界证据、CLI 两种来源与失败原子性；补齐 `custom_crossing` 提示、`custom_op_described`、`boundary_signature_unknown` 用例与 E2E-19；基线更新为 384 测试 / 88.3% | 2026-12-07 | @zcode |
 | 检视修复（PR !364）：契约类型与消费端 OpDef 输入类型核对（`boundary_dtype_conflict`），控制边跨界与越界端口在分区校验报出，计划携带契约供通信与写出复用，未知 dtype 枚举转为 `PartitionSpecError`，布尔版本号拒绝，单个类型的 `OutputTypes` 参与冲突检查；新增 5 个用例；基线更新为 389 测试 / 88.4% | 2026-12-08 | @zcode |
 | 边界 dtype 统一按 OpDef 解析：切分阶段复用 `reader/tensors.py` 的 `observed_dtype()` 与 `observed_shape()`，边界 dtype 与 shape 同通信计划一致，`boundary_dtype_conflict` 推广到全部边界边；新增 `tests/test_dtype_resolution.py`（8 个用例，期望值逐一对照 TensorFlow 自身推断），合成夹具改为 OpDef 真实属性；新增可执行行覆盖率 98.5%；基线更新为 407 测试 / 88.8% | 2026-12-09 | @zcode |
+| 检视修复（边界 dtype）：消费端类型属性是当前运行时不认识的枚举时，`_consumer_input_dtype()` 返回不判定而不是抛 `TypeError`，CLI 恢复为诊断而非 traceback；并入消费端无法判定的用例；基线更新为 407 测试 / 88.8%（4702/5296） | 2026-12-09 | @zcode |

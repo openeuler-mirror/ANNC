@@ -308,13 +308,15 @@ class BoundaryDtypeTests(unittest.TestCase):
         self.assertEqual(codes, {"boundary_edge_mismatch"})
 
     def test_an_untypeable_consumer_side_is_not_a_conflict(self):
-        # ToyKernel is not registered and this GatherV2 lacks ``Tparams``:
-        # neither consumer states an input type, so nothing contradicts int32.
+        # ToyKernel is not registered, this GatherV2 lacks ``Tparams`` and the
+        # last Identity names a dtype this runtime does not know: none of them
+        # states an input type, so nothing contradicts int32.
         _, candidate, report = self._design([
             {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
             {"name": "cpu/shape", "op": "Shape", "inputs": ["input"], "attrs": {"T": 1}},
             {"name": "gpu/kernel", "op": "ToyKernel", "inputs": ["cpu/shape"], "attrs": {"T": 1}},
             {"name": "gpu/gather", "op": "GatherV2", "inputs": ["cpu/shape"], "attrs": {"Tindices": 3}},
+            {"name": "gpu/foreign", "op": "Identity", "inputs": ["cpu/shape"], "attrs": {"T": 0x7FFFFFFF}},
         ])
         self.assertEqual({edge.dtype for edge in candidate.boundary_edges}, {"int32"})
         self.assertEqual(report.errors, ())
