@@ -65,16 +65,25 @@ def test_jit_pipeline_options(tmp_path, v2):
         ANNC_WORK_DIR=str(tmp_path),
         JIT_CAPTURE=str(capture),
     )
+    def check_arguments(arguments):
+        shape_option = arguments[4 if v2 else 2].split("=shape-spec=", 1)
+        assert len(shape_option) == 2
+        expected = ["template.mlir", "--annc-select-kernel=kernel-name=fused"]
+        if v2:
+            expected += ["--shape-legalize-to-stablehlo", "--reconcile-unrealized-casts"]
+        expected += [
+            f"--{'annc' if v2 else 'atir'}-specialize-shapes=shape-spec={shape_option[1]}",
+            "--annc-fast-codegen", "--annc-aarch64-gemm-pipeline", "-o",
+            str(Path(shape_option[1]).with_name("kernel_lowered.mlir")),
+        ]
+        assert arguments == expected
+
     subprocess.run([str(build / "probe")], env=env, check=True)
-    arguments = capture.read_text().splitlines()
-    shape_option = arguments[4 if v2 else 2].split("=shape-spec=", 1)
-    assert len(shape_option) == 2
-    expected = ["template.mlir", "--annc-select-kernel=kernel-name=fused"]
-    if v2:
-        expected += ["--shape-legalize-to-stablehlo", "--reconcile-unrealized-casts"]
-    expected += [
-        f"--{'annc' if v2 else 'atir'}-specialize-shapes=shape-spec={shape_option[1]}",
-        "--annc-fast-codegen", "--annc-aarch64-gemm-pipeline", "-o",
-        str(Path(shape_option[1]).with_name("kernel_lowered.mlir")),
-    ]
-    assert arguments == expected
+    check_arguments(capture.read_text().splitlines())
+
+    compiler.write_text('printf "%s\\n" "$@" > "$JIT_CAPTURE"\nexit 1\n')
+    compiler.chmod(0o755)
+    bare_env = dict(env, ANNC_PIPELINE_PATH="annc-tf-pipeline")
+    bare_env["PATH"] = str(tmp_path) + os.pathsep + bare_env["PATH"]
+    subprocess.run([str(build / "probe")], env=bare_env, check=True)
+    check_arguments(capture.read_text().splitlines())

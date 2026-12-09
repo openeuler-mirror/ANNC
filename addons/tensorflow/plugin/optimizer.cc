@@ -469,18 +469,42 @@ Status ANNCOptimizer::InvokePipeline(const std::string& input_file,
   }
   envp.push_back(nullptr);
 
+  int dev_null_fd = -1;
+  if (!annc_verbose_) {
+    dev_null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (dev_null_fd >= 0 && dev_null_fd <= STDERR_FILENO) {
+      // Keep the source descriptor above stdout/stderr so addclose cannot
+      // undo either redirection when the parent had closed standard streams.
+      const int moved_fd =
+          fcntl(dev_null_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+      const int move_error = errno;
+      close(dev_null_fd);
+      dev_null_fd = moved_fd;
+      errno = move_error;
+    }
+    if (dev_null_fd < 0) {
+      LOG(WARNING) << "Cannot open /dev/null for annc-tf-pipeline output: "
+                   << strerror(errno) << "; keeping inherited output streams";
+    }
+  }
+
   posix_spawn_file_actions_t file_actions;
   int spawn_error = posix_spawn_file_actions_init(&file_actions);
   if (spawn_error != 0) {
+    if (dev_null_fd >= 0) close(dev_null_fd);
     return errors::Internal(absl::StrCat("Failed to initialize process spawn: ",
                             strerror(spawn_error)));
   }
-  if (!annc_verbose_) {
-    spawn_error = posix_spawn_file_actions_addopen(
-        &file_actions, STDOUT_FILENO, "/dev/null", O_RDWR, 0);
+  if (dev_null_fd >= 0) {
+    spawn_error = posix_spawn_file_actions_adddup2(&file_actions, dev_null_fd,
+                                                   STDOUT_FILENO);
     if (spawn_error == 0) {
-      spawn_error = posix_spawn_file_actions_addopen(
-          &file_actions, STDERR_FILENO, "/dev/null", O_RDWR, 0);
+      spawn_error = posix_spawn_file_actions_adddup2(&file_actions, dev_null_fd,
+                                                     STDERR_FILENO);
+    }
+    if (spawn_error == 0) {
+      spawn_error =
+          posix_spawn_file_actions_addclose(&file_actions, dev_null_fd);
     }
   }
 
@@ -490,6 +514,7 @@ Status ANNCOptimizer::InvokePipeline(const std::string& input_file,
                               nullptr, argv.data(), envp.data());
   }
   posix_spawn_file_actions_destroy(&file_actions);
+  if (dev_null_fd >= 0) close(dev_null_fd);
   if (spawn_error != 0) {
     return errors::Internal(absl::StrCat("Failed to spawn annc-tf-pipeline: ",
                             strerror(spawn_error)));

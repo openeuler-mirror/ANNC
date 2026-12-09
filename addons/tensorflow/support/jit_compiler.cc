@@ -160,8 +160,18 @@ std::string RunJitTool(const std::vector<std::string>& args,
   envp.push_back(nullptr);
 
   pid_t pid;
-  const int spawn_error = posix_spawnp(&pid, argv[0], nullptr, nullptr,
-                                       argv.data(), envp.data());
+  int spawn_error = posix_spawnp(&pid, argv[0], nullptr, nullptr,
+                                 argv.data(), envp.data());
+  if (spawn_error == ENOEXEC) {
+    constexpr char kShell[] = "/bin/sh";
+    constexpr char kShellCommand[] = "exec \"$0\" \"$@\"";
+    std::vector<char*> shell_argv = {
+        const_cast<char*>(kShell), const_cast<char*>("-c"),
+        const_cast<char*>(kShellCommand), argv.front()};
+    shell_argv.insert(shell_argv.end(), argv.begin() + 1, argv.end());
+    spawn_error = posix_spawn(&pid, kShell, nullptr, nullptr,
+                              shell_argv.data(), envp.data());
+  }
   if (spawn_error != 0) {
     return ErrorMessage("Failed to spawn ", tool_name, ": ",
                         std::strerror(spawn_error));
