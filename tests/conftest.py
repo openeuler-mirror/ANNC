@@ -36,6 +36,7 @@ V1_ONLY_TESTS = {
     "integration/cmake/test_gemm_microkernel_availability.py": (
         "test_ordinary_codegen_without_host_packing",
         "test_jit_prepack_respects_host_sizing_capability",
+        "test_sve_prepacked_leaf_reports_missing_archive",
     ),
     "integration/fusion/test_gemm_epilogue_kernel_compile.py": (
         "test_shared_pipeline_direct_and_prefix_numerics",
