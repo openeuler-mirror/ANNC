@@ -64,7 +64,8 @@ def expand_calls(config, models, catalog):
         renamed = copy.deepcopy(meta_template)
         discarded.extend(rename_metadata(renamed, lambda ref: mapped_ref(ref, names), scope,
                                         discard_opaque=config["metadata_owner"] == "primary" and
-                                        config["non_owner_metadata"] == "discard"))
+                                        config["non_owner_metadata"] == "discard",
+                                        recover_assets=config.get("_recover", False)))
         merge_collections(meta, renamed, collection_keys)
         meta.asset_file_def.extend(renamed.asset_file_def)
         if renamed.HasField("saver_def") and not meta.HasField("saver_def"):

@@ -13,7 +13,7 @@ from annc_partition.partition import BUILTIN_HEURISTICS
 EPILOG = (
     "The spike validates split designs: one model, one candidate source, "
     "independent validation and AnncRemoteCall insertion. Execution and numeric "
-    "validation run later, so every artifact stays deployable=false."
+    "validation of split deployment run later, so every artifact stays deployable=false."
 )
 
 
@@ -84,6 +84,9 @@ class Cli(argparse.ArgumentParser):
             "is one contract or a directory of them, default is the customop "
             "directory next to SAVED_MODEL when present",
         )
+        self.add_argument("--merge-recover", action="store_true", help="explicitly restore both model states, export and verify in fresh processes")
+        self.add_argument("--merge-validation", metavar="JSON", help="signature inputs and optional expected outputs (requires --merge-recover)")
+        self.add_argument("--merge-op-library", action="append", default=[], metavar="PATH", help="explicit custom kernel library for recovery workers (requires --merge-recover)")
         self.add_argument(
             "-o",
             "--output",
@@ -146,7 +149,7 @@ class Cli(argparse.ArgumentParser):
         """Return the artifact output directory, or None when unset."""
         return self._options["output"]
 
-    def get_merge_options(self) -> dict[str, str] | None:
+    def get_merge_options(self) -> dict[str, Any] | None:
         """Return explicit pre-partition composition options, when enabled."""
         return self._options["merge_options"]
 
@@ -170,6 +173,10 @@ class Cli(argparse.ArgumentParser):
             if args.unknown_dim is not None:
                 self.error("--unknown-dim requires --heuristic sketch or sketch-v2")
             self.error("CPU/GPU hardware options require --heuristic sketch or sketch-v2")
+        if args.merge_recover and not args.merge:
+            self.error("--merge-recover requires --merge")
+        if (args.merge_validation or args.merge_op_library) and not args.merge_recover:
+            self.error("--merge-validation/--merge-op-library require --merge-recover")
         if (args.hardware is not None or args.op_affinity is not None) and args.heuristic != "scope":
             self.error("--hardware/--op-affinity requires --heuristic scope")
         self._options = {
@@ -185,4 +192,7 @@ class Cli(argparse.ArgumentParser):
             "merge_options": {"secondary": args.merge_model, "contract": args.merge_config, "output": args.merge_output} if args.merge else None,
             "custom_ops": args.custom_ops,
         }
+        if args.merge_recover:
+            self._options["merge_options"].update(recover=True, validation=args.merge_validation,
+                                                  op_libraries=tuple(args.merge_op_library))
         return self

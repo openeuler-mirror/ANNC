@@ -15,7 +15,7 @@ related:
 
 `merge/` 根据显式契约组合两个图式 TensorFlow SavedModel，在切分流程前生成独立模型副本。
 静态组合顶层图；单调用改写张量引用，多副本按已知 schema 改写名称及控制流元信息。
-控制依赖不明确时拒绝；不执行图、不平均权重、不推测编码、不新增网络调用。
+控制依赖不明确时拒绝；默认不执行图、不平均权重、不推测编码、不新增网络调用。
 未开启 `--merge` 时主流程行为保持不变。所有输出仍为 `deployable=false`。
 
 ## 2. 目录与关键文件
@@ -51,7 +51,7 @@ annc-partition inputs/a.pb --merge --merge-model inputs/b.pb \
   --config partition.json --output partitioned
 ```
 
-四个 `--merge*` 参数必须成组提供。还需提供 `--config` 或 `--heuristic`。
+示例中的四个合并参数必须成组提供，且须提供 `--config` 或 `--heuristic`。
 合并目录和切分目录必须独立；切分失败时保留已完成的合并目录及报告。
 
 ### 3.1 契约示例
@@ -138,7 +138,7 @@ Tensor 引用保留端口并执行已知 dtype/shape 校验。
 - `primary` / `secondary`：仅一个资源归属侧，必须与 metadata_owner 相同；另一侧不得保留变量或资源目录。复制 owner 的 `variables/`、`assets/`、`assets.extra/`；拒绝软链接资源树。
 - `graph_only`：明确仅做图结构组合，不复制 checkpoint/assets；即使包含变量也不声称可运行。报告列出变量及资源目录，适用于离线分析。
 
-不合并 checkpoint、不自动共享变量、不内联远端表，也不推断资源句柄的等价性。
+静态模式不合并 checkpoint，也不推断运行时资源的等价性。
 
 ### 多调用直接连接
 
@@ -161,6 +161,22 @@ Tensor 引用保留端口并执行已知 dtype/shape 校验。
 - 每套 G 独立重写数据边、控制边、控制流帧、函数引用和临时资源；未知集合或函数状态按支持边界拒绝或按契约舍弃。
 - 直接连接不新增执行门控，不保留未使用参数的求值依赖。与输入无关的 G 计算也可能在相应 C 参数未求值时执行。
   有状态写入的顺序、请求互斥及运行时调用协议仍须验证；报告记录每组绑定、命名和共享节点。
+
+### 资源恢复与验证
+
+单调用和多调用均可启用 `--merge-recover`（API 为 `recover=True`），可重复传入 `--merge-op-library PATH` 加载内核。
+每侧从 PB 同级查找三个约定资源目录，缺失则记录并跳过。
+恢复按原 Saver 的 RestoreV2 赋值映射读取权重，并在恢复后执行受支持的局部初始化。实际缺少应有 checkpoint 时失败；无 Saver 时尝试显式初始化。
+启动入口依次取 `__saved_model_init_op`、`saved_model_main_op`、`legacy_init_op`，最后使用 serving/table 集合。标准启动入口写变量时拒绝恢复。
+两侧已知运行元信息合并，资产按来源隔离，复制时核对指纹，最终重建 checkpoint。复杂 Saveable、切片和未知资源需要适配。
+
+`--merge-validation samples.json` 按 `serving_default` 或唯一业务签名的键绑定输入，并检查 dtype，避免有损转换。例如：
+
+```json
+{"cases": [{"inputs": {"x": [1.0]}, "expected": {"y": [2.0]}}], "rtol": 1e-5, "atol": 1e-6}
+```
+
+报告记录恢复、全新进程加载、样本执行和数值对照。样本执行与哈希使用同一份数据，浮点输出按容差比较。发现资源或后续恢复失败时保留候选和诊断，并停止切分。
 
 ### 3.4 与切分规则的身份绑定
 
@@ -205,8 +221,9 @@ Python API `merge_models()` 仅生成合并模型。需要绑定配置时，显�
 ## 6. 测试与验证
 
 `tests/test_merge.py` 覆盖确定性、多端口、控制边、冲突、资源和元信息；多 MetaGraph 读取拒绝复用 `tests/test_reader.py`。
-`tests/test_merge_e2e.py` 黑盒验证 CLI 完整合并再切分、输入不可变及失败产物处理；设置
+`tests/test_merge_e2e.py` 黑盒验证 CLI 完整合并再切分、输入不可变及失败产物处理。
 `tests/test_merge_expansion*.py` 覆盖多调用、共享参数、分支、TensorArray 和初始化入口。
+`tests/test_merge_recovery*.py` 覆盖恢复映射、资源隔离、资产迁移和验证证据。设置
 `ANNC_PARTITION_TEST_MERGE_NUMERIC=1` 后执行可运行合成图的数值检查，不推广到用户自定义算子图。
 回归还覆盖集合导入后的 Operation/Tensor 类别、非零端口、引用类型边界、操作签名、非法签名引用和 CLI 错误码；
 上述开关也启用 TensorFlow 导出、合并后加载及初始化/训练签名保留的验证。
@@ -227,7 +244,7 @@ python tests/tools/coverage_report.py
 |---|---|---|
 | I1 | 其他接口编码及多返回；当前不限制算子名称，但要求支持的命名字段与数量证据，且 caller 为单输出 | 其他切分工具的接口清单、字段属性编码、稳定字段 ID、输入输出对应关系和公开样例；多返回需要逐返回语义，不能猜测端口对应 |
 | I2 | 两侧元信息组合及更多引用编码；多副本已支持已知引用的命名隔离，其他元信息仍选择单一 owner | Saver/资产/集合的引用编码，尤其是不透明集合的解析规范及冲突处理要求 |
-| I3 | 多源权重恢复和重新导出；当前仅复制单一 owner 的资源或选择 graph_only | 完整 checkpoint/assets、变量来源 ID、更新/共享语义、恢复代码和目标 TF 版本 |
+| I3 | 扩展恢复到定制 Saveable、复杂切片、可变持久资源 | 完整 checkpoint/assets、变量来源 ID、更新/共享语义、恢复代码和目标 TF 版本 |
 | I4 | 编解码、合批及控制依赖适配；当前仅直接张量连接，无法重接的控制依赖拒绝 | 边界算子源码或 ABI、序列化协议、batch 与请求顺序、稀疏/Ragged 表示，以及控制依赖涉及的副作用和执行顺序 |
 | I5 | TF2 对象图、函数体边界及复杂签名；当前不处理非空对象图、函数体内边界和非 dense TensorInfo | 原导出代码、ConcreteFunction/captures、对象图与函数签名，以及稀疏/复合接口的组成张量和重新导出方式 |
 | I6 | 可复用的运行等价验证流程；现有静态检查和合成图数值测试不能证明任意用户模型等价 | 可执行的原组合链或切分前模型、完整权重和算子环境、代表样本、预期输出、状态序列与误差阈值；已有外部验证证据应绑定模型、代码及环境版本 |

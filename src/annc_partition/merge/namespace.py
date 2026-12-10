@@ -6,8 +6,37 @@ from annc_partition.merge.contract import base, fail
 
 VARIABLE_COLLECTIONS = {"variables", "trainable_variables", "local_variables", "model_variables", "moving_average_variables"}
 VARIABLE_OPS = {"Variable", "VariableV2", "VarHandleOp"}
+INIT_SIGNATURE = "__saved_model_init_op"
+SAVED_MODEL_INIT_COLLECTIONS = ("saved_model_main_op", "legacy_init_op")
+INIT_COLLECTIONS = (*SAVED_MODEL_INIT_COLLECTIONS, "serving_init_op", "table_initializer")
 
 
+def startup_refs(meta):
+    """Select the SavedModel loader entry, falling back to legacy ANNC roots."""
+    if INIT_SIGNATURE in meta.signature_def:
+        signature = meta.signature_def[INIT_SIGNATURE]
+        info = signature.outputs.get(INIT_SIGNATURE)
+        if signature.inputs or len(signature.outputs) != 1 or info is None or not info.name:
+            fail("merge_recovery_metadata", INIT_SIGNATURE, "expected one named initialization entry and no inputs")
+        return [info.name]
+    for key in SAVED_MODEL_INIT_COLLECTIONS:
+        if key in meta.collection_def:
+            values = meta.collection_def[key].node_list.value
+            if len(values) != 1:
+                fail("merge_recovery_metadata", key, "expected one SavedModel initialization entry")
+            return list(values)
+    return [ref for key in INIT_COLLECTIONS[2:] if key in meta.collection_def
+            for ref in meta.collection_def[key].node_list.value]
+
+
+def normalize_startup(meta):
+    roots = startup_refs(meta)
+    standard = INIT_SIGNATURE in meta.signature_def or any(key in meta.collection_def for key in SAVED_MODEL_INIT_COLLECTIONS)
+    for key in INIT_COLLECTIONS:
+        meta.collection_def.pop(key, None)
+    if roots:
+        key = SAVED_MODEL_INIT_COLLECTIONS[0] if standard else "serving_init_op"
+        meta.collection_def[key].node_list.value.extend(roots)
 
 
 def isolate_resource_names(primary, secondary):
@@ -49,6 +78,17 @@ def rewrite_variable(variable, transform):
             setattr(variable, field, transform(ref))
 
 
+def unpack_assets(meta, code):
+    """Normalize standard Any<AssetFileDef> declarations before reference edits."""
+    from tensorflow.core.protobuf import meta_graph_pb2
+    collection = meta.collection_def.get("saved_model_assets")
+    if collection is not None and collection.WhichOneof("kind") == "any_list":
+        for packed in collection.any_list.value:
+            asset = meta_graph_pb2.AssetFileDef()
+            if not packed.Unpack(asset):
+                fail(code, "saved_model_assets", "expected AssetFileDef Any messages")
+            meta.asset_file_def.add().CopyFrom(asset)
+        del meta.collection_def["saved_model_assets"]
 
 
 def merge_collections(target, source, seen):
@@ -172,13 +212,16 @@ def bind_contexts(meta, transform):
         collection.bytes_list.value[:] = values
 
 
-def rename_metadata(meta, rewrite, scope, *, discard_opaque):
+def rename_metadata(meta, rewrite, scope, *, discard_opaque, recover_assets=False):
     """Known collections are decoded by schema; unknown collections need consent."""
     from tensorflow.core.framework import variable_pb2
     from tensorflow.core.protobuf import control_flow_pb2
     from google.protobuf.message import DecodeError
 
     discarded = []
+    if recover_assets:
+        unpack_assets(meta, "merge_metadata")
+        normalize_startup(meta)
     for key, collection in list(meta.collection_def.items()):
         kind = collection.WhichOneof("kind")
         if kind == "node_list":

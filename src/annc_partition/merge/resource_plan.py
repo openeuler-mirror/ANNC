@@ -2,7 +2,7 @@
 
 from annc_partition.merge.contract import base, fail
 from annc_partition.merge.facts import outputs
-from annc_partition.merge.namespace import VARIABLE_COLLECTIONS, VARIABLE_OPS
+from annc_partition.merge.namespace import INIT_COLLECTIONS, VARIABLE_COLLECTIONS, VARIABLE_OPS, startup_refs
 
 
 def closure(by, roots, stops=()):
@@ -27,7 +27,8 @@ def plan_resources(model, config, dropped):
     variables = {n.name for n in by.values() if n.op in VARIABLE_OPS}
     entry = config["secondary_inputs"]
     live = closure(by, [base(config["secondary_output"])], [entry])
-    lifecycle_roots = set()
+    recovering = config.get("_recover", False)
+    lifecycle_roots = {base(r) for r in startup_refs(model.meta_graph)} if recovering else set()
     for key, collection in model.meta_graph.collection_def.items():
         if key in VARIABLE_COLLECTIONS:
             if collection.WhichOneof("kind") != "bytes_list":
@@ -42,7 +43,7 @@ def plan_resources(model, config, dropped):
                     lifecycle_roots.add(base(variable.initializer_name))
                 if variable.snapshot_name:
                     lifecycle_roots.add(base(variable.snapshot_name))
-        if key in {"saved_model_main_op", "serving_init_op", "legacy_init_op", "table_initializer"}:
+        if not recovering and key in INIT_COLLECTIONS:
             if collection.WhichOneof("kind") == "node_list":
                 if key in {"saved_model_main_op", "legacy_init_op"} and len(collection.node_list.value) != 1:
                     fail("merge_resource_plan", key, "expected one SavedModel initialization entry")
@@ -57,6 +58,8 @@ def plan_resources(model, config, dropped):
     external, persistent = [], []
     for name in sorted(live):
         node = by[name]
+        if config.get("_recover") and node.op in {"HashTable", "HashTableV2", "LookupTableFind", "LookupTableFindV2"}:
+            continue  # Explicit recovery supports standard read-only table lifecycle.
         definition = op_def_registry.get(node.op)
         if definition is None and node.op not in functions:
             external.append(name)
