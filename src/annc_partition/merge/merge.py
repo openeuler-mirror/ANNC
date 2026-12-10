@@ -13,6 +13,8 @@ from pathlib import Path
 from annc_partition.common.errors import stable_json_bytes
 from annc_partition.merge.contract import ALIASES, base, canonical, fail, load_contract, reference
 from annc_partition.merge.boundary import plan_boundary
+from annc_partition.merge.expansion import expand_calls
+from annc_partition.merge.namespace import bind_contexts, isolate_resource_names
 from annc_partition.merge.facts import check_graph, check_new_cycles, op_catalog, serial, signature
 from annc_partition.reader import SavedModelReader
 
@@ -74,6 +76,9 @@ def _mapped_reference(ref, alias, removed, bindings, subject, *, operation=False
 def _metadata(meta, config, live: set, bindings: dict, audit: dict) -> None:
     owner = config["metadata_owner"]
     removed = set(config["drop_nodes"][owner])
+    if "calls" in config:
+        bind_contexts(meta, lambda ref: _mapped_reference(ref, owner, removed, bindings,
+                                                        "control flow context", operation=":" not in ref))
     for key, collection in meta.collection_def.items():
         if collection.WhichOneof("kind") == "node_list":
             refs = []
@@ -190,6 +195,7 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
         fail("merge_output", str(target), "output must not contain the merge contract")
     paths = dict(zip(ALIASES, (primary, secondary)))
     models = {a: SavedModelReader().read(p) for a, p in paths.items()}
+    sources = models.copy()
     for alias, model in models.items():
         if model.meta_graph.HasField("object_graph_def") and model.meta_graph.object_graph_def.nodes:
             fail("merge_object_graph", alias, "TF2 object graph/captures require restore-and-re-export; merge supports graph-style SavedModels")
@@ -197,7 +203,14 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
     catalog = op_catalog(models)
     for alias, model in models.items():
         check_graph(list(model.graph_def.node), catalog, alias)
-    plan = plan_boundary(config, models, catalog)
+    expansion = None
+    if "calls" in config:
+        models, plan, expansion = expand_calls(config, models, catalog)
+        by = {a: {n.name: n for n in m.graph_def.node} for a, m in models.items()}
+        catalog = op_catalog(models)
+        check_graph(list(models["secondary"].graph_def.node), catalog, "expanded secondary")
+    else:
+        plan = plan_boundary(config, models, catalog, by=by)
     config = {**config, **plan}
     drops = {a: set(config["drop_nodes"][a]) for a in ALIASES}
     for alias in ALIASES:
@@ -222,6 +235,7 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
         observations.append({"replace": alias + "::" + old, "with": new_alias + "::" + new, "dtype": [old_type, new_type], "shape": [old_shape, new_shape], "unknown": unknown})
     kept = {a: [copy.deepcopy(n) for n in m.graph_def.node if n.name not in drops[a]] for a, m in models.items()}
     resource_owner, inventory = _resources(models, kept, config)
+    resource_renames = isolate_resource_names(kept["primary"], kept["secondary"])
     origins = {}
     uses = {key: 0 for key in bindings}
     for alias, nodes in kept.items():
@@ -265,7 +279,8 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
         fail("merge_metadata", other, f"non-owner metadata needs explicit discard consent: {discarded}")
     saved = models[owner].copy_saved_model()
     meta = copy.deepcopy(models[owner].meta_graph)
-    audit = {"discarded_non_owner_metadata": discarded, "metadata_owner": owner, "resource_inventory": inventory}
+    audit = {"discarded_non_owner_metadata": discarded, "metadata_owner": owner, "resource_inventory": inventory,
+             "runtime_resource_renames": resource_renames}
     _metadata(meta, config, live, bindings, audit)
     _primary_signatures(meta, models["primary"].meta_graph, config,
                         {n.name: n for n in merged}, bindings, catalog, audit)
@@ -295,7 +310,7 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
                 "selected_tags": list(model.tags),
                 "metagraph_count": model.meta_graph_count,
             }
-            for alias, model in models.items()
+            for alias, model in sources.items()
         },
         "contract": config,
         "bindings": observations,
@@ -322,6 +337,9 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
             else "Resources, if selected, are copied from one explicit owner",
         ],
     }
+    if expansion is not None:
+        report["expansion"] = expansion
+        report["limitations"][2] = "G parameter sharing/isolation follows explicit declarations; no C/G resource identity inference or external-service migration"
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{target.name}-", dir=target.parent))
     try:

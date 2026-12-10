@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@WuJunCode"
 created: 2026-12-04
-updated: 2026-12-08
+updated: 2026-12-10
 related:
   - ../architecture.md
   - cli.md
@@ -14,7 +14,8 @@ related:
 ## 1. 职责与边界
 
 `merge/` 根据显式契约组合两个图式 TensorFlow SavedModel，在切分流程前生成独立模型副本。
-只改写顶层数据张量引用，控制依赖不明确时拒绝；不执行图、不平均权重、不推测编码、不新增网络调用。
+静态组合顶层图；单调用改写张量引用，多副本按已知 schema 改写名称及控制流元信息。
+控制依赖不明确时拒绝；不执行图、不平均权重、不推测编码、不新增网络调用。
 未开启 `--merge` 时主流程行为保持不变。所有输出仍为 `deployable=false`。
 
 ## 2. 目录与关键文件
@@ -26,6 +27,7 @@ related:
 | `facts.py` | 根据 OpDef 观察端口类型、形状、图引用及强连通分量 |
 | `merge.py` | 连接改写、元信息策略、资源复制、原子输出及审计 |
 | `binding.py` | 合并后在内存绑定切分哈希，校验并原子写回用户配置 |
+| `expansion.py` / `namespace.py` / `resource_plan.py` | 多副本规划、名称改写、参数及临时资源分析 |
 | `__init__.py` | 公共 API |
 
 ## 3. 公共接口
@@ -71,7 +73,7 @@ annc-partition inputs/a.pb --merge --merge-model inputs/b.pb \
 
 ### 3.2 字段参考与自动规划
 
-以下八项全部必填，不自动选择策略；缺失、额外字段和重复 JSON 键均拒绝。
+单调用形式以下八项全部必填，不自动选择策略；缺失、额外字段和重复 JSON 键均拒绝。
 
 | 字段 | 语义 |
 |---|---|
@@ -84,7 +86,8 @@ annc-partition inputs/a.pb --merge --merge-model inputs/b.pb \
 | `allow_unknown_signatures` | 布尔值；连接张量 dtype、rank 或维度未知时是否允许继续，不是公开 SignatureDef 的开关 |
 | `colocation_policy` | `reject` 或 `drop_deleted`；后者允许移除指向已删除节点的 `loc:@`，逐项审计 |
 
-配置仅包含上述八项，其他字段拒绝。每侧必须严格只有一个 MetaGraph。
+单调用形式仅包含上述八项。多副本形式用 `calls` 替代 `primary_call`，并显式提供
+`variable_policy` 和 `external_resources`，见[多调用直接连接](#多调用直接连接)。每侧必须严格只有一个 MetaGraph。
 输入及输出 PB 的实际 SHA256 由工具自动计算并记录。
 
 自动规划根据用户指定的调用/输入/返回角色及模型内的命名字段证据连接，不以算子类型名称判断是否支持。
@@ -137,6 +140,28 @@ Tensor 引用保留端口并执行已知 dtype/shape 校验。
 
 不合并 checkpoint、不自动共享变量、不内联远端表，也不推断资源句柄的等价性。
 
+### 多调用直接连接
+
+把单调用示例的 `primary_call` 换成下面三个字段，其余字段继续必填，所有调用使用相同的 secondary 接口。
+
+```json
+{
+  "calls": [{"primary_call": "caller/first", "namespace": "g0"},
+            {"primary_call": "caller/second", "namespace": "g1"}],
+  "variable_policy": "auto",
+  "external_resources": "reject"
+}
+```
+
+- 调用节点不能重复；命名空间唯一、互不嵌套，`annc_shared_g` 保留给共享节点。
+- `variable_policy` 为 `auto`、`share` 或 `isolate`。有参数时须显式选择共享或隔离。
+  `share` 共享参数和 Saver、初始化等生命周期依赖；G 提供资源时须保留唯一加载入口。
+  `isolate` 改写命名资源身份；有参数时静态模式须采用 `graph_only`。
+- `external_resources` 默认为显式填 `reject`；`preserve` 仅在 `graph_only` 可保留无法分析的外部操作。
+- 每套 G 独立重写数据边、控制边、控制流帧、函数引用和临时资源；未知集合或函数状态按支持边界拒绝或按契约舍弃。
+- 直接连接不新增执行门控，不保留未使用参数的求值依赖。与输入无关的 G 计算也可能在相应 C 参数未求值时执行。
+  有状态写入的顺序、请求互斥及运行时调用协议仍须验证；报告记录每组绑定、命名和共享节点。
+
 ### 3.4 与切分规则的身份绑定
 
 启用 `--merge --config partition.json` 后，一条命令即可合并、绑定并切分，无需预生成或复制哈希。
@@ -160,7 +185,7 @@ Python API `merge_models()` 仅生成合并模型。需要绑定配置时，显�
 - 输入 PB 和资源只读；新目录不存在才发布；部分输出失败清理 staging。
 - 输出目录不得包含或位于任一输入模型目录内，也不得与切分输出目录嵌套。
 - 保留输入模型的节点顺序；序列化确定；报告包含来源哈希、选择标签、完整契约、端口观测和改写消费者数。
-- 节点重名拒绝，不自动重命名。用户须在导出阶段命名空间隔离，并同步修复元信息。
+- 单调用形式节点重名拒绝；`calls` 形式按显式命名空间隔离 secondary 副本及已知引用，仍拒绝最终重名。
 - 函数库合并：同名同内容去重，同名不同内容拒绝。函数体不切开，边界必须在顶层。
 - 使用两侧嵌入 OpDef 和运行环境注册表观察类型；无法观察时不造值。
 - 保留已有强连通分量内的循环；拒绝改接形成跨原分量的新环或新自环。不证明循环执行等价。
@@ -181,6 +206,7 @@ Python API `merge_models()` 仅生成合并模型。需要绑定配置时，显�
 
 `tests/test_merge.py` 覆盖确定性、多端口、控制边、冲突、资源和元信息；多 MetaGraph 读取拒绝复用 `tests/test_reader.py`。
 `tests/test_merge_e2e.py` 黑盒验证 CLI 完整合并再切分、输入不可变及失败产物处理；设置
+`tests/test_merge_expansion*.py` 覆盖多调用、共享参数、分支、TensorArray 和初始化入口。
 `ANNC_PARTITION_TEST_MERGE_NUMERIC=1` 后执行可运行合成图的数值检查，不推广到用户自定义算子图。
 回归还覆盖集合导入后的 Operation/Tensor 类别、非零端口、引用类型边界、操作签名、非法签名引用和 CLI 错误码；
 上述开关也启用 TensorFlow 导出、合并后加载及初始化/训练签名保留的验证。
@@ -200,7 +226,7 @@ python tests/tools/coverage_report.py
 | 迭代 | 待扩展能力及当前边界 | 所需额外信息 |
 |---|---|---|
 | I1 | 其他接口编码及多返回；当前不限制算子名称，但要求支持的命名字段与数量证据，且 caller 为单输出 | 其他切分工具的接口清单、字段属性编码、稳定字段 ID、输入输出对应关系和公开样例；多返回需要逐返回语义，不能猜测端口对应 |
-| I2 | 安全命名空间及两侧元信息组合；当前保留节点重名即报错，其他元信息选择单一 owner | 节点和函数重命名规则、Saver/资产/集合的引用编码，尤其是不透明集合的解析规范及冲突处理要求 |
+| I2 | 两侧元信息组合及更多引用编码；多副本已支持已知引用的命名隔离，其他元信息仍选择单一 owner | Saver/资产/集合的引用编码，尤其是不透明集合的解析规范及冲突处理要求 |
 | I3 | 多源权重恢复和重新导出；当前仅复制单一 owner 的资源或选择 graph_only | 完整 checkpoint/assets、变量来源 ID、更新/共享语义、恢复代码和目标 TF 版本 |
 | I4 | 编解码、合批及控制依赖适配；当前仅直接张量连接，无法重接的控制依赖拒绝 | 边界算子源码或 ABI、序列化协议、batch 与请求顺序、稀疏/Ragged 表示，以及控制依赖涉及的副作用和执行顺序 |
 | I5 | TF2 对象图、函数体边界及复杂签名；当前不处理非空对象图、函数体内边界和非 dense TensorInfo | 原导出代码、ConcreteFunction/captures、对象图与函数签名，以及稀疏/复合接口的组成张量和重新导出方式 |

@@ -91,9 +91,10 @@ def _field_plan(call, entry, by, catalog):
     return fields, gn, extras, evidence
 
 
-def plan_boundary(config, models, catalog):
+def plan_boundary(config, models, catalog, *, by=None):
     """Return generated bindings/deletions; never mutate the source graphs."""
-    by = {a: {n.name: n for n in m.graph_def.node} for a, m in models.items()}
+    if by is None:
+        by = {a: {n.name: n for n in m.graph_def.node} for a, m in models.items()}
     call = by["primary"].get(config["primary_call"])
     entry = by["secondary"].get(config["secondary_inputs"])
     if call is None:
