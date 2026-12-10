@@ -4,7 +4,7 @@
 #include "fusion_meta.h"
 
 #include <gtest/gtest.h>
-
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -72,7 +72,8 @@ class FusionMetaJsonTest : public ::testing::Test {
  protected:
   void SetUp() override {
     path_ = std::filesystem::temp_directory_path() /
-            "annc_converter_v2_fusion_meta_test.json";
+            ("annc_converter_v2_fusion_meta_test_" +
+             std::to_string(static_cast<long long>(::getpid())) + ".json");
     std::filesystem::remove(path_);
   }
   void TearDown() override { std::filesystem::remove(path_); }
