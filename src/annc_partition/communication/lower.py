@@ -34,10 +34,9 @@ from annc_partition.partition.partition import CutCandidate, ValidatedPlan
 from annc_partition.partition.spec import spec_sha256
 from annc_partition.reader.graph import GraphView
 from annc_partition.reader.reader import SavedModelFile
+from annc_partition.reader.tensors import PLACEHOLDER_OPS
 
 logger = logging.getLogger(__name__)
-
-_PLACEHOLDER_OPS = frozenset({"Placeholder", "PlaceholderWithDefault"})
 
 
 def plan_contracts(validated: ValidatedPlan, custom_ops: Any) -> Any:
@@ -227,7 +226,7 @@ def _shape_from_tensor_info(info: Any) -> tuple[int | None, ...] | None:
 def _check_interface_placeholders(view: GraphView, interface: ModelInterfaceSpec) -> None:
     for item in interface.inputs:
         node = view.node(parse_tensor(item.tensor)[0])
-        if node is None or node.op not in _PLACEHOLDER_OPS:
+        if node is None or node.op not in PLACEHOLDER_OPS:
             op = node.op if node is not None else "<missing>"
             raise CommunicationContractError(
                 f"interface input {item.name!r} points at {item.tensor!r} "

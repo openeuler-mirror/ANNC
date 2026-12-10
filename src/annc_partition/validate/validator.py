@@ -394,7 +394,14 @@ class PartitionValidator:
                     f"{edge.tensor!r}{hint}"
                 )
             if code is not None:
-                self._entry(entries, "error", code, edge.source, message)
+                # A dtype fault is located by its tensor, a crossing by its producer.
+                self._entry(
+                    entries,
+                    "error",
+                    code,
+                    edge.tensor if code.startswith("boundary_dtype") else edge.source,
+                    message,
+                )
             elif edge.evidence == "unknown" and not edge.control:
                 self._entry(
                     entries,
@@ -418,6 +425,7 @@ class PartitionValidator:
         states the same fact from the other end of the edge.
         """
         defs = node_defs(graph_def)
+        slots: dict[str, list[int | None]] = {}
         for edge in candidate.boundary_edges:
             if edge.control:
                 continue
@@ -435,14 +443,19 @@ class PartitionValidator:
                     "boundary dtype must be known",
                 )
                 continue
-            demanded = _consumer_input(defs.get(edge.target), edge)
-            if demanded is not None and demanded[1] != edge.dtype:
-                index, expected = demanded
+            consumer = defs.get(edge.target)
+            # Each consumer's slots are mapped once, however many edges end there.
+            if edge.target not in slots:
+                slots[edge.target] = _data_slots(consumer)
+            positions = slots[edge.target]
+            index = positions[edge.index] if edge.index < len(positions) else None
+            expected = None if index is None else _consumer_input_dtype(consumer, index)
+            if expected is not None and expected != edge.dtype:
                 self._entry(
                     entries,
                     "error",
                     "boundary_dtype_conflict",
-                    edge.source,
+                    edge.tensor,
                     f"consumer {edge.target!r} expects {expected} at input "
                     f"{index}, but producer {edge.source!r} exposes {edge.dtype} "
                     f"for boundary tensor {edge.tensor!r}",
@@ -453,8 +466,9 @@ def _contract_fault(
 ) -> tuple[str, str] | None:
     """Why a boundary edge of a described custom op cannot cross, or ``None``.
 
-    Only a data edge that carries a declared output is evidence, and what it
-    carries has to be what the consumer asks for.
+    Only a data edge that carries a declared output is evidence: the candidate
+    has to state the dtype the contract declares, and the consumer has to ask
+    for it.
     """
     if edge.control:
         return (
@@ -471,6 +485,14 @@ def _contract_fault(
             f"its contract declares {len(source.output_dtypes)} output(s), so "
             f"port {port} has no dtype",
         )
+    declared = source.output_dtypes[port]
+    if edge.dtype != declared:
+        # The candidate states another dtype than the contract, or none.
+        return (
+            "boundary_dtype_unknown" if edge.dtype is None else "boundary_dtype_conflict",
+            f"custom op {source.op!r} declares {declared} for boundary tensor "
+            f"{edge.tensor!r}, but the boundary edge states {edge.dtype}",
+        )
     if consumer is None:
         return None
     demanded = _consumer_input(consumer, edge)
@@ -485,6 +507,18 @@ def _contract_fault(
     return None
 
 
+def _data_slots(consumer: Any) -> list[int | None]:
+    """Data input index of each NodeDef slot of ``consumer``; ``None`` for a control input."""
+    positions, index = [], 0
+    for ref in consumer.input if consumer is not None else ():
+        if ref.startswith("^"):
+            positions.append(None)
+        else:
+            positions.append(index)
+            index += 1
+    return positions
+
+
 def _consumer_input(consumer: Any, edge: Any) -> tuple[int, str] | None:
     """(data input index, dtype) a registered consumer demands for ``edge``.
 
@@ -492,13 +526,9 @@ def _consumer_input(consumer: Any, edge: Any) -> tuple[int, str] | None:
     input. OpDef input positions count data inputs only; a control input
     holds a NodeDef slot without typing an argument.
     """
-    if consumer is None:
-        return None
-    inputs = list(consumer.input)
-    if edge.index >= len(inputs) or inputs[edge.index].startswith("^"):
-        return None
-    index = sum(1 for ref in inputs[: edge.index] if not ref.startswith("^"))
-    expected = _consumer_input_dtype(consumer, index)
+    positions = _data_slots(consumer)
+    index = positions[edge.index] if edge.index < len(positions) else None
+    expected = None if index is None else _consumer_input_dtype(consumer, index)
     return None if expected is None else (index, expected)
 
 

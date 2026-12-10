@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-09
+updated: 2026-12-10
 tags: [module, reader]
 related:
   - README.md
@@ -60,7 +60,8 @@ MetaGraph 选择规则：单 MetaGraph 直接选中；多 MetaGraph 必须提供
 - `signature_live_nodes()` 与 `tensor_live_nodes()` 分别从签名与显式张量回溯活性闭包。
 - `OpClassifier` 把算子分为计算、控制流、资源、save/restore、自定义与基础设施类别。
 - `GraphView.from_graph_def(graph_def, custom_ops=...)`：算子类别为 `custom` 且在 `CustomOpCatalog` 中时，契约里的输出 dtype 写入 `GraphNode.output_dtypes`，`GraphNode.described` 置为真。节点自带 `OutputTypes`（类型列表或单个类型）时以节点为准，矛盾时抛 `PartitionSpecError`；契约不提供 shape。契约写 `io.output_types_attr` 时从节点该属性读取：单个类型对应唯一的输出，类型列表按端口一一对应。
-- 输出 dtype 由 `observed_dtype(node, node_def, port)` 统一解析：节点自带 `OutputTypes` 或自定义算子契约 → 已注册算子按 OpDef 的 `output_arg`（固定类型、类型属性及其默认值、`number_attr`/`type_list_attr`，按端口）→ unknown。不按属性名猜测，`T`、`dtype` 等属性类型操作数与类型结果一样常见。定宽属性缺失时宽度未知，末位输出参数的类型仍按规则解析；类型属性缺失，或算子未注册且没有证据时保持 unknown。
+- 输出 dtype 由 `observed_dtype(node, node_def, port)` 统一解析：节点自带 `OutputTypes` 或自定义算子契约 → 已注册算子按 OpDef 的 `output_arg`（固定类型、类型属性及其默认值、`number_attr`/`type_list_attr`，按端口）→ unknown，引用型输出记为 TensorFlow 的 `<dtype>_ref`。不按属性名猜测，`T`、`dtype` 等属性类型操作数与类型结果一样常见。定宽属性优先读节点，缺失时取 OpDef 默认值，`output_arity()` 用同一条规则给出端口数；两者都没有时宽度未知，末位输出参数的类型仍按规则解析。类型属性缺失，或算子未注册且没有证据时保持 unknown。
+- 输出 shape 取节点的 `_output_shapes`；缺失时只有占位符（`Placeholder`、`PlaceholderWithDefault`）的 0 号输出读其 `shape` 属性，其他算子的 `shape` 属性描述输入或变量，不作输出形状。
 
 ### 3.3 显式接口
 
@@ -100,7 +101,7 @@ MetaGraph 选择规则：单 MetaGraph 直接选中；多 MetaGraph 必须提供
 | `tests/test_interface_e2e.py` | 零签名模型的端到端接口绑定。 |
 | `tests/test_custom_ops.py` | 契约填充 `output_dtypes`、`io.output_types_attr` 逐节点取类型及其报错、节点属性优先与矛盾报错、显式接口绑定有契约的输出。 |
 | `tests/test_partition.py`、`tests/test_prune.py` | GraphView、活性闭包与共享基础设施的消费行为。 |
-| `tests/test_dtype_resolution.py` | 输出 dtype 的解析顺序：OpDef 的固定类型、类型属性与默认值、`number_attr`/`type_list_attr` 与非零端口；判不出保持 unknown。 |
+| `tests/test_dtype_resolution.py` | 输出 dtype 的解析顺序：OpDef 的固定类型、类型属性与默认值、`number_attr`/`type_list_attr` 与非零端口；判不出保持 unknown；引用型输出、按 OpDef 默认宽度判定端口是否存在、非占位符的 `shape` 属性不作输出形状。 |
 
 ```bash
 python -m unittest tests.test_reader tests.test_inspect tests.test_interface tests.test_interface_e2e tests.test_custom_ops tests.test_dtype_resolution -v

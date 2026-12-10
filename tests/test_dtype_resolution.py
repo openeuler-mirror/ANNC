@@ -10,6 +10,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+from annc_partition.common.errors import CommunicationCapabilityError, PartitionResolveError
 from annc_partition.communication import CommunicationInserter, CommunicationPlanner
 from annc_partition.output import write_partitioned_model
 from annc_partition.partition import (
@@ -19,7 +20,7 @@ from annc_partition.partition import (
     TargetSpec,
     ValidatedPlan,
 )
-from annc_partition.reader import GraphView, SavedModelReader
+from annc_partition.reader import GraphView, SavedModelReader, interface_from_fetches
 from annc_partition.reader.tensors import node_defs, observed_dtype
 from annc_partition.validate import PartitionValidator
 
@@ -32,9 +33,9 @@ except ImportError:
 
 if HAS_TF:
     try:
-        from tests.helpers import build_model, write_inference_model
+        from tests.helpers import build_model, write_inference_model, write_model
     except ImportError:  # discovered as top-level modules
-        from helpers import build_model, write_inference_model
+        from helpers import build_model, write_inference_model, write_model
     from tensorflow.core.protobuf import saved_model_pb2
 
 #: (op, attrs, port, dtype): what the OpDef determines. An attribute named
@@ -45,6 +46,8 @@ OPDEF_OUTPUTS = [
     ("Equal", {"T": 1}, 0, "bool"),
     ("LogicalNot", {}, 0, "bool"),
     ("VarHandleOp", {"dtype": 1}, 0, "resource"),
+    # A reference output keeps the reference type TensorFlow gives it.
+    ("FIFOQueue", {"component_types": [1]}, 0, "string_ref"),
     # The result type lives in an attribute of the operator's own ...
     ("Cast", {"SrcT": 1, "DstT": 3}, 0, "int32"),
     ("Shape", {"T": 1, "out_type": 9}, 0, "int64"),
@@ -61,12 +64,16 @@ OPDEF_OUTPUTS = [
     # The attribute sizing an output may be absent: its type needs no width.
     ("Split", {"T": 1}, 0, "float32"),
     ("Split", {"T": 9}, 3, "int64"),
+    # A sizing attribute the node omits takes its OpDef default, which may
+    # leave an argument without outputs.
+    ("ParseSequenceExample", {"Ncontext_dense": 1, "Tcontext_dense": [1]}, 0, "float32"),
+    ("ParseSequenceExampleV2", {"Nfeature_list_dense": 1, "feature_list_dense_types": [1]}, 0, "float32"),
 ]
 
-#: (op, attrs, port): nothing determines these. TensorFlow refuses the first
-#: three nodes and the last one for a missing attribute, and the other two
-#: name a port the operator does not have. An attribute-name lookup answered
-#: the first two rows with the operand type.
+#: (op, attrs, port): nothing determines these. TensorFlow refuses a node that
+#: lacks a required attribute, and the others name a port the operator does not
+#: have. An attribute-name lookup answered the first two rows with the operand
+#: type, and a rule that ignored OpDef defaults typed the last.
 UNDETERMINED_OUTPUTS = [
     ("GatherV2", {"T": 1}, 0),
     ("Cast", {"SrcT": 1}, 0),
@@ -75,6 +82,7 @@ UNDETERMINED_OUTPUTS = [
     ("PartitionedCall", {"Tin": [1], "Tout": [1], "f": "fn"}, 1),
     ("PartitionedCall", {"Tin": [1], "f": "fn"}, 0),
     ("CudnnRNNParamsToCanonical", {"T": 1}, 0),
+    ("ParseSequenceExample", {"Ncontext_dense": 1, "Tcontext_dense": [1]}, 9),
 ]
 
 #: (attrs, port, dtype) of ``ToyKernel``, an op TensorFlow does not register.
@@ -211,6 +219,11 @@ class BoundaryDtypeTests(unittest.TestCase):
         view = GraphView.from_graph_def(model.graph_def)
         return {entry.code for entry in PartitionValidator().validate(candidate, view, model.graph_def).errors}
 
+    def _plan(self, model, candidate, report):
+        self.assertEqual(report.errors, ())
+        return ValidatedPlan(candidate=candidate, report=report, graph_sha256=model.sha256,
+                             tags=model.tags, model=model)
+
     def test_both_stages_agree_with_the_opdef(self):
         for op, attrs, operand, port, dtype, inputs in BOUNDARY_PRODUCERS:
             with self.subTest(op=op, port=port):
@@ -229,14 +242,61 @@ class BoundaryDtypeTests(unittest.TestCase):
                     [(dtype, (2,), "observed")],
                 )
                 region, = CommunicationPlanner().plan(
-                    model,
-                    ValidatedPlan(candidate=candidate, report=report, graph_sha256=model.sha256,
-                                  tags=model.tags, model=model),
+                    model, self._plan(model, candidate, report)
                 ).regions
                 self.assertEqual(
                     [(item.tensor, item.dtype, item.shape) for item in region.inputs],
                     [(f"cpu/op:{port}", dtype, (2,))],
                 )
+
+    def test_opdef_default_sizes_decide_which_ports_exist(self):
+        # A sizing attribute the node omits takes its OpDef default. A port
+        # beyond what the defaults leave does not exist, whatever the type of
+        # a last repeated output, and a legal port after empty arguments binds.
+        model = SavedModelReader().read(write_model(self.directory, [
+            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 7}},
+            {"name": "parse", "op": "ParseSequenceExample", "inputs": ["input"] * 3,
+             "attrs": {"Ncontext_sparse": 0, "context_sparse_types": [], "Ncontext_dense": 1,
+                       "Tcontext_dense": [1], "Nfeature_list_sparse": 0,
+                       "feature_list_sparse_types": [], "feature_list_dense_types": []}},
+            {"name": "parsed", "op": "ParseSequenceExampleV2", "inputs": ["input"] * 3,
+             "attrs": {"Nfeature_list_dense": 1, "feature_list_dense_types": [1]}},
+        ], name="defaults.pb"))
+        for tensor in ("y=parse:0", "good=parsed:0"):
+            self.assertEqual(interface_from_fetches(model, (tensor,)).outputs[0].dtype, "float32")
+        with self.assertRaisesRegex(PartitionResolveError, "requests port 9"):
+            interface_from_fetches(model, ("bad=parse:9",))
+
+    def test_a_reference_handle_is_never_transferred(self):
+        # A queue handle is a reference to a string, not a string: read as one
+        # it crossed the boundary and wrote a callee TensorFlow cannot import.
+        model, candidate, report = self._design([
+            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 3}},
+            {"name": "cpu/queue", "op": "FIFOQueue", "attrs": {"component_types": [3]}},
+            {"name": "gpu/size", "op": "QueueSize", "inputs": ["cpu/queue"]},
+            {"name": "gpu/out", "op": "AddV2", "inputs": ["gpu/size", "input"], "attrs": {"T": 3}},
+        ])
+        handle, = (edge for edge in candidate.boundary_edges if edge.source == "cpu/queue")
+        self.assertEqual((handle.dtype, handle.evidence), ("string_ref", "observed"))
+        with self.assertRaisesRegex(CommunicationCapabilityError, "transfers dtype 'string_ref'"):
+            CommunicationInserter().insert(model, self._plan(model, candidate, report))
+
+    def test_a_shape_attribute_of_another_operator_is_not_an_output_shape(self):
+        # collective_ops.all_gather records shape=[0] on CollectiveGather; the
+        # output is shaped like the input, so the attribute states no evidence.
+        model, candidate, report = self._design([
+            {"name": "x", "op": "Placeholder", "attrs": {"dtype": 1, "shape": [2, 3]}},
+            {"name": "cpu/gather", "op": "CollectiveGather", "inputs": ["x"],
+             "attrs": {"T": 1, "group_size": 1, "group_key": 1, "instance_key": 1, "shape": [0]}},
+            {"name": "gpu/post", "op": "Identity", "inputs": ["cpu/gather"], "attrs": {"T": 1}},
+        ])
+        edge, = candidate.boundary_edges
+        self.assertEqual((edge.dtype, edge.shape), ("float32", None))
+        self.assertEqual(
+            (candidate.metrics.known_boundary_bytes, candidate.metrics.unknown_shape_count), (0, 1)
+        )
+        region, = CommunicationPlanner().plan(model, self._plan(model, candidate, report)).regions
+        self.assertIsNone(region.inputs[0].shape)
 
     def test_comparison_result_crosses_as_bool(self):
         import tensorflow as tf
@@ -249,8 +309,7 @@ class BoundaryDtypeTests(unittest.TestCase):
             {edge.tensor: (edge.dtype, edge.shape) for edge in candidate.boundary_edges},
             {"cpu/eq": ("bool", None), "a": ("float32", (2, 3)), "b": ("float32", (2, 3))},
         )
-        plan = ValidatedPlan(candidate=candidate, report=report, graph_sha256=model.sha256,
-                             tags=model.tags, model=model)
+        plan = self._plan(model, candidate, report)
         connected = CommunicationInserter().insert(model, plan)
         call, = connected.plan.calls
         self.assertEqual(

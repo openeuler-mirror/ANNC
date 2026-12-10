@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from annc_partition.cli import Cli
@@ -409,6 +410,32 @@ class DescribedCustomOpTests(unittest.TestCase):
             },
         )
         self.assertEqual([item.code for item in report.info], [])
+
+    def test_independent_validation_checks_the_edge_dtype_against_the_contract(self):
+        # A candidate changed after resolution must not pass on the contract's
+        # say-so: its edge has to state the dtype the contract declares.
+        path = write_inference_model(self.directory, GRAPH[:1] + [
+            _node("cpu/decode", "ToyDecodeSparse", ["input"]),
+            _node("gpu/sink", "ToyUnknown", ["cpu/decode"]),
+        ], name="stated.pb")
+        model = SavedModelReader().read(path)
+        config = _spec(self.directory / "stated.json", model.sha256, gpu_unit="gpu/sink")
+        for stated, code in ((None, "boundary_dtype_unknown"), ("int32", "boundary_dtype_conflict")):
+            with self.subTest(stated=stated):
+                plan = self.partitioner.plan(
+                    model, config_path=config, prune_dead=True, custom_ops=self.catalog
+                )
+                edges = tuple(replace(edge, dtype=stated) for edge in plan.candidate.boundary_edges)
+                resolved = replace(plan, candidate=replace(plan.candidate, boundary_edges=edges))
+                with self.assertRaises(errors.PartitionValidationError) as caught:
+                    self.partitioner.validate(model, resolved)
+                report = caught.exception.report
+                self.assertEqual(
+                    [(item.code, item.subject, item.message) for item in report.info + report.errors],
+                    [(code, "cpu/decode",
+                      "custom op 'ToyDecodeSparse' declares float32 for boundary "
+                      f"tensor 'cpu/decode', but the boundary edge states {stated}")],
+                )
 
     def test_only_declared_data_outputs_are_evidence(self):
         cases = (

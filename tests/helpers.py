@@ -10,7 +10,9 @@ from tensorflow.core.protobuf import saved_model_pb2
 #: Attributes the fixtures set with a TensorFlow ``DType`` enum.
 TYPE_ATTRS = (
     "T", "dtype", "out_type", "DstT", "Tout", "SrcT", "Tin", "Tparams",
-    "Tindices", "Tlen", "key_dtype", "value_dtype",
+    "Tindices", "Tlen", "key_dtype", "value_dtype", "component_types",
+    "context_sparse_types", "feature_list_sparse_types", "Tcontext_dense",
+    "feature_list_dense_types",
 )
 
 
@@ -61,7 +63,9 @@ def build_model(
                     shape = node.attr[key].list.shape.add()
                     for dim in shape_spec:
                         shape.dim.add().size = dim
-            elif key in ("num_split", "num", "N"):
+            elif key in ("num_split", "num", "N", "Ncontext_sparse", "Ncontext_dense",
+                         "Nfeature_list_sparse", "Nfeature_list_dense",
+                         "group_size", "group_key", "instance_key"):
                 node.attr[key].i = value
             elif key in ("transpose_a", "transpose_b", "adj_x", "adj_y"):
                 node.attr[key].b = bool(value)

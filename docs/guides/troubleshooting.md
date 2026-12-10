@@ -4,7 +4,7 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-09
+updated: 2026-12-10
 tags: [guide, troubleshooting]
 related:
   - getting-started.md
@@ -89,7 +89,7 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 | `boundary_edge_mismatch` | 重新生成候选；配置与模型版本需一致。 |
 | `resource_crossing` / `save_restore_crossing` | 把 resource 与 save/restore 结构保留在同一目标。 |
 | `custom_crossing` | 该算子没有契约：在模型同目录的 `customop/`（或 `--custom-ops PATH`）下为它添加一份契约并给出输出 dtype，或把自定义算子区域归入同一目标。有契约但跨界的是控制边、或端口超出契约声明的输出数时，把依赖它的节点归入同一目标，或补充契约的输出。 |
-| `boundary_dtype_conflict` | 边界张量的类型与消费端要求的输入类型不一致。生产者是有契约的自定义算子时，按消费端 OpDef 修正契约；生产者是其他算子时，模型在该输入处类型矛盾，或节点缺少 OpDef 要求的类型属性，核对模型导出。 |
+| `boundary_dtype_conflict` | 边界张量的类型与消费端要求的输入类型不一致。生产者是有契约的自定义算子时，按消费端 OpDef 修正契约；生产者是其他算子时，模型在该输入处类型矛盾，或节点缺少 OpDef 要求的类型属性，核对模型导出。消息指明边界边声明的类型与契约不一致时，是传入独立校验的候选或契约有误。 |
 | `boundary_dtype_unknown` | 生产者没有可确定的输出 dtype：未注册算子在 `customop/`（或 `--custom-ops PATH`）下补充契约；已注册算子的节点缺少 OpDef 要求的类型属性（如 `GatherV2` 的 `Tparams`）时核对模型；或调整边界位置。 |
 | `boundary_signature_unknown` | warning；确认未知 shape 是否影响部署契约。 |
 | `custom_op_described` | info；自定义算子的输出按契约跨边界，`-v` 可见。 |
@@ -100,7 +100,7 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 |---|---|
 | `target ... has no invocation region with both boundary inputs and observable outputs` | 检查非 host 区域是否同时产生可观测输出。 |
 | `consumes inputs but exposes no observable output` | 调整切分，使区域输出被 host 消费或成为公开输出。 |
-| `transfers dtype ... schema v1 supports` | 仅在边界传输受支持 dtype，或调整切分；契约里声明的 dtype 不受支持时同样拒绝。 |
+| `transfers dtype ... schema v1 supports` | 仅在边界传输受支持 dtype，或调整切分；契约里声明的 dtype 不受支持时同样拒绝。队列、Reader 等算子的句柄是引用类型（`<dtype>_ref`），不能跨边界，把句柄及其消费者归入同一目标。 |
 | `control edge ... crosses the communication boundary` | 把控制边两端归入同一目标。 |
 | `communication requires serving_default or exactly one SignatureDef` | 与配置阶段的接口规则一致，补签名或显式接口。 |
 | `refuses to write into an existing non-empty directory` | 换用空目录或先清理目标目录。 |

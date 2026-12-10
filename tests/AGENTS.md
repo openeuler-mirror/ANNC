@@ -79,10 +79,10 @@ python tests/tools/coverage_report.py --no-subprocess   # 快速，但 CLI 子�
 | `log` | 默认 WARNING、`-v` INFO、`-vv` DEBUG 的级别映射；`[annc]` 格式；多行与异常行前缀；`configure` 幂等、保留外部 handler、清除 NullHandler、不触碰 root；`emit_result` 写 stdout |
 | `config` / `errors` | 包内 `infrastructure.json` 默认值与排序去重、非法配置报错、`stable_json_bytes` 稳定序列化、`PartitionValidationError` 摘要截断 |
 | `spec` | schema v5 全部分支：未知字段、版本与 v1–v4 迁移提示、`model.interface` 严格解析/规范化/哈希、零签名显式接口与已有签名拒绝、SHA256、tags、`partition.targets` 目标与单元、目标 id 整串匹配与保留值（`shared`/`remote`/`model`）、直接构造校验、`partition.host`、旧 `partition.remote` 与声明式 `communication` 字段拒绝、`partition.unassigned` 目标 id、function 单元延后、origin、infrastructure 覆盖、重复项、文件不存在/读取失败/JSON 解析失败、稳定字节往返；自定义算子契约的版本与 `spec_kind`、`output_dtypes` 与 `output_types_attr` 二选一、dtype 名称规范化、重复算子、单文件与目录加载、空目录与读取失败、显式路径与同目录 `customop/` 的查找顺序 |
-| `reader` | 单/多 MetaGraph、tags 精确匹配、空 tags、字符串 tags 拒绝、无匹配/歧义、空图、缺失文件、读取失败、解码失败、SHA/大小/版本/签名/函数计数、`copy_*` 隔离；`reader/tensors.py` 的输出 dtype 解析（节点 `OutputTypes`/契约 → 已注册 OpDef → unknown，不按属性名猜测：固定类型、类型属性与默认值、`number_attr`/`type_list_attr`、非零端口、定宽属性缺失） |
+| `reader` | 单/多 MetaGraph、tags 精确匹配、空 tags、字符串 tags 拒绝、无匹配/歧义、空图、缺失文件、读取失败、解码失败、SHA/大小/版本/签名/函数计数、`copy_*` 隔离；`reader/tensors.py` 的输出 dtype 解析（节点 `OutputTypes`/契约 → 已注册 OpDef → unknown，不按属性名猜测：固定类型、类型属性与默认值、`number_attr`/`type_list_attr`、非零端口、定宽属性缺失与 OpDef 默认值、引用型输出、仅占位符读 `shape` 属性） |
 | `graph` | OpClassifier 五类分类（含未注册 custom）、GraphView 节点/边/控制边/端口、scope_index 祖先与前缀、colocation 组、控制流原子区域、共享基础设施闭包（变量、写、读、传递生产者、SaverDef/初始化 collection 根）、dtype/shape unknown、FunctionCatalog、自定义算子契约只填充未注册算子的输出 dtype、`io.output_types_attr` 逐节点读取（单个类型、类型列表、缺属性/不存类型报错）、同一算子不同节点各取各的类型、节点 `OutputTypes` 优先与矛盾报错 |
 | `partition` | 身份与 tags 校验、N 目标 node/scope 展开、多子图归入同一目标、未知/空作用域、特异性消解与同特异性冲突、`unassigned` 取目标 id 或 reject、仅基础设施单元拒绝、控制流扩展记录、边界重算（数据/控制、dtype/shape、端口、未知 dtype；dtype 与 shape 均与通信阶段同源）、指标、空侧、至少两个部署目标、显式与自动 scope、公开输入 host 约束、同设备部署目标合并、`resolve()/validate()` 分层、`plan()` 只生成不校验、`design()` 组合独立校验、`evaluate()` 失败与成功、`resolve()`/`evaluate()` 对自定义算子契约的透传 |
-| `validator` | 每个诊断码至少一例：`overlap`、`coverage`、`unknown_side`、`empty_side`、`shared_infrastructure_mismatch`、`shared_infrastructure_input`、`unresolved_input`、`control_flow_cut`、`colocation_cut`、`quotient_cycle`（host→device→host 合法链与真实区域环拒绝）、`boundary_edge_mismatch`、`control_flow_crossing`、`resource_crossing`、`save_restore_crossing`、`custom_crossing`（无契约、控制边跨界或端口超出契约声明的输出数）、`boundary_dtype_conflict`（契约类型或已注册算子的输出类型与消费端 OpDef 要求的输入类型不一致；控制输入不占数据输入位置，消费端未注册、类型无法确定或槽位未经图确认时不判定）、`boundary_dtype_unknown`、`boundary_signature_unknown`（warning）、info `custom_op_described`（数据边、端口在契约范围内且类型一致）；报告排序、severity 分组、JSON/字节序列化 |
+| `validator` | 每个诊断码至少一例：`overlap`、`coverage`、`unknown_side`、`empty_side`、`shared_infrastructure_mismatch`、`shared_infrastructure_input`、`unresolved_input`、`control_flow_cut`、`colocation_cut`、`quotient_cycle`（host→device→host 合法链与真实区域环拒绝）、`boundary_edge_mismatch`、`control_flow_crossing`、`resource_crossing`、`save_restore_crossing`、`custom_crossing`（无契约、控制边跨界或端口超出契约声明的输出数）、`boundary_dtype_conflict`（契约类型或已注册算子的输出类型与消费端 OpDef 要求的输入类型不一致；控制输入不占数据输入位置，消费端未注册、类型无法确定或槽位未经图确认时不判定；独立校验入口拒绝未携带或违背契约 dtype 的候选边）、`boundary_dtype_unknown`、`boundary_signature_unknown`（warning）、info `custom_op_described`（数据边、端口在契约范围内且类型一致）；报告排序、severity 分组、JSON/字节序列化 |
 | `output` | 输出目录校验（等于输入目录、非目录、非空、空目录）、ConnectedPlan 双目标写出、AnncRemoteCall/callee 边界与共享基础设施、manifest `host`/`sides`/通信摘要、SignatureDef 与 Collection 删除记录、资源复制与 SHA、原子发布与失败清理、非法目标 id、确定性 protobuf 与 JSON 序列化；不再覆盖纯静态或纯远程输出 |
 | `viewer` / `tools/partition-viewer.html` | 完整节点/内部边/控制边/shared 与各目标归属、稳定 graph JSON 与 SHA；目录消歧、四件一致性校验、`partition-spec.json` v1–v5 接受与未知版本拒绝；环/自环布局、同侧连通分量不重叠、fit、内存 side 调整重算；按目标动态区域与图例、host 置首与目标 id 排序、跨目标切分边、共享置底、折叠后跨区域聚合边；大图默认区域展开与主组件展开、scope 前缀树/剪枝/标签、常量组聚合与 Top op 排除常量、override 优先级、自动下钻预算、聚合边样式、搜索展开上限、多层嵌套 bounds、宽 rank 换行/高瘦平衡；固定 HTML 无模型数据 |
 | `inspect` / `communication` | 报告字段、设备/算子/custom op、全部告警分支、`format_text` 文本渲染、`ModelReadError` 转 `InspectError`；通信：默认签名与唯一签名解析、无签名/多非默认签名拒绝、调用区域划分与 host→device→host 合法链、多输入多输出、非零端口、未知秩/动态维度、schema v2 计划稳定序列化、caller/callee 重写、签名重建、独立复核、部署配置与线协议转换 |
@@ -152,9 +152,9 @@ diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
 - 测试运行期不得访问网络；`coverage`/`diff-cover` 通过 dev extra 预装。CI 缓存 venv，但覆盖率数据必须每次重跑，不复用旧数据。
 - 所有 subprocess 测试设置 timeout；禁止用 sleep 等待；skip 必须带原因；不复用跨用例的可变全局状态。
 
-## 现状基线（2026-12-09，tests/tools/coverage_report.py）
+## 现状基线（2026-12-10，tests/tools/coverage_report.py）
 
-407 个测试；全量子进程口径整体行覆盖率 88.8%（4702/5296 可执行行），显式接口模块、前置合并、自定义算子契约与边界 dtype 解析纳入覆盖统计。全量用例在提供完整 libstdc++ 的 node 环境下执行通过；instrumentation 注入的 `LD_LIBRARY_PATH` 可能遮蔽系统 libstdc++，导致 `GLIBCXX` 版本缺失时需显式清理该变量，或先用 `--no-subprocess` 定位业务缺口。默认跳过 3 个用例：gRPC loopback（`ANNC_PARTITION_TEST_REMOTE=1` 开启）和两项 DLRM 回归（`ANNC_PARTITION_TEST_DLRM` 指定模型，`ANNC_PARTITION_OP_LIBRARY` 可选指定算子库以加载 caller）；合并功能的数值加载用例同样默认跳过（`ANNC_PARTITION_TEST_MERGE_NUMERIC=1` 开启）；未安装 Node.js 时查看器的 35 个 JavaScript 用例同样跳过。逐模块缺口：
+411 个测试；全量子进程口径整体行覆盖率 88.9%（4715/5302 可执行行），显式接口模块、前置合并、自定义算子契约与边界 dtype 解析纳入覆盖统计。全量用例在提供完整 libstdc++ 的 node 环境下执行通过；instrumentation 注入的 `LD_LIBRARY_PATH` 可能遮蔽系统 libstdc++，导致 `GLIBCXX` 版本缺失时需显式清理该变量，或先用 `--no-subprocess` 定位业务缺口。默认跳过 3 个用例：gRPC loopback（`ANNC_PARTITION_TEST_REMOTE=1` 开启）和两项 DLRM 回归（`ANNC_PARTITION_TEST_DLRM` 指定模型，`ANNC_PARTITION_OP_LIBRARY` 可选指定算子库以加载 caller）；合并功能的数值加载用例同样默认跳过（`ANNC_PARTITION_TEST_MERGE_NUMERIC=1` 开启）；未安装 Node.js 时查看器的 35 个 JavaScript 用例同样跳过。逐模块缺口：
 
 | 模块 | 行覆盖 | 优先补齐 |
 |---|---|---|
@@ -169,13 +169,13 @@ diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
 | `communication/proto/annc_remote_pb2.py` | 42.3% | 生成代码；由 wire 往返用例覆盖 |
 | `partition/prune.py` | 91.3% | 显式/签名剪枝分支 |
 | `validate/validator.py` / `partition/partition.py` / `reader/graph.py` / `reader/reader.py` | 93%+ | 保持 |
-| `reader/interface.py` | 93.9% | 显式接口图绑定与错误分支 |
-| `reader/tensors.py` | 90.9% | shape 归一化等错误分支 |
+| `reader/interface.py` | 96.5% | 显式接口图绑定与错误分支 |
+| `reader/tensors.py` | 92.6% | shape 归一化等错误分支 |
 | `communication/validate.py` | 85.9% | 接口三方核对与异常转报告 |
 | `spec/interface.py` | 97.1% | 规范化与直接构造错误分支 |
 | `spec/custom_ops.py` | 100.0% | 保持 |
 | `spec/loader.py` | 89.0% | 文件读取、标签与未分配策略错误分支 |
-| **TOTAL** | **88.8%**（4702/5296） | 优先补 callee/operator/transform |
+| **TOTAL** | **88.9%**（4715/5302） | 优先补 callee/operator/transform |
 
 ## 风险与对策
 
@@ -238,3 +238,4 @@ diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
 | 检视修复（PR !364）：契约类型与消费端 OpDef 输入类型核对（`boundary_dtype_conflict`），控制边跨界与越界端口在分区校验报出，计划携带契约供通信与写出复用，未知 dtype 枚举转为 `PartitionSpecError`，布尔版本号拒绝，单个类型的 `OutputTypes` 参与冲突检查；新增 5 个用例；基线更新为 389 测试 / 88.4% | 2026-12-08 | @zcode |
 | 边界 dtype 统一按 OpDef 解析：切分阶段复用 `reader/tensors.py` 的 `observed_dtype()` 与 `observed_shape()`，边界 dtype 与 shape 同通信计划一致，`boundary_dtype_conflict` 推广到全部边界边；新增 `tests/test_dtype_resolution.py`（8 个用例，期望值逐一对照 TensorFlow 自身推断），合成夹具改为 OpDef 真实属性；新增可执行行覆盖率 98.5%；基线更新为 407 测试 / 88.8% | 2026-12-09 | @zcode |
 | 检视修复（边界 dtype）：消费端类型属性是当前运行时不认识的枚举时，`_consumer_input_dtype()` 返回不判定而不是抛 `TypeError`，CLI 恢复为诊断而非 traceback；并入消费端无法判定的用例；基线更新为 407 测试 / 88.8%（4702/5296） | 2026-12-09 | @zcode |
+| 检视修复（边界 dtype，第二批）：输出宽度取节点属性或 OpDef 默认值，并与端口数解析共用为 `output_arity()`；引用型输出保留 `_ref`；`shape` 属性仅对占位符生效；消费端槽位按消费节点一次映射；候选边 dtype 与契约核对；dtype 类诊断的 `subject` 统一为边界张量。新增 4 个用例，SplitV 夹具改为可执行；基线更新为 411 测试 / 88.9%（4715/5302） | 2026-12-10 | @zcode |
