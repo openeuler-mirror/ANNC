@@ -33,7 +33,7 @@ ANNC_ONNX_USE_STABLEHLO=1 ANNC_EP_FUSION_BATCHED_MATMUL_ADD=1 \
 `annc-tf-pipeline` 默认编排 `annc-tf2atir`、`annc-opt`、`annc-asm`、`annc` 和 `annc-converter`，适合直接把 TensorFlow GraphDef 重写为包含 `ANNCFused` 自定义 Op 的 GraphDef。`annc-opt` 在 fusion pattern 创建 kernel func 时写入 `annc.execution_mode`：GEMM pattern 默认走 JIT，其他已注册 fusion 默认走 AOT。pipeline 只把 AOT func 编译进共享库，同时保留完整 fusion-only ATIR 供 JIT func 使用。传入 `--fusion-config` 时，`annc-opt` 优先按外部 JSON 匹配，再运行内置 pattern 作为 fallback。传入 `--dump-fusion-metadata` 时额外调用 `annc-fusion-metadata` 保存 JSON。
 
 v2 的 predictor 进程内改写形态见
-[addons/tensorflow/annc-converter-v2/README.md](../addons/tensorflow/annc-converter-v2/README.md)。
+[addons/tensorflow/annc-converter-v2/README.md](../../addons/tensorflow/annc-converter-v2/README.md)。
 
 ### V2 路线：annc-tf-pipeline-v2
 
@@ -109,7 +109,7 @@ annc-asm input.mlir --shape-legalize-to-stablehlo -o normalized.mlir
 
 工具本身前端无关（sink 只认残差载体）；`ANNC_V2_REWRITE_INPROC=1` 的
 部署形态见
-[addons/tensorflow/annc-converter-v2/README.md](../addons/tensorflow/annc-converter-v2/README.md)。
+[addons/tensorflow/annc-converter-v2/README.md](../../addons/tensorflow/annc-converter-v2/README.md)。
 
 ### `-atir-op-fusion-v2`（V2 融合）
 

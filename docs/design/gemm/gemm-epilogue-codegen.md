@@ -7,7 +7,7 @@
 | 发布日期 | 2026-11-02 |
 | 责任角色 | AArch64 GEMM 后端 / GEMM-ASM 集成维护者 |
 | 源码基线 | `e040f8c` |
-| 关联决策 | [ADR-018](../decisions/decisions.md#adr-018) |
+| 关联决策 | [ADR-018](../../decisions/decisions.md#adr-018) |
 
 本文记录当前 ANNC 与 GEMM-ASM 二进制包之间的集成契约。包版本、公开头文件、
 manifest、CMake 导入目标或 object/ABI 行为变化时，应同步更新本文。
