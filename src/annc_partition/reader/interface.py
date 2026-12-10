@@ -14,16 +14,16 @@ from annc_partition.common.errors import (
 from annc_partition.reader.graph import GraphView, OpCategory
 from annc_partition.reader.reader import SavedModelFile
 from annc_partition.reader.tensors import (
+    PLACEHOLDER_OPS,
     node_defs,
     observed_dtype,
     observed_shape,
+    output_arity,
     parse_tensor,
     shape_from_json,
     shape_to_json,
 )
 from annc_partition.spec.interface import ExplicitInterfaceSpec, ExplicitTensorSpec, normalise_tensor
-
-_PLACEHOLDER_OPS = frozenset({"Placeholder", "PlaceholderWithDefault"})
 
 
 @dataclass(frozen=True)
@@ -138,7 +138,7 @@ def interface_from_fetches(
         node = view.node(name)
         if node is None:
             raise PartitionResolveError(f"--fetch dependency references unknown node {name!r}")
-        if node.op in _PLACEHOLDER_OPS:
+        if node.op in PLACEHOLDER_OPS:
             inputs.append(_fetch_tensor(name, f"{name}:0", "--fetch input", view, defs))
         else:
             pending.extend(edge.source for edge in view.incoming(name))
@@ -158,7 +158,7 @@ def _fetch_tensor(
             f"{node_name!r}"
         )
     node_def = defs.get(node_name)
-    arity = _output_arity(node_def)
+    arity = output_arity(node_def)
     if arity is not None and port >= arity:
         raise PartitionResolveError(
             f"{label}.tensor {tensor!r} requests port {port}, but "
@@ -251,13 +251,13 @@ def _bind_tensor(
             f"{node_name!r}"
         )
     node_def = defs.get(node_name)
-    arity = _output_arity(node_def)
+    arity = output_arity(node_def)
     if arity is not None and port >= arity:
         raise PartitionResolveError(
             f"{label}.tensor {item.tensor!r} requests port {port}, but "
             f"{node.op!r} exposes {arity} output(s)"
         )
-    if require_placeholder and node.op not in _PLACEHOLDER_OPS:
+    if require_placeholder and node.op not in PLACEHOLDER_OPS:
         raise PartitionResolveError(
             f"{label}.tensor {item.tensor!r} is produced by {node.op!r}; "
             "public inputs must be placeholders"
@@ -312,31 +312,6 @@ def _format_shape(shape: tuple[int | None, ...] | None) -> str:
     return "[" + ", ".join(
         "?" if dim is None else str(dim) for dim in shape
     ) + "]"
-
-
-def _output_arity(node_def: Any) -> int | None:
-    if node_def is None:
-        return None
-    from tensorflow.python.framework import op_def_registry
-
-    op_def = op_def_registry.get(node_def.op)
-    if op_def is None:
-        return None
-    total = 0
-    for arg in op_def.output_arg:
-        if arg.number_attr:
-            attr = node_def.attr.get(arg.number_attr)
-            if attr is None:
-                return None
-            total += int(attr.i)
-        elif arg.type_list_attr:
-            attr = node_def.attr.get(arg.type_list_attr)
-            if attr is None:
-                return None
-            total += len(attr.list.type)
-        else:
-            total += 1
-    return total
 
 
 def _required_str(payload: dict[str, Any], key: str, where: str) -> str:

@@ -191,7 +191,8 @@ class ScopeCliTests(unittest.TestCase):
         self.path = Path(self.temp.name)
         self.model = write_inference_model(self.path, [
             {'name': 'input', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
-            {'name': 'features/lookup', 'op': 'GatherV2', 'inputs': ['input'], 'attrs': {'T': 1}},
+            {'name': 'features/lookup', 'op': 'GatherV2', 'inputs': ['input'],
+             'attrs': {'Tparams': 1, 'Tindices': 3}},
             {'name': 'layers/project', 'op': 'MatMul', 'inputs': ['features/lookup'], 'attrs': {'T': 1}}])
         self.hw = Path(__file__).resolve().parents[1] / 'config/hardware/hardware-spec.json'
 
@@ -208,9 +209,12 @@ class ScopeCliTests(unittest.TestCase):
         self.model = write_inference_model(self.path, [
             {'name': 'input', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
             {'name': 'a/x', 'op': 'MatMul', 'inputs': ['input'], 'attrs': {'T': 1}},
-            {'name': 'b/x', 'op': 'LookupTableFindV2', 'inputs': ['a/x'], 'attrs': {'T': 1}},
+            {'name': 'b/table', 'op': 'HashTableV2', 'attrs': {'key_dtype': 1, 'value_dtype': 1}},
+            {'name': 'b/x', 'op': 'LookupTableFindV2', 'inputs': ['b/table', 'a/x', 'a/x'],
+             'attrs': {'Tin': 1, 'Tout': 1}},
             {'name': 'c/x', 'op': 'MatMul', 'inputs': ['b/x'], 'attrs': {'T': 1}},
-            {'name': 'd/x', 'op': 'GatherV2', 'inputs': ['c/x'], 'attrs': {'T': 1}}], name='atomic.pb')
+            {'name': 'd/x', 'op': 'GatherV2', 'inputs': ['c/x'], 'attrs': {'Tparams': 1, 'Tindices': 3}}],
+            name='atomic.pb')
         raw = Path(self.model).read_bytes()
         first = self.path / 'first'
         for name, args, seed in (

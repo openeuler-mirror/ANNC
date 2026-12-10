@@ -7,6 +7,14 @@ from typing import Any
 
 from tensorflow.core.protobuf import saved_model_pb2
 
+#: Attributes the fixtures set with a TensorFlow ``DType`` enum.
+TYPE_ATTRS = (
+    "T", "dtype", "out_type", "DstT", "Tout", "SrcT", "Tin", "Tparams",
+    "Tindices", "Tlen", "key_dtype", "value_dtype", "component_types",
+    "context_sparse_types", "feature_list_sparse_types", "Tcontext_dense",
+    "feature_list_dense_types",
+)
+
 
 def build_model(
     nodes: list[dict[str, Any]],
@@ -40,7 +48,7 @@ def build_model(
         node.device = spec.get("device", "")
         node.input.extend(spec.get("inputs", ()))
         for key, value in spec.get("attrs", {}).items():
-            is_type = key in ("T", "dtype", "out_type", "DstT", "Tout")
+            is_type = key in TYPE_ATTRS
             if is_type and isinstance(value, (list, tuple)):
                 # A list-valued type attribute, as a custom op's contract may name.
                 node.attr[key].list.type.extend(value)
@@ -55,7 +63,9 @@ def build_model(
                     shape = node.attr[key].list.shape.add()
                     for dim in shape_spec:
                         shape.dim.add().size = dim
-            elif key in ("num_split", "num", "N"):
+            elif key in ("num_split", "num", "N", "Ncontext_sparse", "Ncontext_dense",
+                         "Nfeature_list_sparse", "Nfeature_list_dense",
+                         "group_size", "group_key", "instance_key"):
                 node.attr[key].i = value
             elif key in ("transpose_a", "transpose_b", "adj_x", "adj_y"):
                 node.attr[key].b = bool(value)

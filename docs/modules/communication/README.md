@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-07
+updated: 2026-12-10
 tags: [module, communication]
 related:
   - ../README.md
@@ -67,7 +67,7 @@ related:
 - 存在 `serving_default` 时选择该签名；否则唯一的 SignatureDef 被选中；零签名或多个非默认签名报 `CommunicationContractError`。
 - 零签名模型使用 `model.interface` 绑定的 `ResolvedInterface`，计划中 `interface.source=explicit`；有签名模型为 `source=signature`。
 - 签名输入必须是 `Placeholder` 或 `PlaceholderWithDefault`；输入输出按键排序，张量引用规范化为 `node:port`。
-- dtype/shape 优先取图属性，缺失时采用签名证据；未知秩与未知维保持 `null`。
+- dtype 与 shape 由 `reader/tensors.py` 的 `observed_dtype()`、`observed_shape()`（`_output_shapes`，占位符另读其 `shape` 属性）从节点自身证据或已注册 OpDef 确定，与切分阶段同源；图确定不了 dtype 时采用签名的 dtype 与 shape。未知秩与未知维保持 `null`。
 
 ### 3.4 区域与契约
 
@@ -75,7 +75,7 @@ related:
 - 区域输入来自 host→区域边与区域所需的公开输入；区域输出来自区域→host 边与区域产生的公开输出。
 - 同一源张量只传一次；非零端口与 fan-out 通过 `consumers` 保留。
 - 区域消费输入时必须产生可观测输出；空区域跳过。
-- 首版传输 dtype 集合为 `float32`、`int32`、`int64`、`bool`、`string`；控制边界、resource/variant 与未知 dtype 在计划阶段拒绝。
+- 首版传输 dtype 集合为 `float32`、`int32`、`int64`、`bool`、`string`；控制边界、resource/variant、引用类型（`<dtype>_ref`）与未知 dtype 在计划阶段拒绝。
 - 计划只绑定模型与 PartitionSpec 哈希；`FORBIDDEN_PLAN_KEYS` 覆盖 endpoint、凭证、超时与传输字段，出现即报错。
 
 ### 3.5 图重写

@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-07
+updated: 2026-12-09
 tags: [module, spec, configuration]
 related:
   - README.md
@@ -98,7 +98,7 @@ related:
 | `dtype` | TensorFlow dtype 名称；`resource`、`variant` 与 ref dtype 拒绝。 |
 | `shape` | 必填；`null` 为 unknown rank，数组为已知 rank，`null` 维为未知维，`[]` 为标量。 |
 
-输入生产节点必须是 `Placeholder` 或 `PlaceholderWithDefault`；输出 dtype 必须可从图属性观测并与声明一致；已知 rank 或维度与声明冲突时报错。输出张量来自原服务契约，工具不从终态节点或命名推断。
+输入生产节点必须是 `Placeholder` 或 `PlaceholderWithDefault`；输出 dtype 必须可由节点自身或其已注册的 OpDef 确定并与声明一致；已知 rank 或维度与声明冲突时报错。输出张量来自原服务契约，工具不从终态节点或命名推断。
 
 ### 3.4 `partition.targets`
 
