@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-11-30
+updated: 2026-12-11
 tags: [module, common]
 related:
   - README.md
@@ -15,11 +15,11 @@ related:
 
 ## 1. 职责与边界
 
-`common/` 提供跨阶段的共享基础：领域错误分类、确定性日志通道、包内默认配置与稳定 JSON 序列化。它不依赖任何上层模块，被所有阶段引用。
+`common/` 提供跨阶段的共享基础：领域错误分类、确定性日志通道、包内默认配置、稳定 JSON 序列化与图元数据过滤。它不依赖任何上层模块，被所有阶段引用。
 
 - 输入：各阶段抛出的错误、日志记录、`infrastructure.json`。
 - 输出：异常类型、`[annc]` 格式日志、stdout 结果行、规范化初始化 collection。
-- 边界：业务判定留在所属阶段；本模块只定义错误类型与输出通道。
+- 边界：业务判定留在所属阶段；本模块提供错误类型、输出通道与共享过滤策略。
 
 ## 2. 目录与关键文件
 
@@ -28,6 +28,7 @@ related:
 | `common/errors.py` | `PlannerError` 基类与各阶段错误；`stable_json_bytes()`。 |
 | `common/log.py` | `configure()`、`emit_result()`、控制台格式器与级别映射。 |
 | `common/config.py` | `default_init_collections()` 读取包内 `infrastructure.json`。 |
+| `common/graph_metadata.py` | collection 引用过滤、控制流上下文引用解析与张量引用辅助函数。 |
 | `common/infrastructure.json` | 默认初始化 collection 名单。 |
 | `common/__init__.py` | 包说明与导出边界。 |
 
@@ -59,6 +60,13 @@ related:
 - `default_init_collections()`：读取 `infrastructure.json` 的 `init_collections`，校验为非空字符串列表，排序去重后缓存返回。
 - `stable_json_bytes(payload)`：`json.dumps(indent=2, sort_keys=True)` 加尾换行，用于所有审计 JSON 的确定性序列化。
 
+### 3.4 图元数据过滤
+
+- `filter_collections(meta, present, *, check_placeholder_ports=False)`：原地过滤传入 MetaGraph 副本的 collection，返回排序后的已删除 collection 名称元组；调用方负责提供独立副本。
+- 默认只检查节点是否保留，供 communication 复用现有行为。显式启用 `check_placeholder_ports=True` 时，node_list 与控制流上下文中指向 `Placeholder`、`PlaceholderWithDefault` 非零端口的引用视为缺失；原始节点仍可引用非零端口。
+- `VALUE_COLLECTIONS` 中的变量、资源与初始化 collection 保持原样；一般 bytes 条目沿用节点名检查，opaque 值与无法解析的控制流上下文保留，数值与 any 列表保持原样。
+- `tensor_node()`、`tensor_port()` 与 `reference_present()` 处理张量引用；`control_flow_refs()` 递归提取控制流上下文、嵌套上下文与映射中的引用，忽略 `context_name` 和 `branch`。
+
 ## 4. 不变量与跨模块约束
 
 - 日志归属：`src/annc_partition` 内只使用 `getLogger(__name__)`；输出 handler、级别映射与格式集中在 `common/log.py`。
@@ -80,10 +88,12 @@ related:
 |---|---|
 | `tests/test_log.py` | 级别映射、格式、`configure()` 幂等、`emit_result()` 通道。 |
 | `tests/test_spec.py` | 默认 collection、稳定序列化、错误摘要。 |
+| `tests/test_graph_metadata.py` | 默认与严格端口策略、collection 保留与删除、嵌套控制流、opaque 值与解析失败。 |
 | `tests/test_cli.py` | 错误到退出码的映射、stdout/stderr 分流。 |
 
 ```bash
 python -m unittest tests.test_log tests.test_spec tests.test_cli -v
+python -m unittest tests.test_graph_metadata tests.test_communication tests.test_communication_contracts -v
 ```
 
 ## 7. 关联项
