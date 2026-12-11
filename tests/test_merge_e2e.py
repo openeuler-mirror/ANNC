@@ -70,7 +70,7 @@ class MergeCliTests(unittest.TestCase):
         output = self.root / "preview"
         result = self.run_cli(output, "-g", "scope", hardware=self.cpu_hardware)
         self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("requires CPU and GPU devices", result.stderr)
+        self.assertIn("unsupported_topology: require single CPU+GPU or CPU-entry A and CPU+GPU B", result.stderr)
         self.assertTrue((output / "merge-report.json").exists())
         self.assertFalse((self.root / "partitioned").exists())
         return output / "saved_model.pb"

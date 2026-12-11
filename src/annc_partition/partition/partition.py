@@ -477,7 +477,8 @@ class ScopeHeuristic:
         self.op_affinity = op_affinity
 
     def propose(
-        self, model: SavedModelFile, *, hardware: Any = None, custom_ops: Any = None
+        self, model: SavedModelFile, *, hardware: Any = None, custom_ops: Any = None,
+        interface: Any = None,
     ) -> PartitionSpec:
         hardware = _normalise_hardware(hardware) or self.hardware
         if self.scope is None:
@@ -489,7 +490,7 @@ class ScopeHeuristic:
             if not isinstance(policy, OpAffinity):
                 policy = OpAffinity.load(policy)
             return generate_scope_spec(
-                model, hardware, policy, custom_ops=custom_ops
+                model, hardware, policy, custom_ops=custom_ops, interface=interface
             )
         resolver = PartitionSpecResolver(
             model, hardware, custom_ops=custom_ops
@@ -652,7 +653,7 @@ class GraphPartitioner:
                 )
             elif isinstance(strategy, ScopeHeuristic):
                 spec = strategy.propose(
-                    pruned_model, hardware=hardware, custom_ops=custom_ops
+                    pruned_model, hardware=hardware, custom_ops=custom_ops, interface=interface
                 )
             else:
                 spec = strategy.propose(pruned_model)

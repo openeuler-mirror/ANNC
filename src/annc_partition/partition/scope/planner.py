@@ -18,7 +18,7 @@ from .coarsening import coarsen_units
 from .joint_cut import solve_joint_cut
 from .constraints import bind_shared_devices
 from .graph_algorithms import UnionGroups
-from .planning_types import PlacementPlan, PlannedPartition
+from .placement import PlacementPlan, PlannedPartition
 from .tensor_nets import build_tensor_nets
 from annc_partition.hardware import Hardware
 

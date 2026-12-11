@@ -215,7 +215,12 @@ class ScopeCliTests(unittest.TestCase):
                     {'id': 'cg', 'endpoint_device_ids': ['cpu0', 'gpu0'], 'directed': True},
                     {'id': 'gc', 'endpoint_device_ids': ['gpu0', 'cpu0'], 'directed': True}]},
         }))
-        self.two_machine_hw = Path(__file__).resolve().parents[1] / "config/hardware/cpu-entry-two-machine.json"
+        self.public_two_machine_hw = Path(__file__).resolve().parents[1] / "config/hardware/cpu-entry-two-machine.json"
+        payload = json.loads(self.public_two_machine_hw.read_text())
+        payload['communication']['links'] = [link for link in payload['communication']['links']
+            if set(link['endpoint_device_ids']) != {'cpu-a', 'gpu-b'}]
+        self.two_machine_hw = self.path / 'tree-hardware.json'
+        self.two_machine_hw.write_text(json.dumps(payload))
 
     def cli(self, *args, seed='1'):
         return subprocess.run([sys.executable, '-m', 'annc_partition', self.model, *map(str, args)],
@@ -228,7 +233,8 @@ class ScopeCliTests(unittest.TestCase):
         # LookupTableFindV2 makes a nontrivial atomic group; hash seeds must not affect the spec.
         self.model = write_inference_model(self.path, [
             {'name': 'input', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
-            {'name': 'a/x', 'op': 'MatMul', 'inputs': ['input'], 'attrs': {'T': 1}},
+            {'name': 'entry/x', 'op': 'GatherV2', 'inputs': ['input'], 'attrs': {'Tparams': 1, 'Tindices': 3}},
+            {'name': 'a/x', 'op': 'MatMul', 'inputs': ['entry/x'], 'attrs': {'T': 1}},
             {'name': 'b/table', 'op': 'HashTableV2', 'attrs': {'key_dtype': 1, 'value_dtype': 1}},
             {'name': 'b/x', 'op': 'LookupTableFindV2', 'inputs': ['b/table', 'a/x', 'a/x'],
              'attrs': {'Tin': 1, 'Tout': 1}},
@@ -239,7 +245,7 @@ class ScopeCliTests(unittest.TestCase):
         hardware_path = self.two_machine_hw
         first = self.path / 'first'
         policy = self.path / 'ops.json'
-        policy.write_text('{"cpu": ["MatMul"], "gpu": ["GatherV2"]}')
+        policy.write_text('{"cpu": ["GatherV2"], "gpu": ["MatMul"]}')
         for name, args, seed in (
             ('first', ('-g', 'scope', '--hardware', hardware_path, '--op-affinity', policy), '1'),
             ('repeat', ('-g', 'scope', '--hardware', hardware_path, '--op-affinity', policy), '2'),
@@ -258,7 +264,8 @@ class ScopeCliTests(unittest.TestCase):
         nodes = [
             {'name': 'x', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
             {'name': 'unused', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
-            {'name': 'dense/mm', 'op': 'MatMul', 'inputs': ['x', 'x'], 'attrs': {'T': 1}},
+            {'name': 'front/x', 'op': 'GatherV2', 'inputs': ['x'], 'attrs': {'Tparams': 1, 'Tindices': 3}},
+            {'name': 'dense/mm', 'op': 'MatMul', 'inputs': ['front/x', 'front/x'], 'attrs': {'T': 1}},
             {'name': 'dense/copy', 'op': 'Identity', 'inputs': ['dense/mm'], 'attrs': {'T': 1}},
         ]
         self.model = write_model(self.path, nodes)
@@ -319,6 +326,13 @@ class ScopeCliTests(unittest.TestCase):
                 self.assertFalse(out.exists())
 
     def test_affinity_override_assigns_whole_scopes_to_hardware_devices(self):
+        self.model = write_inference_model(self.path, [
+            {'name': 'input', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            {'name': 'features/x', 'op': 'GatherV2', 'inputs': ['input'],
+             'attrs': {'Tparams': 1, 'Tindices': 3}},
+            {'name': 'accelerator/x', 'op': 'GatherV2', 'inputs': ['features/x'],
+             'attrs': {'Tparams': 1, 'Tindices': 3}},
+            {'name': 'layers/x', 'op': 'MatMul', 'inputs': ['accelerator/x'], 'attrs': {'T': 1}}])
         policy = self.path / 'ops.json'
         policy.write_text('{"cpu": ["MatMul"], "gpu": ["GatherV2"]}')
         hardware_path = self.two_machine_hw
@@ -328,8 +342,9 @@ class ScopeCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         spec = json.loads((out / 'partition-spec.json').read_bytes())
         self.assertEqual(spec['schema_version'], 6)
+        self.assertEqual(spec['origin']['id'], 'scope-four-stage')
         target_machines = {target['id']: target['machine_id'] for target in spec['partition']['targets']}
-        expected_machine = {'cpu-a': 'machine-a', 'gpu-b': 'machine-b'}
+        expected_machine = {'cpu-a': 'machine-a', 'cpu-b': 'machine-b', 'gpu-b': 'machine-b'}
         owners = {
             unit['id']: group['device_id']
             for target in spec['partition']['targets']
@@ -337,7 +352,7 @@ class ScopeCliTests(unittest.TestCase):
             for unit in group['units']
         }
         self.assertEqual(set(target_machines.values()), {'machine-a', 'machine-b'})
-        self.assertEqual(owners, {'input': 'cpu-a', 'features': 'gpu-b', 'layers': 'cpu-a'})
+        self.assertEqual(owners, {'input': 'cpu-a', 'features': 'cpu-a', 'accelerator': 'gpu-b', 'layers': 'cpu-b'})
         self.assertEqual(
             {group['device_id']: target['machine_id']
              for target in spec['partition']['targets'] for group in target['devices']},

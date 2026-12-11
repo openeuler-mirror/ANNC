@@ -46,8 +46,8 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 | `hardware requires schema_version 1 and cpu/xpu/communication` | Hardware 结构或版本不符合 rich v1。 | 参考 [Hardware 模块](../modules/hardware.md) 与 `config/hardware/` 中的示例。 |
 | `hardware requires at least one CPU device` | 未声明 CPU 设备。 | 至少声明一个 CPU，并用 `host_device_id` 指定入口（多 CPU 时必填）。 |
 | `unsupported_topology: Scope requires physical_node_id for every device` | 有设备没有机器归属。 | 为每个 CPU/GPU 设备提供 `physical_node_id`。 |
-| `unsupported_topology: existing Scope requires CPU and GPU devices` | 当前 scope 算法需要 CPU 与 GPU。 | 声明两类设备；NPU/TPU 不在当前 Scope 支持范围。 |
-| `no_compatible_candidate` / `missing direct link` | 设备间缺少满足依赖方向的直接链路。 | 在 `communication.links` 中声明对应方向；规划不使用多跳路径代替直连。 |
+| `unsupported_topology` / `unsupported_joint_topology` | 设备布局或联合割树链路不受支持。 | 使用单机 CPU/GPU 或入口 CPU-A↔CPU-B↔GPU-B 双向树；额外直达连接的具体候选结果需结合 trace 记录。 |
+| `no_compatible_candidate` | 有限模式或远端工作见证未找到结构合法候选，也可能包含不支持的联合割回合。 | 核对请求 frontier、硬约束与实际路由；库调用保留 `ScopePlanningError.trace`，不能据此断言全局不可行。 |
 
 ## 3. 配置（PartitionSpec）
 

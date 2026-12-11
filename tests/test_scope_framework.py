@@ -12,7 +12,8 @@ from annc_partition.reader.graph import GraphView
 from annc_partition.spec import DeviceGroupSpec, PartitionSpec, PartitionUnitSpec, TargetSpec
 from annc_partition.validate import PartitionValidator
 from tests.helpers import write_model
-from tests.partition_fixtures import gpu_fixture_hardware, rich_hardware_payload
+from tests.partition_fixtures import rich_hardware_payload
+from tests.scope.test_joint_cut import hardware as cut_hardware
 
 
 def node(name, op, *inputs, **attrs):
@@ -50,7 +51,7 @@ class ScopeFrameworkTests(unittest.TestCase):
             node('input/x', 'GatherV2', Tparams=1, Tindices=3),
             node('hidden/x', 'MatMul', 'input/x', T=1),
         ])
-        partitioner = GraphPartitioner(hardware=gpu_fixture_hardware())
+        partitioner = GraphPartitioner(hardware=cut_hardware(single=True))
         expected = partitioner.design(model, heuristic='scope').candidate.node_devices
         for strategy in (ScopeHeuristic(), ScopeHeuristic('hidden')):
             with self.subTest(scope=strategy.scope):

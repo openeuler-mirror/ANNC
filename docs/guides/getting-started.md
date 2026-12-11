@@ -42,15 +42,15 @@ pip install -e ".[tf,remote]"
 
 ## 3. 最小示例：两机器自动规划
 
-使用随仓库提供的 rich Hardware v1 拓扑描述入口机器上的 CPU、远端机器上的 CPU/GPU 与显式链路：
+使用 rich Hardware v1 声明入口 CPU-A、远端 CPU-B/GPU-B：CPU-A 与 CPU-B 双向连接，CPU-B 再与同机 GPU-B 双向连接，保存为 `hardware-tree.json`：
 
 ```bash
 annc-partition /path/to/model/saved_model.pb \
-  -g scope --hardware config/hardware/cpu-entry-two-machine.json \
+  -g scope --hardware hardware-tree.json \
   --output out-connected --verbose
 ```
 
-Scope 当前支持有物理机器归属的 CPU/GPU 设备；规划结果按机器生成 PartitionSpec v6 target，并在每个 target 中列出 `devices[].units`。CLI 会继续执行独立校验和通信阶段，整个过程只解析 protobuf，不加载或执行模型。零签名模型需用 `--fetch` 声明公开输出。
+Scope 自动入口使用四阶段 planner。联合割支持双向 CPU 树拓扑；随仓库示例的额外 CPU-A↔GPU-B 直达连接不属于联合割支持域，规划结果需按候选与 trace 单独记录，示例文件保持原样。规划结果按机器生成 PartitionSpec v6 target，并在每个 target 中列出 `devices[].units`。CLI 会继续执行独立校验和通信阶段，整个过程只解析 protobuf，不加载或执行模型。零签名模型需用 `--fetch` 声明公开输出。
 
 ### 模型含 TensorFlow 未注册的算子
 
