@@ -1,6 +1,8 @@
 """Communication contracts, graph rewriting and independent validation."""
 
 from __future__ import annotations
+from tests.partition_fixtures import fixture_hardware, complete_spec
+
 
 import json
 import os
@@ -36,10 +38,8 @@ from annc_partition.communication.runtime.wire import (
 )
 from annc_partition.partition import (
     GraphPartitioner,
-    PartitionSpec,
     PartitionSpecResolver,
     PartitionUnitSpec,
-    TargetSpec,
     ValidatedPlan,
 )
 from annc_partition.output import write_partitioned_model
@@ -61,26 +61,13 @@ if HAS_TF:
 
 
 def _validated(model, targets):
-    spec = PartitionSpec(
-        graph_sha256=model.sha256,
-        targets=tuple(
-            TargetSpec(
-                id=target_id,
-                units=tuple(
-                    PartitionUnitSpec(kind="scope", id=scope)
-                    for scope in scopes
-                ),
-            )
-            for target_id, scopes in targets
-        ),
-        host="cpu",
-        unassigned="cpu",
-        tags=("serve",),
-    )
-    resolver = PartitionSpecResolver(model)
+    spec = complete_spec(model, {
+        target_id: tuple(PartitionUnitSpec("scope", scope) for scope in scopes)
+        for target_id, scopes in targets})
+    resolver = PartitionSpecResolver(model, hardware=fixture_hardware())
     candidate = resolver.resolve(spec)
     report = PartitionValidator().validate(
-        candidate, resolver.view, model.graph_def, model.meta_graph
+        candidate, resolver.view, model.graph_def, model.meta_graph, hardware=fixture_hardware()
     )
     if report.errors:
         raise AssertionError(report.serialize())
@@ -393,22 +380,22 @@ class CommunicationPipelineTests(unittest.TestCase):
         config_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 5,
+                    "schema_version": 6,
                     "model": {"graph_sha256": model.sha256, "tags": ["serve"]},
                     "partition": {
                         "targets": [
-                            {"id": "cpu", "units": []},
-                            {"id": "gpu", "units": [
+                            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "node", "id": "input"}, {"kind": "scope", "id": "cpu"}]}]},
+                            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [
                                 {"kind": "scope", "id": "gpu"},
-                            ]},
+                            ]}]},
                         ],
                         "host": "cpu",
-                        "unassigned": "cpu",
+
                     },
                 }
             )
         )
-        plan = GraphPartitioner().design(
+        plan = GraphPartitioner(hardware=fixture_hardware()).design(
             model, config_path=config_path, prune_dead=True
         )
         connected = self._inserter().insert(
@@ -477,16 +464,9 @@ class CommunicationPipelineTests(unittest.TestCase):
              "inputs": ["cpu/prep", "^cpu/prep"], "attrs": {"T": 1}},
         ]
         model = _model(self.directory, nodes, name="control.pb")
-        validated = _validated(
-            model, [("cpu", ()), ("gpu", ("gpu",))]
-        )
-        with self.assertRaisesRegex(
-            CommunicationCapabilityError, "control edge"
-        ):
-            CommunicationPlanner().plan(
-                model,
-                validated,
-                )
+        validated = _validated(model, [("cpu", ()), ("gpu", ("gpu",))])
+        with self.assertRaisesRegex(CommunicationCapabilityError, "control edge"):
+            CommunicationPlanner().plan(model, validated)
 
     def test_signature_interface_is_selected_by_name(self):
         nodes = [
@@ -792,6 +772,8 @@ class RemoteLoopbackTests(unittest.TestCase):
                 service.stop()
 
 
+
+
 @unittest.skipUnless(
     HAS_TF and os.environ.get("ANNC_PARTITION_TEST_DLRM"),
     "set ANNC_PARTITION_TEST_DLRM to the DLRM saved_model.pb to run",
@@ -801,61 +783,42 @@ class DlrmCommunicationTests(unittest.TestCase):
         model_path = Path(os.environ["ANNC_PARTITION_TEST_DLRM"])
         if model_path.is_dir():
             model_path = model_path / "saved_model.pb"
-        config_path = (
-            Path(__file__).resolve().parent.parent
-            / "config"
-            / "partition"
-            / "dlrm-mlp-gpu.json"
-        )
-        payload = json.loads(config_path.read_text())
         model = SavedModelReader().read(str(model_path))
-        if model.sha256 != payload["model"]["graph_sha256"]:
-            self.skipTest(
-                "ANNC_PARTITION_TEST_DLRM does not match "
-                "config/partition/dlrm-mlp-gpu.json graph_sha256"
-            )
-        plan = GraphPartitioner().design(
-            model, config_path=config_path, prune_dead=True
+        expected_sha256 = "b1169e99a834b937feb91e438212acee88305da187224168558c36fa058c43b6"
+        if model.sha256 != expected_sha256:
+            self.skipTest("ANNC_PARTITION_TEST_DLRM differs from the reference DLRM graph")
+
+        spec = complete_spec(model, {
+            "cpu": (),
+            "gpu": tuple(PartitionUnitSpec("scope", scope) for scope in (
+                "mlp_bot_layer", "concat", "mlp_top_layer", "logits",
+            )),
+        })
+        plan = GraphPartitioner(hardware=fixture_hardware()).design(
+            model, config_path=spec, prune_dead=True
         )
         self.assertIsNot(plan.model, model)
-        self.assertTrue(
-            any("AssignMovingAvg" in name for name in plan.pruned_nodes)
-        )
-        self.assertFalse(
-            any(
-                "AssignMovingAvg" in node.name
-                for node in plan.model.graph_def.node
-            )
-        )
-        connected = CommunicationInserter().insert(
-            model,
-            plan,
-        )
+        self.assertTrue(any("AssignMovingAvg" in name for name in plan.pruned_nodes))
+        self.assertFalse(any(
+            "AssignMovingAvg" in node.name for node in plan.model.graph_def.node
+        ))
+
+        connected = CommunicationInserter().insert(model, plan)
         self.assertEqual(len(connected.plan.calls), 1)
         call = connected.plan.calls[0]
-        self.assertEqual(len(call.inputs), 2)
-        self.assertEqual(len(call.outputs), 1)
+        self.assertEqual((len(call.inputs), len(call.outputs)), (2, 1))
         self.assertEqual(
-            sorted(tuple(item.shape) for item in call.inputs),
-            [(None, 13), (None, 416)],
+            sorted(tuple(item.shape) for item in call.inputs), [(None, 13), (None, 416)]
         )
         self.assertEqual(call.outputs[0].shape, (None, 1))
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
-            write_partitioned_model(
-                plan.model, plan, out, connected=connected
-            )
-            manifest = json.loads(
-                (out / "output-manifest.json").read_text()
-            )
+            write_partitioned_model(plan.model, plan, out, connected=connected)
+            manifest = json.loads((out / "output-manifest.json").read_text())
             self.assertFalse(manifest["deployable"])
             self.assertGreater(manifest["pruning"]["dead_node_count"], 0)
-            self.assertTrue(
-                manifest["communication"]["states"]["communication_validated"]
-            )
-            self.assertFalse(
-                manifest["communication"]["states"]["numerically_validated"]
-            )
+            self.assertTrue(manifest["communication"]["states"]["communication_validated"])
+            self.assertFalse(manifest["communication"]["states"]["numerically_validated"])
             import tensorflow as tf
 
             targets = ["gpu"]

@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+from tests.partition_fixtures import hardware_payload
 
 NODES = [
     {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
@@ -37,7 +38,7 @@ def _write_model(directory: str, nodes, **kwargs) -> str:
 
 def _payload(model_path: str) -> dict:
     return {
-        "schema_version": 5,
+        "schema_version": 6,
         "model": {
             "graph_sha256": hashlib.sha256(
                 Path(model_path).read_bytes()
@@ -64,17 +65,13 @@ def _payload(model_path: str) -> dict:
         },
         "partition": {
             "targets": [
-                {
-                    "id": "cpu",
-                    "units": [
+                {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [
                         {"kind": "node", "id": "input"},
                         {"kind": "scope", "id": "cpu"},
-                    ],
-                },
-                {"id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]},
+                    ]}]},
+                {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}]},
             ],
             "host": "cpu",
-            "unassigned": "reject",
         },
     }
 
@@ -93,6 +90,8 @@ class ExplicitInterfaceE2ETests(unittest.TestCase):
         self.addCleanup(self._directory.cleanup)
         self.base = Path(self._directory.name)
         self.model_path = _write_model(self.base, NODES)
+        self.hardware_path = self.base / "hardware.json"
+        self.hardware_path.write_text(json.dumps(hardware_payload(("cpu", "gpu"), "cpu")))
         self.spec_path = self.base / "spec.json"
         self.spec_path.write_text(json.dumps(_payload(self.model_path)))
         self.source_sha256 = hashlib.sha256(
@@ -110,7 +109,7 @@ class ExplicitInterfaceE2ETests(unittest.TestCase):
         env["TF_CPP_MIN_LOG_LEVEL"] = "3"
         env["CUDA_VISIBLE_DEVICES"] = ""
         return subprocess.run(
-            [sys.executable, "-m", "annc_partition", *args],
+            [sys.executable, "-m", "annc_partition", *args, "--hardware", str(self.hardware_path)],
             cwd=ROOT,
             env=env,
             text=True,
@@ -156,7 +155,7 @@ class ExplicitInterfaceE2ETests(unittest.TestCase):
             manifest["interface"]["signature_name"], "serving_default"
         )
         written_spec = json.loads((first / "partition-spec.json").read_text())
-        self.assertEqual(written_spec["schema_version"], 5)
+        self.assertEqual(written_spec["schema_version"], 6)
         self.assertIn("interface", written_spec["model"])
 
         plan = json.loads((first / "communication-plan.json").read_text())

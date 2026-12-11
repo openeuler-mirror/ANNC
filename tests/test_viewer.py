@@ -15,6 +15,7 @@ from annc_partition.output import (
     model_graph_bytes,
     partition_graph_bytes,
 )
+from tests.partition_fixtures import complete_spec, gpu_fixture_hardware
 
 try:
     import tensorflow  # noqa: F401
@@ -40,7 +41,7 @@ class ViewerGraphTests(unittest.TestCase):
             write_model(self.directory, ACYCLIC_PIPELINE)
         )
         self.plan = GraphPartitioner().design(
-            self.model, heuristic=ScopeHeuristic("gpu")
+            self.model, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware())
         )
 
     def test_graph_contains_all_nodes_and_original_internal_edges(self):
@@ -87,7 +88,9 @@ class ViewerGraphTests(unittest.TestCase):
         model = SavedModelReader().read(
             write_model(self.directory, nodes, name="shared.pb")
         )
-        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        plan = GraphPartitioner(hardware=gpu_fixture_hardware()).design(
+            model, config_path=complete_spec(model, {"cpu": ()})
+        )
 
         graph = build_partition_graph(model, plan)
 

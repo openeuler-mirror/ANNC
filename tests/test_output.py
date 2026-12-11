@@ -11,6 +11,7 @@ from annc_partition.communication import CommunicationInserter
 from annc_partition.output import OutputError, write_partitioned_model
 from annc_partition.partition import GraphPartitioner, ScopeHeuristic
 from annc_partition.reader import SavedModelReader
+from tests.partition_fixtures import fixture_hardware, gpu_fixture_hardware
 
 try:
     import tensorflow  # noqa: F401
@@ -50,7 +51,7 @@ class OutputTests(unittest.TestCase):
         model = SavedModelReader().read(
             write_inference_model(self.directory, ACYCLIC_PIPELINE)
         )
-        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware()))
         output = _write_connected(model, plan, self.directory / "out")
 
         cpu = _nodes(output / "cpu" / "saved_model.pb")
@@ -110,7 +111,7 @@ class OutputTests(unittest.TestCase):
         model = SavedModelReader().read(
             write_inference_model(self.directory, nodes, name="infra.pb")
         )
-        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware()))
         output = _write_connected(model, plan, self.directory / "infra-out")
 
         cpu = _nodes(output / "cpu" / "saved_model.pb")
@@ -137,7 +138,7 @@ class OutputTests(unittest.TestCase):
         path.write_bytes(saved_model.SerializeToString())
 
         model = SavedModelReader().read(str(path))
-        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware()))
         with self.assertLogs("annc_partition.output", level="WARNING") as captured:
             output = _write_connected(model, plan, self.directory / "signature-out")
 
@@ -174,22 +175,21 @@ class OutputTests(unittest.TestCase):
         config.write_text(
             json.dumps(
                 {
-                    "schema_version": 5,
+                    "schema_version": 6,
                     "model": {"graph_sha256": model.sha256, "tags": ["serve"]},
                     "partition": {
                         "targets": [
-                            {"id": "cpu", "units": []},
-                            {"id": "gpu", "units": [
+                            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "node", "id": "input"}, {"kind": "scope", "id": "cpu"}]}]},
+                            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [
                                 {"kind": "node", "id": "gpu/out"},
-                            ]},
+                            ]}]},
                         ],
                         "host": "cpu",
-                        "unassigned": "cpu",
                     },
                 }
             )
         )
-        plan = GraphPartitioner().design(model, config_path=config, prune_dead=True)
+        plan = GraphPartitioner(hardware=gpu_fixture_hardware()).design(model, config_path=config, prune_dead=True)
         output = _write_connected(model, plan, self.directory / "pruned-output")
         cpu = _nodes(output / "cpu" / "saved_model.pb")
         gpu = _nodes(output / "gpu" / "saved_model.pb")
@@ -202,8 +202,8 @@ class OutputTests(unittest.TestCase):
         model = SavedModelReader().read(
             write_inference_model(self.directory, ACYCLIC_PIPELINE, name="stable.pb")
         )
-        first_plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
-        second_plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        first_plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware()))
+        second_plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware()))
         first = _write_connected(model, first_plan, self.directory / "stable-one")
         second = _write_connected(model, second_plan, self.directory / "stable-two")
         for name in (
@@ -225,7 +225,7 @@ class OutputTests(unittest.TestCase):
         model = SavedModelReader().read(
             write_inference_model(self.directory, ACYCLIC_PIPELINE, name="unsafe.pb")
         )
-        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware()))
         connected = CommunicationInserter().insert(model, plan)
         unsafe = replace(connected.models[0], target="../escape")
         connected = replace(
@@ -241,7 +241,7 @@ class OutputTests(unittest.TestCase):
         model = SavedModelReader().read(
             write_inference_model(self.directory, ACYCLIC_PIPELINE, name="occupied.pb")
         )
-        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu"))
+        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware()))
         connected = CommunicationInserter().insert(model, plan)
         output = self.directory / "occupied-out"
         output.mkdir()

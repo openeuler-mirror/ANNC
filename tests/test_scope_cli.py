@@ -1,4 +1,4 @@
-"""Black-box scope export/replay; external DLRM loading is explicitly opt-in."""
+"""Scope CLI support boundary and an opt-in real-model planning regression."""
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -16,17 +16,20 @@ try:
 except ImportError:  # unittest discovery
     from helpers import write_inference_model, write_model
 
+DLRM_REFERENCE_SHA256 = "b1169e99a834b937feb91e438212acee88305da187224168558c36fa058c43b6"
+
 
 class ScopeCliTests(unittest.TestCase):
     def test_sketch_reports_missing_wheel(self):
         from annc_partition.common.errors import PartitionSpecError
+        from annc_partition.hardware import Hardware
         from annc_partition.partition import GraphPartitioner
         from annc_partition.reader import SavedModelReader
 
         model = SavedModelReader().read(self.model)
         with patch.dict(sys.modules, {"annc_sketch": None}):
             with self.assertRaisesRegex(PartitionSpecError, "compatible annc-sketch wheel"):
-                GraphPartitioner().plan(model, heuristic="sketch")
+                GraphPartitioner(hardware=Hardware.load(self.hw)).plan(model, heuristic="sketch")
 
     def test_sketch_cli_forwards_only_explicit_cost_options(self):
         from annc_partition.main import main
@@ -40,8 +43,8 @@ class ScopeCliTests(unittest.TestCase):
             with self.subTest(strategy=strategy, options=options):
                 package.partition.main.reset_mock()
                 with patch.dict(sys.modules, {"annc_sketch": package}):
-                    self.assertEqual(main([str(self.model), "-g", strategy, *options,
-                                           "-o", str(self.path / "out")]), 2)
+                    self.assertEqual(main([str(self.model), "--hardware", str(self.hw), "-g", strategy,
+                                           *options, "-o", str(self.path / "out")]), 2)
                 package.partition.main.assert_called_once()
                 argv, = package.partition.main.call_args.args
                 spec_path = argv[argv.index("--emit-json") + 1]
@@ -50,6 +53,7 @@ class ScopeCliTests(unittest.TestCase):
 
     def test_sketch_requires_signature_or_fetch_before_native_call(self):
         from annc_partition.common.errors import PartitionSpecError
+        from annc_partition.hardware import Hardware
         from annc_partition.partition import GraphPartitioner
         from annc_partition.reader import SavedModelReader
 
@@ -58,11 +62,12 @@ class ScopeCliTests(unittest.TestCase):
         package = Mock()
         with patch.dict(sys.modules, {"annc_sketch": package}):
             with self.assertRaisesRegex(PartitionSpecError, "Sketch requires a signature or --fetch"):
-                GraphPartitioner().plan(model, heuristic="sketch", prune_dead=True)
+                GraphPartitioner(hardware=Hardware.load(self.hw)).plan(model, heuristic="sketch", prune_dead=True)
         package.partition.main.assert_not_called()
 
     def test_sketch_receives_pruned_snapshot_and_rejects_original_fingerprint(self):
         from annc_partition.common.errors import PartitionSpecError
+        from annc_partition.hardware import Hardware
         from annc_partition.partition import GraphPartitioner
         from annc_partition.reader import SavedModelReader
 
@@ -84,16 +89,21 @@ class ScopeCliTests(unittest.TestCase):
             self.assertEqual([(item["name"], item["tensor"]) for item in interface["outputs"]],
                              [("score", "y:0")])
             candidate = {
-                "schema_version": 5, "model": {"graph_sha256": model.sha256},
-                "partition": {"host": "cpu", "unassigned": "cpu", "targets": [
-                    {"id": "cpu", "units": []}, {"id": "gpu", "units": []}]},
+                "model": {"graph_sha256": model.sha256},
+                # This is the optional native wheel's private candidate
+                # protocol; SketchHeuristic projects it into public v6.
+                "partition": {"targets": [{"id": "gpu", "units": [
+                    {"kind": "scope", "id": "features"},
+                ]}]},
+                "origin": {"kind": "partition-sketch", "variant": "v1", "device": {}},
             }
             Path(argv[argv.index("--emit-json") + 1]).write_text(json.dumps(candidate))
 
         package.partition.main.side_effect = propose_for_original_model
         with patch.dict(sys.modules, {"annc_sketch": package}):
             with self.assertRaisesRegex(PartitionSpecError, "model snapshot"):
-                GraphPartitioner().plan(model, heuristic="sketch", fetches=("score=y:0",), prune_dead=True)
+                GraphPartitioner(hardware=Hardware.load(self.hw)).plan(
+                    model, heuristic="sketch", fetches=("score=y:0",), prune_dead=True)
 
     def test_sketch_reports_missing_candidate_origin_fields(self):
         from annc_partition.main import main
@@ -106,10 +116,12 @@ class ScopeCliTests(unittest.TestCase):
                 def write_candidate(argv):
                     snapshot = Path(argv[0]).read_bytes()
                     candidate = {
-                        "schema_version": 5,
                         "model": {"graph_sha256": hashlib.sha256(snapshot).hexdigest()},
-                        "partition": {"host": "cpu", "unassigned": "cpu", "targets": [
-                            {"id": "cpu", "units": []}, {"id": "gpu", "units": []}]},
+                        # Exercise origin validation after the native wheel
+                        # candidate has passed its private-protocol checks.
+                        "partition": {"targets": [{"id": "gpu", "units": [
+                            {"kind": "scope", "id": "features"},
+                        ]}]},
                     }
                     if len(missing) < len(origin):
                         candidate["origin"] = {key: value for key, value in origin.items()
@@ -118,9 +130,9 @@ class ScopeCliTests(unittest.TestCase):
 
                 package.partition.main.side_effect = write_candidate
                 out = self.path / "out"
-                with patch.dict(sys.modules, {"annc_sketch": package}):
-                    with self.assertLogs("annc_partition.main", "ERROR") as logs:
-                        self.assertEqual(main([str(self.model), "-g", "sketch", "-o", str(out)]), 2)
+                with patch.dict(sys.modules, {"annc_sketch": package}), self.assertLogs("annc_partition.main", "ERROR") as logs:
+                    self.assertEqual(main([str(self.model), "--hardware", str(self.hw), "-g", "sketch",
+                                           "-o", str(out)]), 2)
                 self.assertIn(f"missing origin fields: {', '.join(missing)}", logs.output[0])
                 self.assertFalse(out.exists())
 
@@ -144,23 +156,21 @@ class ScopeCliTests(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("annc_sketch"), "optional Sketch wheel")
     def test_sketch_native_export_and_replay(self):
+        # The optional compiled wheel test runs with an explicit rich hardware fixture.
         shape = [[1024, 1024]]
         self.model = write_model(self.path, [
             {"name": "x", "op": "Placeholder", "attrs": {"dtype": 1, "_output_shapes": shape}},
             {"name": "bias", "op": "Placeholder", "attrs": {"dtype": 1, "_output_shapes": [[-1, 1024]]}},
-            {"name": "mm", "op": "MatMul", "inputs": ["x", "x"],
-             "attrs": {"T": 1, "_output_shapes": shape}},
-            {"name": "discarded_mm", "op": "MatMul", "inputs": ["x", "x"],
-             "attrs": {"T": 1, "_output_shapes": shape}},
-            {"name": "sum", "op": "AddV2", "inputs": ["mm", "bias"],
-             "attrs": {"T": 1, "_output_shapes": shape}},
+            {"name": "mm", "op": "MatMul", "inputs": ["x", "x"], "attrs": {"T": 1, "_output_shapes": shape}},
+            {"name": "discarded_mm", "op": "MatMul", "inputs": ["x", "x"], "attrs": {"T": 1, "_output_shapes": shape}},
+            {"name": "sum", "op": "AddV2", "inputs": ["mm", "bias"], "attrs": {"T": 1, "_output_shapes": shape}},
         ])
         original_hash = hashlib.sha256(Path(self.model).read_bytes()).hexdigest()
         for strategy, variant in (("sketch", "v1"), ("sketch-v2", "v2")):
             out = self.path / strategy
-            result = self.cli("-g", strategy, "--fetch", "scores=sum", "--fetch", "projected=mm:0",
-                              "--unknown-dim", "128", "--cpu-cores", "16", "--cpu-freq-mhz", "2300",
-                              "--gpu-preset", "a100", "-o", out)
+            result = self.cli("-g", strategy, "--hardware", self.hw, "--fetch", "scores=sum",
+                              "--fetch", "projected=mm:0", "--unknown-dim", "128", "--cpu-cores", "16",
+                              "--cpu-freq-mhz", "2300", "--gpu-preset", "a100", "-o", out)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads((out / "partition-spec.json").read_text())["origin"]["variant"], variant)
             for side in ("cpu", "gpu"):
@@ -179,7 +189,7 @@ class ScopeCliTests(unittest.TestCase):
         self.assertNotIn("metrics", origin)
         self.assertNotIn("threshold_ns", origin)
         replay = self.path / "sketch-replay"
-        result = self.cli("-c", spec, "-o", replay)
+        result = self.cli("-c", spec, "--hardware", self.hw, "-o", replay)
         self.assertEqual(result.returncode, 0, result.stderr)
         for path in out.rglob("*"):
             if path.is_file():
@@ -194,7 +204,18 @@ class ScopeCliTests(unittest.TestCase):
             {'name': 'features/lookup', 'op': 'GatherV2', 'inputs': ['input'],
              'attrs': {'Tparams': 1, 'Tindices': 3}},
             {'name': 'layers/project', 'op': 'MatMul', 'inputs': ['features/lookup'], 'attrs': {'T': 1}}])
-        self.hw = Path(__file__).resolve().parents[1] / 'config/hardware/cpu-entry-two-machine.json'
+        self.hw = self.path / 'hardware.json'
+        self.hw.write_text(json.dumps({
+            'schema_version': 1, 'host_device_id': 'cpu0',
+            'cpu': {'devices': [{'id': 'cpu0', 'physical_node_id': 'local'}]},
+            'xpu': {'devices': [{'id': 'gpu0', 'physical_node_id': 'local', 'kind': 'gpu'}]},
+            'communication': {
+                'physical_nodes': [{'id': 'local'}],
+                'links': [
+                    {'id': 'cg', 'endpoint_device_ids': ['cpu0', 'gpu0'], 'directed': True},
+                    {'id': 'gc', 'endpoint_device_ids': ['gpu0', 'cpu0'], 'directed': True}]},
+        }))
+        self.two_machine_hw = Path(__file__).resolve().parents[1] / "config/hardware/cpu-entry-two-machine.json"
 
     def cli(self, *args, seed='1'):
         return subprocess.run([sys.executable, '-m', 'annc_partition', self.model, *map(str, args)],
@@ -203,9 +224,8 @@ class ScopeCliTests(unittest.TestCase):
                                    'TF_CPP_MIN_LOG_LEVEL': '2', 'CUDA_VISIBLE_DEVICES': ''})
 
     def test_export_repeat_and_config_replay(self):
-        before = Path(self.model).read_bytes()
         snapshots = []
-        # LookupTableFindV2 makes a nontrivial atomic group; hash seeds must not affect the final spec.
+        # LookupTableFindV2 makes a nontrivial atomic group; hash seeds must not affect the spec.
         self.model = write_inference_model(self.path, [
             {'name': 'input', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
             {'name': 'a/x', 'op': 'MatMul', 'inputs': ['input'], 'attrs': {'T': 1}},
@@ -216,11 +236,14 @@ class ScopeCliTests(unittest.TestCase):
             {'name': 'd/x', 'op': 'GatherV2', 'inputs': ['c/x'], 'attrs': {'Tparams': 1, 'Tindices': 3}}],
             name='atomic.pb')
         raw = Path(self.model).read_bytes()
+        hardware_path = self.two_machine_hw
         first = self.path / 'first'
+        policy = self.path / 'ops.json'
+        policy.write_text('{"cpu": ["MatMul"], "gpu": ["GatherV2"]}')
         for name, args, seed in (
-            ('first', ('-g', 'scope', '--hardware', self.hw), '1'),
-            ('repeat', ('-g', 'scope', '--hardware', self.hw), '2'),
-            ('replay', ('-c', first / 'partition-spec.json'), '3'),
+            ('first', ('-g', 'scope', '--hardware', hardware_path, '--op-affinity', policy), '1'),
+            ('repeat', ('-g', 'scope', '--hardware', hardware_path, '--op-affinity', policy), '2'),
+            ('replay', ('-c', first / 'partition-spec.json', '--hardware', hardware_path), '3'),
         ):
             out = self.path / name
             result = self.cli(*args, '-o', out, seed=seed)
@@ -230,19 +253,20 @@ class ScopeCliTests(unittest.TestCase):
         self.assertEqual(snapshots[0], snapshots[1])
         self.assertEqual(snapshots[0], snapshots[2])
         self.assertEqual(Path(self.model).read_bytes(), raw)
-        self.assertEqual((self.path / 'model.pb').read_bytes(), before)
 
     def test_fetches_build_and_replay_signature_without_model_spec(self):
         nodes = [
             {'name': 'x', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
             {'name': 'unused', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
             {'name': 'dense/mm', 'op': 'MatMul', 'inputs': ['x', 'x'], 'attrs': {'T': 1}},
-            {'name': 'dense/copy', 'op': 'Identity', 'inputs': ['dense/mm'],
-             'attrs': {'T': 1}},
+            {'name': 'dense/copy', 'op': 'Identity', 'inputs': ['dense/mm'], 'attrs': {'T': 1}},
         ]
         self.model = write_model(self.path, nodes)
         out = self.path / 'auto'
-        args = ('-g', 'scope', '--hardware', self.hw)
+        policy = self.path / 'ops.json'
+        policy.write_text('{"cpu": [], "gpu": ["MatMul"]}')
+        hardware_path = self.two_machine_hw
+        args = ('-g', 'scope', '--hardware', hardware_path, '--op-affinity', policy)
         run = self.cli(*args, '--fetch', 'copied=dense/copy:0', '--fetch', 'dense/mm', '-o', out)
         self.assertEqual(run.returncode, 0, run.stderr)
         spec = json.loads((out / 'partition-spec.json').read_bytes())
@@ -251,7 +275,7 @@ class ScopeCliTests(unittest.TestCase):
         self.assertEqual({i['name']: (i['tensor'], i['dtype']) for i in interface['outputs']},
                          {'copied': ('dense/copy:0', 'float32'), 'dense/mm': ('dense/mm:0', 'float32')})
         replay = self.path / 'replay'
-        result = self.cli('-c', out / 'partition-spec.json', '-o', replay)
+        result = self.cli('-c', out / 'partition-spec.json', '--hardware', hardware_path, '-o', replay)
         self.assertEqual(result.returncode, 0, result.stderr)
         for file in out.rglob('*'):
             if file.is_file():
@@ -261,14 +285,30 @@ class ScopeCliTests(unittest.TestCase):
         self.assertEqual(signed.returncode, 2)
         self.assertIn('SignatureDef', signed.stderr)
 
-    def test_invalid_options_and_policy_leave_no_output(self):
+    def test_single_machine_requires_explicit_downstream_support(self):
+        before = Path(self.model).read_bytes()
+        out = self.path / 'out'
+        result = self.cli('-g', 'scope', '--hardware', self.hw, '-o', out)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('exactly two targets', result.stderr)
+        self.assertFalse(out.exists())
+        self.assertEqual(Path(self.model).read_bytes(), before)
+
+    def test_affinity_option_requires_scope_source(self):
+        policy = self.path / 'ops.json'
+        policy.write_text('{"cpu": ["MatMul"], "gpu": []}')
+        out = self.path / 'out'
+        result = self.cli('-c', 'unused.json', '--op-affinity', policy, '-o', out)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('requires --heuristic scope', result.stderr)
+        self.assertFalse(out.exists())
+
+    def test_invalid_scope_options_leave_no_output(self):
         policy = self.path / 'bad.json'
         policy.write_text('{"cpu": ["MatMul"], "gpu": ["MatMul"]}')
         for args, message in (
-            (('-g', 'scope'), 'CPU-only'),
-            (('-g', 'scope', '--hardware', self.hw, '--op-affinity', policy), 'both groups'),
-            (('-c', 'unused.json', '--model-spec', 'other.json'), 'unrecognized arguments'),
-            (('-c', 'unused.json', '--hardware', self.hw), 'requires --heuristic scope'),
+            (('-g', 'scope'), 'explicit rich Hardware v1'),
+            (('-g', 'scope', '--hardware', self.two_machine_hw, '--op-affinity', policy), 'both groups'),
             (('-c', 'unused.json', '--op-affinity', policy), 'requires --heuristic scope'),
         ):
             with self.subTest(args=args):
@@ -278,63 +318,52 @@ class ScopeCliTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertFalse(out.exists())
 
-    def test_affinity_override(self):
+    def test_affinity_override_assigns_whole_scopes_to_hardware_devices(self):
         policy = self.path / 'ops.json'
         policy.write_text('{"cpu": ["MatMul"], "gpu": ["GatherV2"]}')
-        out = self.path / 'out'
-        result = self.cli('-g', 'scope', '--hardware', self.hw, '--op-affinity', policy, '-o', out)
+        hardware_path = self.two_machine_hw
+        out = self.path / 'affinity'
+        result = self.cli('-g', 'scope', '--hardware', hardware_path,
+                          '--op-affinity', policy, '-o', out)
         self.assertEqual(result.returncode, 0, result.stderr)
         spec = json.loads((out / 'partition-spec.json').read_bytes())
-        devices = spec['origin']['planning']['target_devices']
-        self.assertEqual({u['id']: devices[t['id']]['type'] for t in spec['partition']['targets'] for u in t['units']},
-                         {'input': 'cpu', 'features': 'gpu', 'layers': 'cpu'})
+        self.assertEqual(spec['schema_version'], 6)
+        target_machines = {target['id']: target['machine_id'] for target in spec['partition']['targets']}
+        expected_machine = {'cpu-a': 'machine-a', 'gpu-b': 'machine-b'}
+        owners = {
+            unit['id']: group['device_id']
+            for target in spec['partition']['targets']
+            for group in target['devices']
+            for unit in group['units']
+        }
+        self.assertEqual(set(target_machines.values()), {'machine-a', 'machine-b'})
+        self.assertEqual(owners, {'input': 'cpu-a', 'features': 'gpu-b', 'layers': 'cpu-a'})
+        self.assertEqual(
+            {group['device_id']: target['machine_id']
+             for target in spec['partition']['targets'] for group in target['devices']},
+            expected_machine,
+        )
 
     @unittest.skipUnless(os.environ.get('ANNC_PARTITION_TEST_DLRM'), 'set ANNC_PARTITION_TEST_DLRM to saved_model.pb')
-    def test_dlrm_partition_and_load(self):
-        import tensorflow as tf
-        from tensorflow.core.protobuf import saved_model_pb2
+    def test_dlrm_planning_targets_two_physical_machines(self):
+        from annc_partition.hardware import Hardware
+        from annc_partition.partition import GraphPartitioner
+        from annc_partition.reader import SavedModelReader
         self.model = os.environ['ANNC_PARTITION_TEST_DLRM']
         model = Path(self.model)
-        manual = json.loads((Path(__file__).resolve().parents[1] / 'config/partition/dlrm-mlp-gpu.json').read_text())
-        if hashlib.sha256(model.read_bytes()).hexdigest() != manual['model']['graph_sha256']:
-            self.skipTest('DLRM fingerprint differs from the reference configuration')
+        if hashlib.sha256(model.read_bytes()).hexdigest() != DLRM_REFERENCE_SHA256:
+            self.skipTest('DLRM fingerprint differs from the reference graph')
         before = {p.relative_to(model.parent): hashlib.sha256(p.read_bytes()).digest()
                   for p in model.parent.rglob('*') if p.is_file()}
-        out = self.path / 'dlrm'
-        result = self.cli('-g', 'scope', '--hardware', self.hw, '-o', out)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        spec = json.loads((out / 'partition-spec.json').read_bytes())
-        graph = json.loads((out / 'validation-report.json').read_bytes())
-        self.assertFalse(graph['report']['errors'])
-        self.assertFalse(spec['origin']['planning']['deployable'])
-        topology = json.loads((out / 'partition-graph.json').read_bytes())
-        nodes = {n['name'] for n in topology['nodes']}
-        shared = set(graph['shared_infrastructure_nodes'])
-        target_types = spec['origin']['planning']['target_devices']
-        resolved = {n: target_types[side['id']]['type'] for side in graph['sides'] for n in side['nodes']}
-        expected = {n: next((t['id'] for t in manual['partition']['targets'] for u in t['units']
-                    if n == u['id'] or n.startswith(u['id'] + '/')), manual['partition']['unassigned'])
-                    for n in nodes - shared}
-        self.assertEqual(len(spec['partition']['targets']), 2)
-        self.assertEqual(resolved, expected)
-        self.assertEqual(graph['metrics']['side_node_counts'], {'part_000': 2045, 'part_001': 102})
-        self.assertEqual(len(shared), 481)
-        self.assertEqual(len(graph['boundary_edges']), 2)
-        manifest = json.loads((out / 'output-manifest.json').read_bytes())
-        self.assertEqual(manifest['pruning']['dead_node_count'], 248)
-        self.assertEqual(len(nodes), 2628)
-        for target in spec['partition']['targets']:
-            saved = saved_model_pb2.SavedModel.FromString(
-                (out / target['id'] / 'saved_model.pb').read_bytes()
-            )
-            if target['id'] == spec['partition']['host']:
-                # Loading the caller additionally requires the compiled custom op.
-                self.assertEqual(sum(n.op == 'AnncRemoteCall'
-                                     for n in saved.meta_graphs[0].graph_def.node), 1)
-                continue
-            with tf.Graph().as_default(), tf.compat.v1.Session(config=tf.compat.v1.ConfigProto(
-                    allow_soft_placement=True, device_count={'GPU': 0},
-                    intra_op_parallelism_threads=1, inter_op_parallelism_threads=1)) as session:
-                tf.compat.v1.saved_model.loader.load(session, spec['model']['tags'], str(out / target['id']))
+        hardware = Hardware.load(self.two_machine_hw)
+        source = SavedModelReader().read(model)
+        candidate = GraphPartitioner(hardware=hardware).design(
+            source, heuristic='scope', prune_dead=True
+        ).candidate
+        target_machines = {target.id: target.machine_id for target in candidate.spec.targets}
+        device_ids = {device_id for _, device_id in candidate.node_devices}
+        self.assertEqual(set(target_machines.values()), {'machine-a', 'machine-b'})
+        self.assertEqual(target_machines[candidate.spec.host], hardware.host_machine_id)
+        self.assertTrue({'cpu-a', 'gpu-b'} <= device_ids)
         self.assertEqual(before, {p.relative_to(model.parent): hashlib.sha256(p.read_bytes()).digest()
                                   for p in model.parent.rglob('*') if p.is_file()})

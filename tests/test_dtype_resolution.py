@@ -14,15 +14,13 @@ from annc_partition.common.errors import CommunicationCapabilityError, Partition
 from annc_partition.communication import CommunicationInserter, CommunicationPlanner
 from annc_partition.output import write_partitioned_model
 from annc_partition.partition import (
-    PartitionSpec,
     PartitionSpecResolver,
-    PartitionUnitSpec,
-    TargetSpec,
     ValidatedPlan,
 )
 from annc_partition.reader import GraphView, SavedModelReader, interface_from_fetches
 from annc_partition.reader.tensors import node_defs, observed_dtype
 from annc_partition.validate import PartitionValidator
+from tests.partition_fixtures import complete_spec, fixture_hardware
 
 try:
     import tensorflow  # noqa: F401
@@ -138,14 +136,12 @@ def _dtype_enum(name):
 
 def _two_targets(model):
     """``gpu/*`` is the non-host side; everything else stays on the host."""
-    return PartitionSpec(
-        graph_sha256=model.sha256,
-        targets=(
-            TargetSpec(id="cpu", units=()),
-            TargetSpec(id="gpu", units=(PartitionUnitSpec(kind="scope", id="gpu"),)),
-        ),
+    from annc_partition.partition import PartitionUnitSpec
+
+    return complete_spec(
+        model,
+        {"cpu": (), "gpu": (PartitionUnitSpec(kind="scope", id="gpu"),)},
         host="cpu",
-        unassigned="cpu",
         tags=("serve",),
     )
 
@@ -204,20 +200,26 @@ class BoundaryDtypeTests(unittest.TestCase):
         self._temp = tempfile.TemporaryDirectory()
         self.addCleanup(self._temp.cleanup)
         self.directory = Path(self._temp.name)
+        self.hardware = fixture_hardware(("cpu", "gpu"))
 
     def _design(self, nodes):
         """Resolve and validate ``gpu/*`` as the non-host side of a two-target cut."""
         model = SavedModelReader().read(write_inference_model(self.directory, nodes))
-        resolver = PartitionSpecResolver(model)
+        resolver = PartitionSpecResolver(model, self.hardware)
         candidate = resolver.resolve(_two_targets(model))
         report = PartitionValidator().validate(
-            candidate, resolver.view, model.graph_def, model.meta_graph
+            candidate, resolver.view, model.graph_def, model.meta_graph,
+            hardware=self.hardware,
         )
         return model, candidate, report
 
     def _codes(self, model, candidate):
         view = GraphView.from_graph_def(model.graph_def)
-        return {entry.code for entry in PartitionValidator().validate(candidate, view, model.graph_def).errors}
+        return {
+            entry.code for entry in PartitionValidator().validate(
+                candidate, view, model.graph_def, hardware=self.hardware
+            ).errors
+        }
 
     def _plan(self, model, candidate, report):
         self.assertEqual(report.errors, ())

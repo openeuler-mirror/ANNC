@@ -15,7 +15,10 @@ class MergeBindingTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.path = self.root / "partition.json"
-        self.payload = {"schema_version": 5, "model": {"tags": ["serve"]}, "partition": {"targets": [{"id": "cpu", "units": []}, {"id": "gpu", "units": []}], "host": "cpu", "unassigned": "cpu"}, "origin": {"note": "example"}}
+        self.payload = {"schema_version": 6, "model": {"tags": ["serve"]}, "partition": {"targets": [
+            {"id": "cpu", "machine_id": "machine-a", "devices": [{"device_id": "cpu-a", "units": [{"kind": "node", "id": "input"}]}]},
+            {"id": "gpu", "machine_id": "machine-b", "devices": [{"device_id": "gpu-b", "units": [{"kind": "node", "id": "gpu/out"}]}]},
+        ], "host": "cpu"}, "origin": {"note": "example"}}
         self.digest = "a" * 64
 
     def test_missing_empty_null_stale_hash_binding_preserves_other_fields(self):

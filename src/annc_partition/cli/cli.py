@@ -13,7 +13,7 @@ from annc_partition.partition import BUILTIN_HEURISTICS
 EPILOG = (
     "The spike validates split designs: one model, one candidate source, "
     "independent validation and AnncRemoteCall insertion. Execution and numeric "
-    "validation of split deployment run later, so every artifact stays deployable=false."
+    "validation run later, so every artifact stays deployable=false."
 )
 
 
@@ -47,7 +47,7 @@ class Cli(argparse.ArgumentParser):
             "-c",
             "--config",
             metavar="PATH",
-            help="PartitionSpec JSON file (schema v5); --merge atomically updates its model.graph_sha256 after merging",
+            help="PartitionSpec JSON file (schema v6); --merge atomically updates its model.graph_sha256 after merging",
         )
         source.add_argument(
             "-g",
@@ -55,11 +55,15 @@ class Cli(argparse.ArgumentParser):
             metavar="ID",
             choices=sorted(BUILTIN_HEURISTICS),
             help=f"built-in heuristic id: {sorted(BUILTIN_HEURISTICS)} "
-            "(scope uses rich CPU/GPU Hardware)",
+            "(scope uses the supplied framework Hardware)",
         )
         self.add_argument("--fetch", action="append", metavar="[NAME=]NODE[:PORT]",
                           help="public output for a signature-less model; repeat for multiple outputs")
-        self.add_argument("--hardware", metavar="PATH", help="rich v1 Hardware JSON with CPU/GPU devices, host and directed links; default is CPU-only diagnostic")
+        self.add_argument(
+            "--hardware", metavar="PATH",
+            help="framework rich v1 Hardware JSON (cpu/xpu/communication) "
+            "for machine and device placement",
+        )
         self.add_argument("--op-affinity", metavar="PATH", help="optional small cpu/gpu op-type policy JSON")
         self.add_argument("--merge", action="store_true", help="merge two SavedModels using a named-field boundary contract before partitioning")
         self.add_argument("--merge-model", metavar="SAVED_MODEL", help="secondary SavedModel protobuf (requires --merge)")
@@ -128,7 +132,7 @@ class Cli(argparse.ArgumentParser):
         return self._options["heuristic"]
 
     def get_hardware(self) -> str | None:
-        """Rich Hardware v1 path for Scope, if given."""
+        """Rich Hardware v1 path for partition planning, if given."""
         return self._options["hardware"]
 
     def get_sketch_options(self) -> dict[str, int | float | str]:
@@ -177,8 +181,8 @@ class Cli(argparse.ArgumentParser):
             self.error("--merge-recover requires --merge")
         if (args.merge_validation or args.merge_op_library) and not args.merge_recover:
             self.error("--merge-validation/--merge-op-library require --merge-recover")
-        if (args.hardware is not None or args.op_affinity is not None) and args.heuristic != "scope":
-            self.error("--hardware/--op-affinity requires --heuristic scope")
+        if args.op_affinity is not None and args.heuristic != "scope":
+            self.error("--op-affinity requires --heuristic scope")
         self._options = {
             "sketch_options": sketch_options,
             "fetches": args.fetch or [],

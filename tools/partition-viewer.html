@@ -374,7 +374,7 @@ function chooseArtifactFiles(descriptors){
 function validateArtifacts(payloads,hashes){
   for(const key of Object.keys(ARTIFACT_NAMES)){if(!payloads[key]||typeof payloads[key]!=="object")throw new Error(ARTIFACT_NAMES[key]+" 不是有效 JSON 对象");}
   if(payloads.graph.schema_version!==1&&payloads.graph.schema_version!==2)throw new Error("不支持的 partition graph schema_version");
-  if([1,2,3,4,5].includes(payloads.spec.schema_version)===false)throw new Error("不支持的 partition spec schema_version");
+  if(payloads.spec.schema_version!==6)throw new Error("partition spec schema_version 必须为 6");
   if(payloads.graph.schema_version===2){
     const nodes=payloads.graph.nodes;
     if(Array.isArray(nodes)&&nodes.some(node=>node&&node.side==="model"))throw new Error("partition-graph.json 的目标 id 不能使用保留值 model");
