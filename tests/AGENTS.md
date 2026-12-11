@@ -10,7 +10,7 @@
 
 - 代码相关提交：修改 `src/annc_partition/**/*.py` 可执行代码的提交。此类提交必须同时包含实现与测试，新增可执行代码行覆盖率 ≥ 80%；按提交和变更集聚合双重检查。
 - 测试分两层：UT 在进程内覆盖模块与组件契约，允许组合 reader/partition/validator/output，但不启动 subprocess、不执行图；E2E 以子进程黑盒调用 `python -m annc_partition`，覆盖 CLI、文件系统、原子发布和 TF 2.20 加载。
-- 默认测试离线、确定性、无外部服务；真实模型、TF 加载和慢用例用环境变量显式开启，缺失时 skip 并写明原因，不得静默通过。
+- 默认测试离线、确定性、无外部服务；库 API 的静态 Placeholder 导出只在明确传入设备绑定时测试，CLI 仍以通信产物为默认；真实模型、TF 加载和慢用例用环境变量显式开启，缺失时 skip 并写明原因，不得静默通过。
 - 测试环境固定 Python 3.11 + TF 2.20.x，不要求 GPU；设置 `CUDA_VISIBLE_DEVICES=""`、`TF_CPP_MIN_LOG_LEVEL=2`，不断言 TF 日志内容。
 - 测试不得修改输入模型或资源目录；不得伪造执行、数值或可部署结论。默认 E2E 必须断言 `deployable=false`、存在通信计划与 `AnncRemoteCall`；不再覆盖 Placeholder-only 或 legacy 外置 callee 产物。
 - E2E 用例不导入 `annc_partition` 业务模块；模型指纹用 `hashlib` 计算，配置从 CLI 产物或独立 payload 生成，保持黑盒。
@@ -83,7 +83,7 @@ python tests/tools/coverage_report.py --no-subprocess   # 快速，但 CLI 子�
 | `graph` | OpClassifier 五类分类（含未注册 custom）、GraphView 节点/边/控制边/端口、scope_index 祖先与前缀、colocation 组、控制流原子区域、共享基础设施闭包（变量、写、读、传递生产者、SaverDef/初始化 collection 根）、dtype/shape unknown、FunctionCatalog、自定义算子契约只填充未注册算子的输出 dtype、`io.output_types_attr` 逐节点读取（单个类型、类型列表、缺属性/不存类型报错）、同一算子不同节点各取各的类型、节点 `OutputTypes` 优先与矛盾报错 |
 | `partition` | 身份与 tags 校验、N 目标 node/scope 展开、多子图归入同一 target、未知/空作用域、设备组重叠拒绝、仅基础设施单元拒绝、控制流扩展记录、边界重算（数据/控制、dtype/shape、端口、未知 dtype；dtype 与 shape 均与通信阶段同源）、指标、空侧、显式与自动 scope、公开输入 host 约束、同一 target 内设备组归属、`resolve()/validate()` 分层、`plan()` 只生成不校验、`design()` 组合独立校验、`evaluate()` 失败与成功、`resolve()`/`evaluate()` 对自定义算子契约的透传 |
 | `validator` | 每个诊断码至少一例：`overlap`、`coverage`、`unknown_side`、`empty_side`、`shared_infrastructure_mismatch`、`shared_infrastructure_input`、`unresolved_input`、`control_flow_cut`、`colocation_cut`、`quotient_cycle`（host→device→host 合法链与真实区域环拒绝）、`boundary_edge_mismatch`、`control_flow_crossing`、`resource_crossing`、`save_restore_crossing`、`custom_crossing`（无契约、控制边跨界或端口超出契约声明的输出数）、`boundary_dtype_conflict`（契约类型或已注册算子的输出类型与消费端 OpDef 要求的输入类型不一致；控制输入不占数据输入位置，消费端未注册、类型无法确定或槽位未经图确认时不判定；独立校验入口拒绝未携带或违背契约 dtype 的候选边）、`boundary_dtype_unknown`、`boundary_signature_unknown`（warning）、info `custom_op_described`（数据边、端口在契约范围内且类型一致）；报告排序、severity 分组、JSON/字节序列化 |
-| `output` | 输出目录校验（等于输入目录、非目录、非空、空目录）、ConnectedPlan 双目标写出、AnncRemoteCall/callee 边界与共享基础设施、manifest `host`/`sides`/通信摘要、SignatureDef 与 Collection 删除记录、资源复制与 SHA、原子发布与失败清理、非法目标 id、确定性 protobuf 与 JSON 序列化；不再覆盖纯静态或纯远程输出 |
+| `output` | 输出目录校验（等于输入目录、非目录、非空、空目录）、ConnectedPlan 双目标写出、AnncRemoteCall/callee 边界与共享基础设施、manifest `host`/`sides`/通信摘要、SignatureDef 与 Collection 删除记录、资源复制与 SHA、原子发布与失败清理、非法目标 id、确定性 protobuf 与 JSON 序列化；库 API 静态输出覆盖显式设备绑定、普通张量边界、未知 dtype/控制边拒绝及元数据过滤，CLI 始终覆盖通信产物 |
 | `viewer` / `tools/partition-viewer.html` | 完整节点/内部边/控制边/shared 与各目标归属、稳定 graph JSON 与 SHA；目录消歧、四件一致性校验、`partition-spec.json` v6 接受与其他版本拒绝；环/自环布局、同侧连通分量不重叠、fit、内存 side 调整重算；按目标动态区域与图例、host 置首与目标 id 排序、跨目标切分边、共享置底、折叠后跨区域聚合边；大图默认区域展开与主组件展开、scope 前缀树/剪枝/标签、常量组聚合与 Top op 排除常量、override 优先级、自动下钻预算、聚合边样式、搜索展开上限、多层嵌套 bounds、宽 rank 换行/高瘦平衡；固定 HTML 无模型数据 |
 | `inspect` / `communication` | 报告字段、设备/算子/custom op、全部告警分支、`format_text` 文本渲染、`ModelReadError` 转 `InspectError`；通信：默认签名与唯一签名解析、无签名/多非默认签名拒绝、调用区域划分与 host→device→host 合法链、多输入多输出、非零端口、未知秩/动态维度、schema v2 计划稳定序列化、caller/callee 重写、签名重建、独立复核、部署配置与线协议转换 |
 
@@ -239,3 +239,4 @@ diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
 | 边界 dtype 统一按 OpDef 解析：切分阶段复用 `reader/tensors.py` 的 `observed_dtype()` 与 `observed_shape()`，边界 dtype 与 shape 同通信计划一致，`boundary_dtype_conflict` 推广到全部边界边；新增 `tests/test_dtype_resolution.py`（8 个用例，期望值逐一对照 TensorFlow 自身推断），合成夹具改为 OpDef 真实属性；新增可执行行覆盖率 98.5%；基线更新为 407 测试 / 88.8% | 2026-12-09 | @zcode |
 | 检视修复（边界 dtype）：消费端类型属性是当前运行时不认识的枚举时，`_consumer_input_dtype()` 返回不判定而不是抛 `TypeError`，CLI 恢复为诊断而非 traceback；并入消费端无法判定的用例；基线更新为 407 测试 / 88.8%（4702/5296） | 2026-12-09 | @zcode |
 | 检视修复（边界 dtype，第二批）：输出宽度取节点属性或 OpDef 默认值，并与端口数解析共用为 `output_arity()`；引用型输出保留 `_ref`；`shape` 属性仅对占位符生效；消费端槽位按消费节点一次映射；候选边 dtype 与契约核对；dtype 类诊断的 `subject` 统一为边界张量。新增 4 个用例，SplitV 夹具改为可执行；基线更新为 411 测试 / 88.9%（4715/5302） | 2026-12-10 | @zcode |
+| 输出 API 可选静态导出：迁入显式设备绑定与 Placeholder 边界写出，ConnectedPlan PB 保持原样；新增静态契约测试并同步规则 | 2026-12-11 | @codex |

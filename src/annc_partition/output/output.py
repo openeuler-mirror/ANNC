@@ -1,17 +1,29 @@
-"""Materialize one validated communication plan as independent SavedModels."""
+"""Materialize validated static or connected plans as independent SavedModels."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from annc_partition.common.errors import PlannerError, stable_json_bytes
+from annc_partition.common.graph_metadata import (
+    filter_collections,
+    reference_present as _reference_present,
+    tensor_node as _tensor_node,
+    tensor_port as _tensor_port,
+)
 from annc_partition.output.viewer import partition_graph_bytes
+from annc_partition.output.deployment import (
+    DeviceBindingError,
+    bind_saved_model,
+    prepare_bindings,
+)
 from annc_partition.partition import ValidatedPlan, spec_sha256
 from annc_partition.partition.spec import is_valid_target_id
 from annc_partition.reader import SavedModelFile
@@ -23,7 +35,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RESOURCE_DIRS = ("variables", "assets", "assets.extra")
-
 
 class OutputError(PlannerError):
     """Materialization failure; no partial output is claimed."""
@@ -51,18 +62,47 @@ class SideSummary:
         }
 
 
+@dataclass(frozen=True)
+class _StaticSideSummary(SideSummary):
+    boundary_input_map: tuple[tuple[str, str], ...] = ()
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return {
+            **super().to_json_dict(),
+            "boundary_input_map": dict(self.boundary_input_map),
+        }
+
+
 def write_partitioned_model(
     model: SavedModelFile,
     plan: ValidatedPlan,
     output_dir: str | Path,
     *,
-    connected: "ConnectedPlan",
+    connected: "ConnectedPlan | None" = None,
+    device_bindings: Any = None,
     custom_ops: Any = None,
 ) -> Path:
-    """Write connected target models and their audit artifacts atomically."""
+    """Atomically export partitions before or after communication rewriting.
+
+    With no connected plan, construct static target graphs with Placeholder
+    inputs. Otherwise write the supplied connected models and communication
+    audit artifacts unchanged. Static exports require explicit local device
+    bindings; communication placement is handled separately. Both forms keep
+    deployable=false.
+    """
+    if connected is None and not isinstance(plan, ValidatedPlan):
+        raise OutputError("static export requires a ValidatedPlan")
     if custom_ops is None:
         custom_ops = getattr(plan, "custom_ops", None)
     source_model = plan.model if plan.model is not None else model
+    bindings = None
+    hardware = plan.hardware
+    if connected is None:
+        _check_static_binding(source_model, plan)
+        try:
+            bindings = prepare_bindings(plan, hardware, device_bindings)
+        except DeviceBindingError as exc:
+            raise OutputError(str(exc)) from exc
     target = Path(output_dir)
     _ensure_available(target, source_model.path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -71,7 +111,7 @@ def write_partitioned_model(
         shutil.rmtree(staging)
     try:
         staging.mkdir()
-        sides = _write_sides(source_model, plan, staging, connected)
+        sides = _write_sides(source_model, plan, staging, connected, bindings, hardware)
         (staging / "partition-spec.json").write_bytes(
             plan.candidate.spec.serialize()
         )
@@ -79,32 +119,18 @@ def write_partitioned_model(
         (staging / "validation-report.json").write_bytes(report_bytes)
         graph_bytes = partition_graph_bytes(source_model, plan)
         (staging / "partition-graph.json").write_bytes(graph_bytes)
-        (staging / "communication-plan.json").write_bytes(
-            connected.plan.serialize()
-        )
         notes = [
+            "cross-target tensors are exposed as Placeholder inputs; no "
+            "communication protocol is selected",
+            "deployable stays false until communication insertion and "
+            "numeric validation",
+        ] if connected is None else [
             "AnncRemoteCall nodes replace cross-target Placeholder inputs",
             "communication-plan.json is deployment-free; endpoints are supplied "
             "by each container at startup",
             "deployable stays false until a two-container run reports "
             "numerically validated outputs",
         ]
-        if plan.pruned_nodes:
-            roots = (
-                "the resolved public interface"
-                if plan.resolved_interface is not None
-                else "SignatureDef outputs"
-            )
-            notes.append(
-                f"{len(plan.pruned_nodes)} dead node(s) unreachable from "
-                f"{roots} were pruned before partitioning"
-            )
-        if custom_ops is not None:
-            origin = custom_ops.path or "an in-memory description"
-            notes.append(
-                f"{len(custom_ops.ops)} custom op(s) are described by {origin}; "
-                "their declared outputs may cross boundaries"
-            )
         manifest = {
             "source": {
                 "path": source_model.path,
@@ -114,13 +140,6 @@ def write_partitioned_model(
             "graph_sha256": plan.graph_sha256,
             "tags": list(plan.tags),
             "host": plan.candidate.host,
-            "interface": {
-                "source": connected.plan.interface.source,
-                "signature_name": connected.plan.interface.signature_name,
-                "mapping_sha256": interface_mapping_sha256(
-                    connected.plan.interface
-                ),
-            },
             "partition_spec_sha256": spec_sha256(plan.candidate.spec),
             "validation_report_sha256": hashlib.sha256(report_bytes).hexdigest(),
             "partition_graph_sha256": hashlib.sha256(graph_bytes).hexdigest(),
@@ -133,8 +152,35 @@ def write_partitioned_model(
                 side: resources for side, (_, resources) in sides.items()
             },
             "notes": notes,
-            "communication": _communication_summary(connected),
         }
+        if custom_ops is not None:
+            manifest["custom_ops"] = custom_ops.to_json_dict()
+        if connected is None:
+            manifest['device_bindings'] = {}
+            for side in sides:
+                artifact_bytes = (staging / side / 'device-binding.json').read_bytes()
+                artifact = json.loads(artifact_bytes)
+                manifest['device_bindings'][side] = {
+                    'machine_id': artifact['machine_id'],
+                    'devices': artifact['devices'],
+                    'generated_device_id': artifact['generated_device_id'],
+                    'generated_node_count': len(artifact['generated_nodes']),
+                    'artifact_sha256': hashlib.sha256(artifact_bytes).hexdigest(),
+                    'unresolved_shared_node_count': len(artifact['unresolved_shared_nodes']),
+                }
+            notes.append('device declarations are bound offline; device visibility, initialization and execution remain unverified')
+        if connected is not None:
+            (staging / "communication-plan.json").write_bytes(
+                connected.plan.serialize()
+            )
+            manifest["interface"] = {
+                "source": connected.plan.interface.source,
+                "signature_name": connected.plan.interface.signature_name,
+                "mapping_sha256": interface_mapping_sha256(
+                    connected.plan.interface
+                ),
+            }
+            manifest["communication"] = _communication_summary(connected)
         if plan.pruned_nodes:
             manifest["pruning"] = {
                 "dead_node_count": len(plan.pruned_nodes),
@@ -142,8 +188,22 @@ def write_partitioned_model(
                     stable_json_bytes(list(plan.pruned_nodes))
                 ).hexdigest(),
             }
+            if connected is not None:
+                roots = (
+                    "the resolved public interface"
+                    if plan.resolved_interface is not None
+                    else "SignatureDef outputs"
+                )
+                notes.append(
+                    f"{len(plan.pruned_nodes)} dead node(s) unreachable from "
+                    f"{roots} were pruned before partitioning"
+                )
         if custom_ops is not None:
-            manifest["custom_ops"] = custom_ops.to_json_dict()
+            origin = custom_ops.path or "an in-memory description"
+            notes.append(
+                f"{len(custom_ops.ops)} custom op(s) are described by {origin}; "
+                "their declared outputs may cross boundaries"
+            )
         (staging / "output-manifest.json").write_bytes(
             stable_json_bytes(manifest)
         )
@@ -153,8 +213,28 @@ def write_partitioned_model(
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    logger.info("wrote connected SavedModels to %s", target)
+    if connected is None:
+        logger.info("wrote static SavedModels to %s (deployable=false)", target)
+    else:
+        logger.info("wrote connected SavedModels to %s", target)
     return target
+
+
+def _check_static_binding(model: SavedModelFile, plan: ValidatedPlan) -> None:
+    if not (model.sha256 == plan.graph_sha256
+            == plan.candidate.spec.graph_sha256):
+        raise OutputError(
+            "static export model identity must match the validated plan and spec"
+        )
+    source_tags = set(model.tags)
+    spec_tags = plan.candidate.spec.tags
+    if (source_tags != set(plan.tags)
+            or spec_tags is not None and source_tags != set(spec_tags)
+            or source_tags != set(model.meta_graph.meta_info_def.tags)):
+        raise OutputError(
+            "static export tags must match the selected model, validated plan "
+            "and spec"
+        )
 
 
 def _communication_summary(connected: "ConnectedPlan") -> dict[str, Any]:
@@ -206,30 +286,49 @@ def _write_sides(
     model: SavedModelFile,
     plan: ValidatedPlan,
     staging: Path,
-    connected: "ConnectedPlan",
+    connected: "ConnectedPlan | None",
+    bindings: dict | None,
+    hardware: Any,
 ) -> dict[str, tuple[SideSummary, list[dict[str, Any]]]]:
     results: dict[str, tuple[SideSummary, list[dict[str, Any]]]] = {}
-    for item in connected.models:
-        side = item.target
+    items = plan.candidate.sides if connected is None else connected.models
+    for item in items:
+        side = item.id if connected is None else item.target
         if not is_valid_target_id(side):
             raise OutputError(
                 f"target id {side!r} is not a safe output directory name"
             )
         side_dir = staging / side
         side_dir.mkdir()
-        (side_dir / "saved_model.pb").write_bytes(item.saved_model_bytes)
+        if connected is None:
+            data, summary = _static_side_model(model, plan, side)
+        else:
+            data = item.saved_model_bytes
+            summary = SideSummary(
+                saved_model_sha256=item.sha256,
+                compute_node_count=len(plan.candidate.side_nodes(side)),
+                infrastructure_node_count=len(
+                    plan.candidate.shared_infrastructure_nodes
+                ),
+                boundary_inputs=item.boundary_inputs,
+                signatures_removed=item.signatures_removed,
+                collections_removed=item.collections_removed,
+            )
+        if connected is None:
+            try:
+                data, artifact = bind_saved_model(
+                    data, plan, side, bindings, hardware
+                )
+            except DeviceBindingError as exc:
+                raise OutputError(str(exc)) from exc
+            summary = replace(
+                summary, saved_model_sha256=hashlib.sha256(data).hexdigest()
+            )
+            (side_dir / "device-binding.json").write_bytes(
+                stable_json_bytes(artifact)
+            )
+        (side_dir / "saved_model.pb").write_bytes(data)
         resources = _copy_resources(Path(model.path).parent, side_dir)
-        compute = plan.candidate.side_nodes(side)
-        summary = SideSummary(
-            saved_model_sha256=item.sha256,
-            compute_node_count=len(compute),
-            infrastructure_node_count=len(
-                plan.candidate.shared_infrastructure_nodes
-            ),
-            boundary_inputs=item.boundary_inputs,
-            signatures_removed=item.signatures_removed,
-            collections_removed=item.collections_removed,
-        )
         if summary.signatures_removed:
             logger.warning(
                 "%s: %d SignatureDef(s) removed; see output-manifest.json",
@@ -248,12 +347,195 @@ def _write_sides(
             side,
             summary.compute_node_count,
             summary.infrastructure_node_count,
-            len(item.call_ids),
+            0 if connected is None else len(item.call_ids),
             len(summary.boundary_inputs),
             len(resources),
         )
         results[side] = (summary, resources)
     return results
+
+
+def _static_side_model(
+    model: SavedModelFile, plan: ValidatedPlan, side: str
+) -> tuple[bytes, SideSummary]:
+    saved_model = model.copy_saved_model()
+    meta = saved_model.meta_graphs[model.meta_graph_index]
+    graph_def, boundary_input_map = _static_side_graph_def(
+        meta.graph_def, plan, side
+    )
+    meta.graph_def.CopyFrom(graph_def)
+    _remap_boundary_metadata(meta, boundary_input_map)
+    boundary_inputs = tuple(sorted({
+        _tensor_node(ref) for ref in boundary_input_map.values()
+    }))
+    compute_nodes = plan.candidate.side_nodes(side)
+    present = (
+        set(compute_nodes)
+        | set(plan.candidate.shared_infrastructure_nodes)
+        | set(boundary_inputs)
+    )
+    removed = _filter_signatures(meta, present)
+    removed_collections = filter_collections(
+        meta, present, check_placeholder_ports=True
+    )
+    data = saved_model.SerializeToString(deterministic=True)
+    summary = _StaticSideSummary(
+        saved_model_sha256=hashlib.sha256(data).hexdigest(),
+        compute_node_count=len(compute_nodes),
+        infrastructure_node_count=len(
+            plan.candidate.shared_infrastructure_nodes
+        ),
+        boundary_inputs=boundary_inputs,
+        signatures_removed=tuple(sorted(removed)),
+        collections_removed=removed_collections,
+        boundary_input_map=tuple(sorted(boundary_input_map.items())),
+    )
+    return data, summary
+
+
+def _static_side_graph_def(
+    source: Any, plan: ValidatedPlan, side: str
+) -> tuple[Any, dict[str, str]]:
+    from tensorflow.core.framework import graph_pb2
+    from tensorflow.python.framework import dtypes
+
+    compute = frozenset(plan.candidate.side_nodes(side))
+    keep = compute | frozenset(plan.candidate.shared_infrastructure_nodes)
+    graph_def = graph_pb2.GraphDef()
+    for node in source.node:
+        if node.name in keep:
+            graph_def.node.add().CopyFrom(node)
+    if source.HasField("library"):
+        graph_def.library.CopyFrom(source.library)
+    if source.HasField("versions"):
+        graph_def.versions.CopyFrom(source.versions)
+
+    boundary_dtypes: dict[str, str] = {}
+    for edge in plan.candidate.boundary_edges:
+        if edge.target_side != side or edge.source in keep:
+            continue
+        if edge.control:
+            raise OutputError(
+                f"{side}: control boundary edge {edge.source!r} -> "
+                f"{edge.target!r} needs a communication plan"
+            )
+        if edge.dtype is None:
+            raise OutputError(
+                f"{side}: boundary tensor {edge.tensor!r} has no known dtype"
+            )
+        boundary_dtypes.setdefault(
+            f"{edge.source}:{_tensor_port(edge.tensor)}", edge.dtype
+        )
+
+    # One Placeholder has one output. Preserve port zero's old name and give
+    # every other boundary tensor its own collision-free node in the copy.
+    reserved = {node.name for node in source.node}
+    boundary_input_map = {}
+    for tensor, dtype in sorted(boundary_dtypes.items()):
+        producer, _, port = tensor.rpartition(":")
+        name = producer
+        if port != "0":
+            base = f"annc_boundary/{producer}/port_{port}"
+            name, suffix = base, 0
+            while name in reserved:
+                suffix += 1
+                name = f"{base}_{suffix}"
+        reserved.add(name)
+        node = graph_def.node.add()
+        node.name = name
+        node.op = "Placeholder"
+        node.attr["dtype"].type = dtypes.as_dtype(dtype).as_datatype_enum
+        boundary_input_map[tensor] = f"{name}:0"
+
+    for node in graph_def.node:
+        for index, ref in enumerate(node.input):
+            if not ref.startswith("^") and _tensor_port(ref) != 0:
+                replacement = boundary_input_map.get(
+                    f"{_tensor_node(ref)}:{_tensor_port(ref)}"
+                )
+                if replacement is not None:
+                    node.input[index] = replacement
+
+    names = {node.name for node in graph_def.node}
+    assigned_elsewhere = {
+        name for assignment in plan.candidate.sides
+        if assignment.id != side for name in assignment.nodes
+    }
+    for node in graph_def.node:
+        # Cross-partition colocation was checked against the declared physical
+        # device. A reference to a node in another exported graph cannot be
+        # resolved by TensorFlow's local importer. Preserve local constraints.
+        classes = node.attr.get("_class")
+        if classes is not None:
+            retained = [
+                value for value in classes.list.s
+                if not value.startswith(b"loc:@")
+                or value[5:].decode("utf-8", errors="replace") in names
+                or value[5:].decode("utf-8", errors="replace")
+                not in assigned_elsewhere
+            ]
+            if len(retained) != len(classes.list.s):
+                del classes.list.s[:]
+                classes.list.s.extend(retained)
+                if not retained:
+                    del node.attr["_class"]
+        for ref in node.input:
+            base = ref.lstrip("^").rsplit(":", 1)[0]
+            if base not in names:
+                raise OutputError(
+                    f"{side}: node {node.name!r} references unresolved input "
+                    f"{ref!r}"
+                )
+    return graph_def, boundary_input_map
+
+
+def _remap_boundary_metadata(meta: Any, mapping: dict[str, str]) -> None:
+    """Keep tensor references consistent with nonzero-port placeholders."""
+    def remap(ref):
+        if ref.startswith("^") or _tensor_port(ref) == 0:
+            return ref
+        return mapping.get(f"{_tensor_node(ref)}:{_tensor_port(ref)}", ref)
+
+    for signature in meta.signature_def.values():
+        for info in (*signature.inputs.values(), *signature.outputs.values()):
+            if info.WhichOneof("encoding") == "name":
+                info.name = remap(info.name)
+            elif info.WhichOneof("encoding") == "coo_sparse":
+                sparse = info.coo_sparse
+                sparse.values_tensor_name = remap(sparse.values_tensor_name)
+                sparse.indices_tensor_name = remap(sparse.indices_tensor_name)
+                sparse.dense_shape_tensor_name = remap(sparse.dense_shape_tensor_name)
+    for collection in meta.collection_def.values():
+        for index, ref in enumerate(collection.node_list.value):
+            collection.node_list.value[index] = remap(ref)
+
+
+def _filter_signatures(meta: Any, present: set[str]) -> list[str]:
+    placeholders = {
+        node.name for node in meta.graph_def.node
+        if node.op in {"Placeholder", "PlaceholderWithDefault"}
+    }
+    removed: list[str] = []
+    for key in list(meta.signature_def):
+        signature = meta.signature_def[key]
+        tensors = list(signature.inputs.values()) + list(
+            signature.outputs.values()
+        )
+        references = []
+        for info in tensors:
+            if info.WhichOneof("encoding") == "coo_sparse":
+                sparse = info.coo_sparse
+                references.extend((
+                    sparse.values_tensor_name, sparse.indices_tensor_name,
+                    sparse.dense_shape_tensor_name,
+                ))
+            else:
+                references.append(info.name)
+        if all(_reference_present(ref, present, placeholders) for ref in references):
+            continue
+        removed.append(key)
+        del meta.signature_def[key]
+    return removed
 
 
 def _copy_resources(source_dir: Path, side_dir: Path) -> list[dict[str, Any]]:
