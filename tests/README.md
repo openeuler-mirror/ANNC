@@ -172,6 +172,7 @@ bash tests/FileCheck/run.sh
 | `unit/ort_ep/annc_ep_execution_test.cpp` | L0 | EP 执行上下文错误记账（fake OrtApi） |
 | `FileCheck/**/*.mlir` | L1 | pass/IR 行为 |
 | `integration/annc_partition/test_cli.py` | L2 | 切分 CLI 查询、任务各阶段失败（参数/能力/配置/模型接入占位）及无副作用 |
+| `integration/annc_driver/test_driver_options.py` | L2 | `annc` 驱动参数契约：取值选项缺值/后跟选项、未知短选项；编译探针直接包含 `DriverOptions.h`，不需要构建产物 |
 | `integration/onnx2atir/test_onnx_frontend.py` | L2 | `annc-onnx2atir` CLI 契约 |
 | `integration/onnx2stablehlo/test_toolchain_build.py` | L2/build | LLVM 兼容补丁与锁定的 ONNX-MLIR、StableHLO 源码匹配 |
 | `integration/cmake/test_kdnn_build.py` | L2 | `cmake/ThirdPartyKDNN.cmake` import 能力探测 |

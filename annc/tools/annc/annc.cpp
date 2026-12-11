@@ -11,6 +11,8 @@
 #include <chrono>
 #include <unistd.h>
 
+#include "DriverOptions.h"
+
 namespace fs = std::filesystem;
 
 using namespace std;
@@ -179,81 +181,6 @@ public:
     static bool executeCommand(const string& command) {
         string output;
         return executeCommand(command, output);
-    }
-};
-
-// 
-class CompilationConfig {
-public:
-    string inputFile;
-    string outputFile;
-    string testFile;
-    string programDir;
-    string packedRhsC;
-    string kernelLibPath;
-    bool verbose = false;
-    bool sharedLibrary = false;
-    vector<string> extraArgs;
-    vector<string> linkObjects;
-    string mLirSymbolName = "annc";  // step4.o_mlirannc
-    int M = 0, K = 0, N = 0;  // .mlir
-
-    CompilationConfig() = default;
-    
-    void parseArgs(int argc, char **argv) {
-        programDir = fs::path(argv[0]).parent_path().string();
-        for (int i = 1; i < argc; i++) {
-            string arg = argv[i];
-            if (arg == "-v" || arg == "--verbose") {
-                verbose = true;
-            } else if (arg == "-o") {
-                if (i + 1 < argc) {
-                    outputFile = argv[++i];
-                }
-            } else if (arg == "-t" || arg == "--test") {
-                if (i + 1 < argc) {
-                    testFile = argv[++i];
-                }
-            } else if (arg == "--kernel-lib-path") {
-                if (i + 1 < argc) {
-                    kernelLibPath = argv[++i];
-                }
-            } else if (arg == "--packed-rhs-c") {
-                if (i + 1 < argc) {
-                    packedRhsC = argv[++i];
-                }
-            } else if (arg == "--shared" || arg == "-shared") {
-                sharedLibrary = true;
-            } else if (arg.find("--") == 0) {
-                extraArgs.push_back(arg);
-            } else if (inputFile.empty()) {
-                inputFile = arg;
-            }
-        }
-        
-        if (inputFile.empty()) {
-            throw runtime_error("Input file not specified");
-        }
-
-        if (kernelLibPath.empty()) {
-            kernelLibPath = getKernelLibPath();
-        }
-        if (!fs::is_directory(kernelLibPath)) {
-            throw runtime_error("Kernel library directory does not exist: " +
-                                kernelLibPath);
-        }
-
-        if (outputFile.empty()) {
-            if (sharedLibrary) {
-                outputFile = fs::path(inputFile).stem().string() + ".so";
-            } else {
-                outputFile = fs::path(inputFile).stem().string() + ".out";
-            }
-        }
-        
-        if (testFile.empty()) {
-            testFile = "test.c";
-        }
     }
 };
 
