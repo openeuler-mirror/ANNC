@@ -78,6 +78,8 @@ class PartitionValidator:
         view: GraphView,
         graph_def: Any,
         meta_graph: Any = None,
+        *,
+        hardware: Any = None,
     ) -> ValidationReport:
         entries: list[ReportEntry] = []
         sides = {
@@ -99,7 +101,17 @@ class PartitionValidator:
         self._check_references(view, entries)
         self._check_infrastructure_inputs(view, infrastructure, entries)
         self._check_control_flow(view, side_of, entries)
-        self._check_colocation(view, graph_def, side_of, entries)
+        from annc_partition.validate.placement import check_placement
+        placement = check_placement(
+            candidate,
+            view,
+            infrastructure,
+            hardware,
+            lambda severity, code, subject, message: self._entry(
+                entries, severity, code, subject, message
+            ),
+        )
+        self._check_colocation(view, graph_def, side_of, entries, placement)
         self._check_quotient(view, side_of, compute, entries)
         self._check_boundary_edges(
             candidate, view, side_of, compute, entries
@@ -249,18 +261,24 @@ class PartitionValidator:
         graph_def: Any,
         side_of: dict[str, str],
         entries: list,
+        placement=None,
     ) -> None:
         from annc_partition.reader.graph import colocation_groups
 
         for group_id, members in colocation_groups(graph_def):
-            sides = {side_of[name] for name in members if name in side_of}
-            if len(sides) > 1:
+            group = set(members) | {group_id}
+            sides = {side_of[name] for name in group if name in side_of}
+            locations = placement["node_locations"] if placement is not None else {}
+            devices = {locations[name] for name in group if name in locations}
+            if len(sides) > 1 or len(devices) > 1:
                 self._entry(
                     entries,
                     "error",
                     "colocation_cut",
                     group_id,
-                    f"colocation group spans {sorted(sides)}; members={members[:10]}",
+                    f"colocation group spans {sorted(sides)}"
+                    + (f" and devices {sorted(devices)}" if len(devices) > 1 else "")
+                    + f"; members={members[:10]}",
                 )
 
     def _check_quotient(

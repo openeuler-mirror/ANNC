@@ -75,10 +75,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Step 3: resolve the manual or heuristic PartitionSpec into one candidate;
     # assignment and control-flow failures exit before validation.
     try:
+        hardware = cli.get_hardware()
+        if hardware is not None:
+            from annc_partition.hardware import Hardware
+            hardware = Hardware.load(hardware)
         heuristic = cli.get_heuristic()
         if heuristic == "scope":
             heuristic = ScopeHeuristic(
-                hardware=cli.get_hardware(),
+                hardware=hardware,
                 op_affinity=cli.get_op_affinity(),
             )
         elif heuristic in {"sketch", "sketch-v2"}:
@@ -90,7 +94,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # Keep CLI stdout reserved for the ANNC result.
                 sink = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
                 stack.enter_context(redirect_stdout(sink))
-            draft = GraphPartitioner().plan(
+            draft = GraphPartitioner(hardware=hardware).plan(
                 model,
                 config_path=partition_config,
                 fetches=cli.get_fetches(),
@@ -108,6 +112,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         draft.view,
         draft.model.graph_def,
         draft.model.meta_graph,
+        hardware=hardware,
     )
     if report.errors:
         return _fail(

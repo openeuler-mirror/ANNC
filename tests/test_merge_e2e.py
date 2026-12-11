@@ -11,10 +11,31 @@ import unittest
 
 from tensorflow.core.protobuf import saved_model_pb2
 
+
+def merge_hardware_payload(cpu_only=False):
+    """Rich deployment facts for a host-only or host-plus-GPU merge test."""
+    return {
+        "schema_version": 1,
+        "host_device_id": "cpu",
+        "cpu": {"devices": [{"id": "cpu", "physical_node_id": "cpu"}]},
+        "xpu": {"devices": [] if cpu_only else [
+            {"id": "gpu", "physical_node_id": "gpu", "kind": "gpu"}
+        ]},
+        "communication": {
+            "physical_nodes": [{"id": "cpu"}] if cpu_only else [
+                {"id": "cpu"}, {"id": "gpu"}
+            ],
+            "links": [] if cpu_only else [
+                {"id": "cpu-gpu", "endpoint_device_ids": ["cpu", "gpu"], "directed": True}
+            ],
+        },
+    }
+
+
 try:
-    from tests.helpers import add_identity_outputs, merge_partition_spec, run_python, write_merge_pair
+    from tests.helpers import add_identity_outputs, write_merge_pair
 except ImportError:
-    from helpers import add_identity_outputs, merge_partition_spec, run_python, write_merge_pair
+    from helpers import add_identity_outputs, write_merge_pair
 
 
 class MergeCliTests(unittest.TestCase):
@@ -27,26 +48,39 @@ class MergeCliTests(unittest.TestCase):
         self.primary, self.secondary, contract = write_merge_pair(sources)
         self.contract = self.root / "merge.json"
         self.contract.write_text(json.dumps(contract))
+        self.hardware = self.root / "hardware.json"
+        self.hardware.write_text(json.dumps(merge_hardware_payload()))
+        self.cpu_hardware = self.root / "cpu-hardware.json"
+        self.cpu_hardware.write_text(json.dumps(merge_hardware_payload(cpu_only=True)))
         self.env = {**os.environ, "TF_CPP_MIN_LOG_LEVEL": "3", "CUDA_VISIBLE_DEVICES": ""}
 
-    def run_cli(self, output, *args):
-        return subprocess.run([sys.executable, "-m", "annc_partition", self.primary, "--merge", "--merge-model", self.secondary, "--merge-config", str(self.contract), "--merge-output", str(output), "-o", str(self.root / "partitioned"), *args], capture_output=True, text=True, timeout=120, env=self.env)
+    def run_cli(self, output, *args, hardware=None):
+        return subprocess.run([sys.executable, "-m", "annc_partition", self.primary,
+            "--hardware", str(hardware or self.hardware), "--merge", "--merge-model",
+            self.secondary, "--merge-config", str(self.contract), "--merge-output",
+            str(output), "-o", str(self.root / "partitioned"), *args],
+            capture_output=True, text=True, timeout=120, env=self.env)
 
     def run_script(self, script, *args):
-        return run_python(self, script, *args)
+        result = subprocess.run([sys.executable, "-c", script, *map(str, args)], capture_output=True, text=True, timeout=120, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
 
     def preview(self):
         output = self.root / "preview"
-        result = self.run_cli(output, "-g", "scope")
+        result = self.run_cli(output, "-g", "scope", hardware=self.cpu_hardware)
         self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("CPU-only", result.stderr)
+        self.assertIn("requires CPU and GPU devices", result.stderr)
         self.assertTrue((output / "merge-report.json").exists())
         self.assertFalse((self.root / "partitioned").exists())
         return output / "saved_model.pb"
 
     def test_full_merge_partition_and_source_immutability(self):
         before = [Path(p).read_bytes() for p in (self.primary, self.secondary)]
-        spec = merge_partition_spec("gpu")
+        spec = {"schema_version": 6, "model": {}, "partition": {"targets": [
+            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "scope", "id": "cpu"}, {"kind": "node", "id": "input"}]}]},
+            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}]},
+        ], "host": "cpu"}}
         config = self.root / "partition.json"
         config.write_text(json.dumps(spec))
         merged = self.root / "merged"
@@ -66,7 +100,10 @@ class MergeCliTests(unittest.TestCase):
         self.assertEqual(before, [Path(p).read_bytes() for p in (self.primary, self.secondary)])
 
     def test_split_failure_keeps_updated_config_and_merged_model(self):
-        spec = {"schema_version": 5, "model": {"graph_sha256": "old-hash"}, "partition": {"targets": [{"id": "cpu", "units": []}, {"id": "gpu", "units": [{"kind": "scope", "id": "absent"}]}], "host": "cpu", "unassigned": "cpu"}}
+        spec = {"schema_version": 6, "model": {"graph_sha256": "old-hash"}, "partition": {"targets": [
+            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "scope", "id": "cpu"}]}]},
+            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "scope", "id": "absent"}]}]},
+        ], "host": "cpu"}}
         config = self.root / "partition.json"
         config.write_text(json.dumps(spec))
         merged = self.root / "merged"
@@ -83,10 +120,16 @@ class MergeCliTests(unittest.TestCase):
         result = self.run_cli(self.root / "merged", "-c", str(config))
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(config.read_text(), invalid)
-        spec = {"schema_version": 5, "model": {"graph_sha256": "0" * 64}, "partition": {"targets": [{"id": "cpu", "units": []}, {"id": "gpu", "units": []}], "host": "cpu", "unassigned": "cpu"}}
+        spec = {"schema_version": 6, "model": {"graph_sha256": "0" * 64}, "partition": {"targets": [
+            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "scope", "id": "cpu"}]}]},
+            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}]},
+        ], "host": "cpu"}}
         config.write_text(json.dumps(spec))
         original = config.read_bytes()
-        result = subprocess.run([sys.executable, "-m", "annc_partition", self.primary, "-c", str(config), "-o", str(self.root / "plain")], capture_output=True, text=True, timeout=120, env=self.env)
+        result = subprocess.run([sys.executable, "-m", "annc_partition", self.primary,
+            "--hardware", str(self.hardware), "-c", str(config), "-o",
+            str(self.root / "plain")], capture_output=True, text=True,
+            timeout=120, env=self.env)
         self.assertEqual(result.returncode, 2)
         self.assertIn("does not match", result.stderr)
         self.assertEqual(config.read_bytes(), original)

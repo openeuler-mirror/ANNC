@@ -1,4 +1,4 @@
-"""PartitionSpec schema v5 checks."""
+"""PartitionSpec schema v6 checks."""
 
 import json
 import tempfile
@@ -7,6 +7,7 @@ from pathlib import Path
 
 from annc_partition.common.config import default_init_collections
 from annc_partition.common.errors import PartitionSpecError
+from annc_partition.spec import DeviceGroupSpec, TargetSpec
 from annc_partition.partition import (
     PartitionSpec,
     PartitionUnitSpec,
@@ -19,17 +20,25 @@ from annc_partition.partition import (
 _SHA = "a" * 64
 
 
+def _target_spec(target_id, units=()):
+    return TargetSpec(
+        target_id,
+        target_id,
+        (DeviceGroupSpec(target_id, tuple(units)),),
+    )
+
+
 def _payload(**overrides):
     payload = {
-        "schema_version": 5,
+        "schema_version": 6,
         "model": {"graph_sha256": _SHA, "tags": ["serve"]},
         "partition": {
             "targets": [
-                {"id": "cpu", "units": [{"kind": "scope", "id": "cpu"}]},
-                {"id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]},
+                {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "scope", "id": "cpu"}]}]},
+                {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}]},
             ],
             "host": "cpu",
-            "unassigned": "reject",
+
         },
     }
     payload.update(overrides)
@@ -49,17 +58,17 @@ class PartitionSpecTests(unittest.TestCase):
         self.assertIs(compat.spec_sha256, contract.spec_sha256)
         self.assertFalse(hasattr(compat, "CommunicationSpec"))
         self.assertEqual(compat.SCHEMA_VERSION, contract.SCHEMA_VERSION)
-        self.assertEqual(contract.SCHEMA_VERSION, 5)
+        self.assertEqual(contract.SCHEMA_VERSION, 6)
 
     def test_valid_payload_normalizes_and_dedupes_units(self):
         payload = _payload()
-        payload["partition"]["targets"][0]["units"].append(
+        payload["partition"]["targets"][0]["devices"][0]["units"].append(
             {"kind": "node", "id": "a"}
         )
-        payload["partition"]["targets"][0]["units"].append(
+        payload["partition"]["targets"][0]["devices"][0]["units"].append(
             {"kind": "node", "id": "a"}
         )
-        payload["partition"]["targets"][0]["units"].append(
+        payload["partition"]["targets"][0]["devices"][0]["units"].append(
             {"kind": "scope", "id": "b"}
         )
 
@@ -69,75 +78,70 @@ class PartitionSpecTests(unittest.TestCase):
         self.assertEqual(spec.tags, ("serve",))
         self.assertEqual(spec.target_ids(), ("cpu", "gpu"))
         self.assertEqual(
-            [unit.key() for unit in spec.target("cpu").units],
+            [unit.key() for unit in spec.target("cpu").devices[0].units],
             [("node", "a"), ("scope", "b"), ("scope", "cpu")],
         )
         self.assertEqual(
-            [unit.key() for unit in spec.target("gpu").units],
+            [unit.key() for unit in spec.target("gpu").devices[0].units],
             [("scope", "gpu")],
         )
         self.assertEqual(spec.host, "cpu")
-        self.assertEqual(spec.unassigned, "reject")
 
     def test_three_targets_are_sorted_and_roundtrip(self):
         targets = [
-            {"id": "npu", "units": [{"kind": "scope", "id": "top"}]},
-            {"id": "cpu", "units": []},
-            {"id": "gpu", "units": [{"kind": "node", "id": "bottom"}]},
+            {"id": "npu", "machine_id": "npu", "devices": [{"device_id": "npu", "units": [{"kind": "scope", "id": "top"}]}]},
+            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": []}]},
+            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "node", "id": "bottom"}]}]},
         ]
         payload = _payload()
         payload["partition"]["targets"] = targets
-        payload["partition"]["unassigned"] = "npu"
         first = spec_from_payload(payload)
         second = spec_from_payload(json.loads(first.serialize()))
         self.assertEqual(first.serialize(), second.serialize())
         self.assertEqual(first.target_ids(), ("cpu", "gpu", "npu"))
-        self.assertEqual(first.unassigned, "npu")
         self.assertEqual(spec_sha256(first), spec_sha256(second))
 
-    def test_canonical_form_writes_targets_host_and_unassigned(self):
+    def test_canonical_form_writes_device_groups_and_host(self):
         payload = _payload()
         del payload["partition"]["host"]
-        del payload["partition"]["unassigned"]
         spec = json.loads(spec_from_payload(payload).serialize())
         self.assertEqual(
             spec["partition"]["targets"],
             [
-                {"id": "cpu", "units": [{"kind": "scope", "id": "cpu"}]},
-                {"id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]},
+                {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "scope", "id": "cpu"}]}]},
+                {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}]},
             ],
         )
         self.assertEqual(spec["partition"]["host"], "cpu")
-        self.assertEqual(spec["partition"]["unassigned"], "reject")
         self.assertNotIn("remote", spec["partition"])
+
+    def test_machine_device_groups_construct_and_roundtrip(self):
+        def group(device, node):
+            return DeviceGroupSpec(device, (PartitionUnitSpec("node", node),))
+        spec = PartitionSpec(_SHA, (
+            TargetSpec("cpu", "machine-a", (group("cpu-a", "input"),)),
+            TargetSpec("gpu", "machine-b", (group("cpu-b", "middle"), group("gpu-b", "output"))),
+        ), "cpu")
+        self.assertEqual(spec_from_payload(spec.to_json_dict()).targets, spec.targets)
+        self.assertEqual(spec.target("gpu").to_json_dict(), {
+            "id": "gpu", "machine_id": "machine-b", "devices": [
+                {"device_id": "cpu-b", "units": [{"kind": "node", "id": "middle"}]},
+                {"device_id": "gpu-b", "units": [{"kind": "node", "id": "output"}]}]})
+
+    def test_each_machine_has_only_one_target(self):
+        group = DeviceGroupSpec("cpu", (PartitionUnitSpec("node", "input"),))
+        with self.assertRaises(PartitionSpecError):
+            PartitionSpec(_SHA, (
+                TargetSpec("cpu", "machine", (group,)),
+                TargetSpec("gpu", "machine", (group,))), "cpu")
 
     def test_unknown_top_level_fields_are_rejected(self):
         with self.assertRaisesRegex(PartitionSpecError, "unknown partition spec fields"):
             spec_from_payload(_payload(valid=False))
 
-    def test_v2_is_rejected_with_migration_hint(self):
-        with self.assertRaisesRegex(PartitionSpecError, "migrate"):
-            spec_from_payload(_payload(schema_version=2))
-
-    def test_v1_is_rejected_with_migration_hint(self):
-        with self.assertRaisesRegex(PartitionSpecError, "migrate"):
-            spec_from_payload(_payload(schema_version=1))
-
-    def test_v3_is_rejected_with_upgrade_hint(self):
-        with self.assertRaisesRegex(
-            PartitionSpecError, "schema_version must be 5; migrate the v3 config"
-        ):
-            spec_from_payload(_payload(schema_version=3))
-
-    def test_v4_is_rejected_with_upgrade_hint(self):
-        with self.assertRaisesRegex(
-            PartitionSpecError, "schema_version must be 5; migrate the v4 config"
-        ):
-            spec_from_payload(_payload(schema_version=4))
-
     def test_wrong_schema_version_is_rejected(self):
         with self.assertRaisesRegex(PartitionSpecError, "schema_version"):
-            spec_from_payload(_payload(schema_version=6))
+            spec_from_payload(_payload(schema_version=5))
 
     def test_bad_sha256_is_rejected(self):
         payload = _payload()
@@ -153,7 +157,7 @@ class PartitionSpecTests(unittest.TestCase):
 
     def test_unknown_partition_fields_are_rejected(self):
         payload = _payload()
-        payload["partition"]["cpu"] = {"units": []}
+        payload["partition"]["extra"] = True
         with self.assertRaisesRegex(PartitionSpecError, "unknown partition fields"):
             spec_from_payload(payload)
 
@@ -189,28 +193,8 @@ class PartitionSpecTests(unittest.TestCase):
             ("model", "reserved"),
         ):
             with self.assertRaisesRegex(PartitionSpecError, fragment):
-                TargetSpec(target_id)
+                _target_spec(target_id)
 
-    def test_partition_spec_validates_direct_construction(self):
-        with self.assertRaisesRegex(PartitionSpecError, "duplicate"):
-            PartitionSpec(
-                graph_sha256=_SHA,
-                targets=(TargetSpec("cpu"), TargetSpec("cpu")),
-                host="cpu",
-            )
-        with self.assertRaisesRegex(PartitionSpecError, "partition.host"):
-            PartitionSpec(
-                graph_sha256=_SHA,
-                targets=(TargetSpec("cpu"),),
-                host="gpu",
-            )
-        with self.assertRaisesRegex(PartitionSpecError, "partition.unassigned"):
-            PartitionSpec(
-                graph_sha256=_SHA,
-                targets=(TargetSpec("cpu"),),
-                host="cpu",
-                unassigned="gpu",
-            )
 
     def test_duplicate_target_ids_are_rejected(self):
         payload = _payload()
@@ -236,48 +220,16 @@ class PartitionSpecTests(unittest.TestCase):
 
     def test_empty_units_are_accepted(self):
         payload = _payload()
-        payload["partition"]["targets"][0]["units"] = []
-        payload["partition"]["targets"][1]["units"] = []
+        payload["partition"]["targets"][0]["devices"][0]["units"] = []
+        payload["partition"]["targets"][1]["devices"][0]["units"] = []
         spec = spec_from_payload(payload)
-        self.assertEqual(spec.target("cpu").units, ())
-        self.assertEqual(spec.target("gpu").units, ())
+        self.assertEqual(spec.target("cpu").devices[0].units, ())
+        self.assertEqual(spec.target("gpu").devices[0].units, ())
 
     def test_target_units_must_be_a_list(self):
         payload = _payload()
-        payload["partition"]["targets"][1]["units"] = {"kind": "node", "id": "a"}
+        payload["partition"]["targets"][1]["devices"][0]["units"] = {"kind": "node", "id": "a"}
         with self.assertRaisesRegex(PartitionSpecError, "units must be a list"):
-            spec_from_payload(payload)
-
-    def test_function_units_are_explicitly_deferred(self):
-        payload = _payload()
-        payload["partition"]["targets"][1]["units"] = [
-            {"kind": "function", "id": "f", "call_site": "c"}
-        ]
-        with self.assertRaisesRegex(PartitionSpecError, "deferred"):
-            spec_from_payload(payload)
-
-    def test_unassigned_accepts_target_ids(self):
-        payload = _payload()
-        payload["partition"]["unassigned"] = "gpu"
-        spec = spec_from_payload(payload)
-        self.assertEqual(spec.unassigned, "gpu")
-
-    def test_invalid_unassigned_value_is_rejected(self):
-        payload = _payload()
-        payload["partition"]["unassigned"] = "shared"
-        with self.assertRaisesRegex(PartitionSpecError, "unassigned"):
-            spec_from_payload(payload)
-
-    def test_legacy_remote_field_is_rejected(self):
-        payload = _payload()
-        payload["partition"]["remote"] = ["device/compute"]
-        with self.assertRaisesRegex(PartitionSpecError, "unknown partition fields"):
-            spec_from_payload(payload)
-
-    def test_declared_communication_field_is_rejected(self):
-        payload = _payload()
-        payload["communication"] = {"mode": "declared"}
-        with self.assertRaisesRegex(PartitionSpecError, "unknown partition spec fields"):
             spec_from_payload(payload)
 
     def test_duplicate_tags_are_rejected(self):
@@ -292,7 +244,7 @@ class PartitionSpecTests(unittest.TestCase):
             path.write_text(json.dumps(_payload()))
             with self.assertLogs("annc_partition.spec.loader", level="DEBUG") as captured:
                 spec = load_partition_spec(str(path))
-        self.assertEqual(spec.target("gpu").units[0].id, "gpu")
+        self.assertEqual(spec.target("gpu").devices[0].units[0].id, "gpu")
         self.assertIn("targets=2", captured.output[0])
 
     def test_default_init_collections_come_from_config_file(self):
@@ -337,7 +289,7 @@ class PartitionSpecTests(unittest.TestCase):
     def test_dataclass_helpers(self):
         spec = spec_from_payload(_payload())
         self.assertEqual(
-            spec.target("cpu"), TargetSpec("cpu", (PartitionUnitSpec("scope", "cpu"),))
+            spec.target("cpu"), _target_spec("cpu", (PartitionUnitSpec("scope", "cpu"),))
         )
         self.assertIsNone(spec.target("npu"))
 

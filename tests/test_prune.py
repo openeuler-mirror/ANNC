@@ -1,5 +1,7 @@
 """SignatureDef-liveness pruning of dead inference nodes."""
 
+from tests.partition_fixtures import target_spec
+
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,9 +28,9 @@ if HAS_TF:
 def _spec(model):
     return PartitionSpec(
         graph_sha256=model.sha256,
-        targets=(TargetSpec("cpu", ()), TargetSpec("gpu", ())),
+        targets=(target_spec("cpu"), target_spec("gpu")),
         host="cpu",
-        unassigned="cpu",
+
         tags=("serve",),
     )
 

@@ -2,6 +2,7 @@
 
 from annc_partition.spec import (
     SCHEMA_VERSION,
+    DeviceGroupSpec,
     ExplicitInterfaceSpec,
     ExplicitTensorSpec,
     PartitionSpec,
@@ -16,6 +17,7 @@ from annc_partition.spec import (
 
 __all__ = [
     "SCHEMA_VERSION",
+    "DeviceGroupSpec",
     "ExplicitInterfaceSpec",
     "ExplicitTensorSpec",
     "PartitionSpec",

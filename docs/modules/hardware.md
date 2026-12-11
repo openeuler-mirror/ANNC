@@ -13,11 +13,11 @@ related:
   - partition/scope.md
 ---
 
-# Hardware v1 契约
+# Hardware 模块
 
 ## 1. 职责与边界
 
-`annc_partition.hardware.Hardware` 是配套 PartitionSpec v6 的 rich 硬件事实类型。Scope 已直接读取这个公共类型的设备、入口和有向直连事实，当前仍输出 v5 PartitionSpec。输入使用 `config/hardware/hardware-spec.json` 的 rich v1：`schema_version: 1`、`cpu`、`xpu`、`communication`，可选 `host_device_id`。加载只读取显式事实，不探测部署设备，也不表示资源已经激活。
+`annc_partition.hardware.Hardware` 是框架公共硬件事实类型。唯一公开输入沿用 `config/hardware/hardware-spec.json` 的 rich v1：`schema_version: 1`、`cpu`、`xpu`、`communication`，可选 `host_device_id`。加载只读取显式事实，不探测部署设备，也不表示资源已经激活。
 
 调用方可以建立设备索引和路由图，但不能重新定义设备类型、资源来源或 unknown 语义。
 
@@ -65,5 +65,5 @@ Hardware 可解析不等于算法或 kernel 支持。CPU、GPU、NPU 等真实�
 
 ## 7. 关联项
 
-- [PartitionSpec v6](spec-v6.md)
+- [PartitionSpec v6](spec.md)
 - [Scope 算法及支持范围](partition/scope.md)

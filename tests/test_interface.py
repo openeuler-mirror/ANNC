@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+
 import hashlib
 import tempfile
 import unittest
@@ -70,7 +71,7 @@ def _interface(inputs=None, outputs=None):
     )
 
 
-def _payload(path, interface=None, schema_version=5):
+def _payload(path, interface=None, schema_version=6):
     return {
         "schema_version": schema_version,
         "model": {
@@ -80,17 +81,14 @@ def _payload(path, interface=None, schema_version=5):
         },
         "partition": {
             "targets": [
-                {
-                    "id": "cpu",
-                    "units": [
+                {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [
                         {"kind": "node", "id": "input"},
                         {"kind": "scope", "id": "cpu"},
-                    ],
-                },
-                {"id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]},
+                    ]}]},
+                {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}]},
             ],
             "host": "cpu",
-            "unassigned": "reject",
+
         },
     }
 

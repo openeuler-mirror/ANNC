@@ -133,7 +133,7 @@ class ViewerJavaScriptTests(unittest.TestCase):
     def test_artifact_identity_hashes_and_tag_sets_are_validated(self):
         payloads = {
             "graph": {"schema_version": 1, "graph_sha256": "g" * 64, "tags": ["serve", "train"], "nodes": [], "edges": []},
-            "spec": {"schema_version": 2, "model": {"graph_sha256": "g" * 64, "tags": ["train", "serve"]}},
+            "spec": {"schema_version": 6, "model": {"graph_sha256": "g" * 64, "tags": ["train", "serve"]}},
             "report": {"graph_sha256": "g" * 64, "tags": ["serve", "train"]},
             "manifest": {
                 "graph_sha256": "g" * 64,
@@ -192,21 +192,21 @@ class ViewerJavaScriptTests(unittest.TestCase):
             }
 
         hashes = {"graph": "hg", "spec": "hs", "report": "hr"}
-        for spec_version in (1, 2, 3, 4, 5):
-            for graph_version in (1, 2):
-                result = self.run_js(
-                    "validateArtifacts(" + json.dumps(payloads(spec_version, graph_version)) + ","
-                    + json.dumps(hashes) + ");"
-                    "process.stdout.write(JSON.stringify({ok:true}));"
-                )
-                self.assertTrue(result["ok"])
-        message = self.run_js(
-            "try{validateArtifacts(" + json.dumps(payloads(6)) + ","
-            + json.dumps(hashes) + ");"
-            "process.stdout.write(JSON.stringify({error:'missing'}));}"
-            "catch(error){process.stdout.write(JSON.stringify({error:error.message}));}"
-        )
-        self.assertIn("schema_version", message["error"])
+        for graph_version in (1, 2):
+            result = self.run_js(
+                "validateArtifacts(" + json.dumps(payloads(6, graph_version)) + ","
+                + json.dumps(hashes) + ");"
+                "process.stdout.write(JSON.stringify({ok:true}));"
+            )
+            self.assertTrue(result["ok"])
+        for spec_version in (5, 7):
+            message = self.run_js(
+                "try{validateArtifacts(" + json.dumps(payloads(spec_version)) + ","
+                + json.dumps(hashes) + ");"
+                "process.stdout.write(JSON.stringify({error:'missing'}));}"
+                "catch(error){process.stdout.write(JSON.stringify({error:error.message}));}"
+            )
+            self.assertIn("schema_version", message["error"])
 
         message = self.run_js(
             "try{validateArtifacts(" + json.dumps(payloads(3, 3)) + ","
@@ -216,7 +216,7 @@ class ViewerJavaScriptTests(unittest.TestCase):
         )
         self.assertIn("schema_version", message["error"])
 
-        reserved = payloads(3)
+        reserved = payloads(6)
         reserved["graph"]["nodes"] = [
             {"name": "a", "op": "Identity", "side": "model"}
         ]

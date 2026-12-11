@@ -5,13 +5,20 @@ import json
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from annc_partition.common.errors import PartitionSpecError
-from annc_partition.partition.spec import ExplicitInterfaceSpec, PartitionSpec, load_partition_spec
+from annc_partition.common.config import default_init_collections
+from annc_partition.hardware import Hardware
+from annc_partition.partition.spec import (
+    DeviceGroupSpec,
+    ExplicitInterfaceSpec,
+    PartitionSpec,
+    PartitionUnitSpec,
+    TargetSpec,
+)
 from annc_partition.reader.reader import SavedModelFile
 
 
@@ -45,8 +52,23 @@ class SketchHeuristic:
         self.id = "sketch" if variant == "v1" else "sketch-v2"
 
     def propose(
-        self, model: SavedModelFile, *, interface: ExplicitInterfaceSpec | None = None
+        self,
+        model: SavedModelFile,
+        *,
+        interface: ExplicitInterfaceSpec | None = None,
+        hardware: Hardware,
+        custom_ops=None,
     ) -> PartitionSpec:
+        if not isinstance(hardware, Hardware):
+            raise PartitionSpecError("Sketch requires rich Hardware v1")
+        if not all(device.machine_id for device in hardware.devices):
+            raise PartitionSpecError("Sketch requires physical_node_id for every Hardware device")
+        cpus = [device for device in hardware.devices if device.type == "cpu"]
+        gpus = [device for device in hardware.devices if device.type == "gpu"]
+        if len(cpus) < 1 or len(gpus) != 1:
+            raise PartitionSpecError("Sketch requires rich Hardware v1 with one GPU and at least one CPU")
+        host_device = next(device for device in cpus if device.id == hardware.host)
+        gpu_device = gpus[0]
         try:
             from annc_sketch import partition
         except ImportError as exc:
@@ -76,13 +98,68 @@ class SketchHeuristic:
                 partition.main(argv)
             except (SystemExit, OSError, ValueError, KeyError, IndexError, ArithmeticError) as exc:
                 raise PartitionSpecError(f"{self.id}: {exc}") from exc
-            spec = load_partition_spec(spec_path)
-        if spec.graph_sha256 != hashlib.sha256(snapshot).hexdigest():
+            candidate = json.loads(spec_path.read_text(encoding="utf-8"))
+        if not isinstance(candidate, dict):
+            raise PartitionSpecError(f"{self.id}: Sketch did not emit a candidate object")
+        candidate_model = candidate.get("model")
+        candidate_partition = candidate.get("partition")
+        if not isinstance(candidate_model, dict) or not isinstance(candidate_partition, dict):
+            raise PartitionSpecError(f"{self.id}: Sketch candidate is missing model or partition")
+        if candidate_model.get("graph_sha256") != hashlib.sha256(snapshot).hexdigest():
             raise PartitionSpecError("Sketch candidate does not match the model snapshot supplied to Sketch")
+        candidate_targets = candidate_partition.get("targets")
+        if not isinstance(candidate_targets, list):
+            raise PartitionSpecError(f"{self.id}: Sketch candidate is missing partition.targets")
+        gpu_targets = [item for item in candidate_targets if isinstance(item, dict) and item.get("id") == "gpu"]
+        if len(gpu_targets) != 1 or not isinstance(gpu_targets[0].get("units"), list):
+            raise PartitionSpecError(f"{self.id}: Sketch candidate must declare one gpu target with units")
+        selected = []
+        for item in gpu_targets[0]["units"]:
+            if not isinstance(item, dict) or item.get("kind") not in {"node", "scope"} or not isinstance(item.get("id"), str):
+                raise PartitionSpecError(f"{self.id}: Sketch emitted an invalid placement unit")
+            selected.append(PartitionUnitSpec(item["kind"], item["id"]))
+        selected = tuple(sorted(set(selected), key=lambda unit: unit.key()))
+        from annc_partition.reader.graph import (
+            GraphView,
+            control_flow_regions,
+            scope_index,
+            shared_infrastructure_nodes,
+        )
 
+        view = GraphView.from_graph_def(model.graph_def, label=model.path, custom_ops=custom_ops)
+        infrastructure = shared_infrastructure_nodes(
+            view, model.meta_graph, default_init_collections()
+        )
+        nodes = set(view.nodes) - set(infrastructure)
+        scopes = scope_index(view)
+        gpu_nodes = set()
+        for unit in selected:
+            if unit.kind == "node":
+                if unit.id not in nodes:
+                    raise PartitionSpecError(f"{self.id}: Sketch selected unknown node {unit.id!r}")
+                gpu_nodes.add(unit.id)
+            else:
+                members = scopes.get(unit.id)
+                if not members:
+                    raise PartitionSpecError(f"{self.id}: Sketch selected unknown scope {unit.id!r}")
+                gpu_nodes.update(set(members) & nodes)
+        for region in control_flow_regions(view):
+            if gpu_nodes.intersection(region):
+                gpu_nodes.update(set(region) & nodes)
+        cpu_units = tuple(PartitionUnitSpec("node", name) for name in sorted(nodes - gpu_nodes))
+        cpu_group = DeviceGroupSpec(host_device.id, cpu_units)
+        gpu_group = DeviceGroupSpec(gpu_device.id, selected)
+        if host_device.machine_id == gpu_device.machine_id:
+            targets = (TargetSpec("cpu", host_device.machine_id, (cpu_group, gpu_group)),)
+        else:
+            targets = (
+                TargetSpec("cpu", host_device.machine_id, (cpu_group,)),
+                TargetSpec("gpu", gpu_device.machine_id, (gpu_group,)),
+            )
         # Preserve the public ANNC audit fields. The original CLI also emits
         # internal thresholds and diagnostics in its temporary candidate.
-        origin = dict(spec.origin or ())
+        raw_origin = candidate.get("origin")
+        origin = raw_origin if isinstance(raw_origin, dict) else {}
         origin_fields = ("kind", "variant", "device")
         missing = [key for key in origin_fields if key not in origin]
         if missing:
@@ -97,4 +174,12 @@ class SketchHeuristic:
         if "unknown_dim" in self._options:
             public_origin["unknown_dim"] = self._options["unknown_dim"]
         # ANNC replays the spec by pruning the original input again.
-        return replace(spec, graph_sha256=model.sha256, origin=tuple(sorted(public_origin.items())))
+        return PartitionSpec(
+            graph_sha256=model.sha256,
+            targets=targets,
+            host="cpu",
+            tags=tuple(sorted(model.tags)) if model.tags else None,
+            origin=tuple(sorted(public_origin.items())),
+            infrastructure_init_collections=default_init_collections(),
+            interface=interface,
+        )

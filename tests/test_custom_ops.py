@@ -22,6 +22,7 @@ from annc_partition.partition import (
     ExplicitTensorSpec,
     GraphPartitioner,
 )
+from annc_partition.hardware import Hardware
 from annc_partition.reader import GraphView, SavedModelReader
 from annc_partition.reader.interface import resolve_explicit_interface
 from annc_partition.spec import CUSTOM_OP_DIRNAME, CustomOpCatalog, load_partition_spec
@@ -92,22 +93,38 @@ def _units(*names):
 
 
 def _spec(path, model_sha, cpu_units=(), gpu_unit="side/scale"):
-    """Write a two-target PartitionSpec with ``cpu`` hosting the public input."""
+    """Write a v6 PartitionSpec with explicit machine/device ownership."""
     gpu_units = (gpu_unit,) if isinstance(gpu_unit, str) else gpu_unit
+    cpu_members = {"input", *cpu_units}
     payload = {
-        "schema_version": 5,
+        "schema_version": 6,
         "model": {"graph_sha256": model_sha, "tags": ["serve"]},
         "partition": {
             "host": "cpu",
-            "unassigned": "cpu",
             "targets": [
-                {"id": "cpu", "units": _units(*cpu_units)},
-                {"id": "gpu", "units": _units(*gpu_units)},
+                {"id": "cpu", "machine_id": "cpu", "devices": [
+                    {"device_id": "cpu", "units": _units(*sorted(cpu_members))}]},
+                {"id": "gpu", "machine_id": "gpu", "devices": [
+                    {"device_id": "gpu", "units": _units(*gpu_units)}]},
             ],
         },
     }
     Path(path).write_text(json.dumps(payload))
     return str(path)
+
+
+def _hardware():
+    """Rich hardware matching the test specs, with a CPU→GPU route."""
+    return Hardware.from_payload({
+        "schema_version": 1,
+        "host_device_id": "cpu",
+        "cpu": {"devices": [{"id": "cpu", "physical_node_id": "cpu"}]},
+        "xpu": {"devices": [{"id": "gpu", "physical_node_id": "gpu", "kind": "gpu"}]},
+        "communication": {
+            "physical_nodes": [{"id": "cpu"}, {"id": "gpu"}],
+            "links": [{"id": "cpu-gpu", "endpoint_device_ids": ["cpu", "gpu"], "directed": True}],
+        },
+    })
 
 
 def _entry(report, severity, code):
@@ -227,7 +244,6 @@ class CustomOpCatalogTests(unittest.TestCase):
         self.assertEqual(CustomOpCatalog.discover(model, explicit).path, str(explicit))
         (sidecar / "ToyDecodeSparse.json").unlink()
         self.assertIsNone(CustomOpCatalog.discover(model))
-
 
 class _FileHeuristic:
     """Propose the spec stored next to the model; enough for ``evaluate()``."""
@@ -349,9 +365,11 @@ class DescribedCustomOpTests(unittest.TestCase):
         self.directory = Path(self._temp.name)
         model_path = write_inference_model(self.directory, GRAPH, name="model.pb")
         self.model = SavedModelReader().read(model_path)
-        self.spec_path = _spec(self.directory / "spec.json", self.model.sha256)
+        self.spec_path = _spec(
+            self.directory / "spec.json", self.model.sha256, ("prep/decode",)
+        )
         self.catalog = _catalog(DECODE)
-        self.partitioner = GraphPartitioner()
+        self.partitioner = GraphPartitioner(hardware=_hardware())
 
     def test_only_described_custom_ops_cross_a_boundary(self):
         with self.assertRaises(errors.PartitionValidationError) as caught:
@@ -419,7 +437,10 @@ class DescribedCustomOpTests(unittest.TestCase):
             _node("gpu/sink", "ToyUnknown", ["cpu/decode"]),
         ], name="stated.pb")
         model = SavedModelReader().read(path)
-        config = _spec(self.directory / "stated.json", model.sha256, gpu_unit="gpu/sink")
+        config = _spec(
+            self.directory / "stated.json", model.sha256,
+            cpu_units=("cpu/decode",), gpu_unit="gpu/sink",
+        )
         for stated, code in ((None, "boundary_dtype_unknown"), ("int32", "boundary_dtype_conflict")):
             with self.subTest(stated=stated):
                 plan = self.partitioner.plan(
@@ -475,7 +496,8 @@ class DescribedCustomOpTests(unittest.TestCase):
                 # Mul consumes the same port twice: two edges, one message.
                 self.assertEqual(
                     [(item.code, item.message) for item in report.errors],
-                    [("custom_crossing", message)] * (2 if "port 1" in message else 1),
+                    [("custom_crossing", message)]
+                    * (2 if "port 1" in message else 1),
                 )
                 self.assertEqual([item.code for item in report.info], [])
 
@@ -579,7 +601,9 @@ class DescribedCustomOpTests(unittest.TestCase):
         ]
         path = write_inference_model(self.directory, nodes, name="staged.pb")
         model = SavedModelReader().read(path)
-        config = _spec(self.directory / "staged.json", model.sha256, (), "side/scale")
+        config = _spec(
+            self.directory / "staged.json", model.sha256, ("prep/decode",), "side/scale"
+        )
         catalog = _catalog(_contract("ToyDecodeSparse", dtypes=["int32"]))
         plan = self.partitioner.design(
             model, config_path=config, prune_dead=True, custom_ops=catalog
@@ -603,7 +627,8 @@ class DescribedCustomOpTests(unittest.TestCase):
             self.model, config_path=self.spec_path, custom_ops=self.catalog
         )
         report = PartitionValidator().validate(
-            plan.candidate, plan.view, self.model.graph_def, self.model.meta_graph
+            plan.candidate, plan.view, self.model.graph_def, self.model.meta_graph,
+            hardware=self.partitioner.hardware,
         )
         self.assertEqual(report.errors, ())
         connected = CommunicationInserter().insert(
@@ -712,12 +737,26 @@ class CustomOpsCliTests(unittest.TestCase):
         self.directory = Path(self._temp.name)
         self.model = write_inference_model(self.directory, GRAPH, name="model.pb")
         sha = hashlib.sha256(Path(self.model).read_bytes()).hexdigest()
-        self.spec = _spec(self.directory / "spec.json", sha)
+        self.spec = _spec(
+            self.directory / "spec.json", sha, ("prep/decode",)
+        )
         self.sidecar = self.directory / CUSTOM_OP_DIRNAME
+        self.hardware_path = self.directory / "hardware.json"
+        self.hardware_path.write_text(json.dumps({
+            "schema_version": 1,
+            "host_device_id": "cpu",
+            "cpu": {"devices": [{"id": "cpu", "physical_node_id": "cpu"}]},
+            "xpu": {"devices": [{"id": "gpu", "physical_node_id": "gpu", "kind": "gpu"}]},
+            "communication": {
+                "physical_nodes": [{"id": "cpu"}, {"id": "gpu"}],
+                "links": [{"id": "cpu-gpu", "endpoint_device_ids": ["cpu", "gpu"], "directed": True}],
+            },
+        }))
 
     def cli(self, *args):
         return subprocess.run(
-            [sys.executable, "-m", "annc_partition", self.model, *map(str, args)],
+            [sys.executable, "-m", "annc_partition", self.model,
+             "--hardware", str(self.hardware_path), *map(str, args)],
             capture_output=True,
             text=True,
             check=False,
@@ -764,7 +803,9 @@ class CustomOpsCliTests(unittest.TestCase):
     def test_fetch_resolves_unregistered_output_from_custom_op_contract(self):
         self.model = write_model(self.directory, GRAPH, name="unsigned.pb")
         sha = hashlib.sha256(Path(self.model).read_bytes()).hexdigest()
-        spec = _spec(self.directory / "unsigned.json", sha)
+        spec = _spec(
+            self.directory / "unsigned.json", sha, ("prep/decode",)
+        )
         _write(self.sidecar, DECODE)
         out = self.directory / "out"
         result = self.cli(

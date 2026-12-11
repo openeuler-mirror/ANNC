@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [module, index]
 related:
   - ../README.md
@@ -22,12 +22,11 @@ related:
 | `main.py`、`cli/` | [cli.md](cli.md) | 命令行解析、阶段编排、退出码与输出契约 |
 | `common/` | [common.md](common.md) | 领域错误、日志通道、包内默认配置 |
 | `reader/` | [reader.md](reader.md) | SavedModel 静态读取、GraphView、接口解析、inspect |
-| `merge/` | [merge.md](merge.md) | 单调用内联、多副本展开、显式映射与资源审计 |
-| `spec/` | [spec.md](spec.md) | PartitionSpec v5 契约、严格加载、规范化与哈希、自定义算子契约 |
-| `spec/v6/` | [spec-v6.md](spec-v6.md) | 隔离的 PartitionSpec v6 数据契约（尚未接入运行时） |
+| `merge/` | [merge.md](merge.md) | 单调用内联、多调用展开、显式映射、资源恢复与审计 |
+| `spec/` | [spec.md](spec.md) | PartitionSpec v6 契约、严格加载、规范化与哈希、自定义算子契约 |
 | `hardware.py` | [hardware.md](hardware.md) | Hardware v1 rich 机器、设备与通信事实 |
 | `partition/` | [partition/README.md](partition/README.md) | 目标展开、剪枝、候选、边界与启发式入口 |
-| `partition/scope/` | [partition/scope.md](partition/scope.md) | 模拟硬件、scope 分析、放置、合并与自动配置 |
+| `partition/scope/` | [partition/scope.md](partition/scope.md) | rich Hardware v1、scope 分析、放置与自动配置 |
 | `validate/` | [validate.md](validate.md) | 独立重算切分合法性并生成结构化报告 |
 | `communication/` | [communication/README.md](communication/README.md) | 接口解析、调用区域、契约、图重写与独立复核 |
 | `communication/runtime/` | [communication/runtime.md](communication/runtime.md) | 部署配置、callee 服务、caller 算子加载与线协议转换 |

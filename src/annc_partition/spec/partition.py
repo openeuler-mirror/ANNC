@@ -11,9 +11,8 @@ from annc_partition.common.config import default_init_collections
 from annc_partition.common.errors import PartitionSpecError, stable_json_bytes
 from annc_partition.spec.interface import ExplicitInterfaceSpec
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
-_UNASSIGNED_DEFAULT = "reject"
 _RESERVED_TARGET_IDS = frozenset({"shared", "remote", "model"})
 _TARGET_ID_PATTERN = r"^[a-z][a-z0-9_-]{0,31}$"
 _TARGET_ID_RE = re.compile(_TARGET_ID_PATTERN)
@@ -46,6 +45,12 @@ class PartitionUnitSpec:
     kind: str
     id: str
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or self.kind not in {"node", "scope"}:
+            raise PartitionSpecError("unit kind must be node or scope")
+        if not isinstance(self.id, str) or not self.id:
+            raise PartitionSpecError("unit id must be a non-empty string")
+
     def key(self) -> tuple[str, str]:
         return (self.kind, self.id)
 
@@ -54,20 +59,44 @@ class PartitionUnitSpec:
 
 
 @dataclass(frozen=True)
-class TargetSpec:
-    """One deployment target: a stable id plus its selection units."""
+class DeviceGroupSpec:
+    """Explicit selection owned by one device within a machine target."""
 
-    id: str
+    device_id: str
     units: tuple[PartitionUnitSpec, ...] = ()
 
     def __post_init__(self) -> None:
-        validate_target_id(self.id, label="TargetSpec.id")
+        if not isinstance(self.device_id, str) or not self.device_id:
+            raise PartitionSpecError("DeviceGroupSpec.device_id must be a non-empty string")
+        if not isinstance(self.units, tuple) or not all(isinstance(unit, PartitionUnitSpec) for unit in self.units):
+            raise PartitionSpecError("DeviceGroupSpec.units must contain PartitionUnitSpec values")
 
     def to_json_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "units": [unit.to_json_dict() for unit in self.units],
-        }
+        return {"device_id": self.device_id,
+                "units": [unit.to_json_dict() for unit in self.units]}
+
+
+@dataclass(frozen=True)
+class TargetSpec:
+    """One machine target with explicit device-group membership."""
+
+    id: str
+    machine_id: str
+    devices: tuple[DeviceGroupSpec, ...]
+
+    def __post_init__(self) -> None:
+        validate_target_id(self.id, label="TargetSpec.id")
+        if not isinstance(self.machine_id, str) or not self.machine_id:
+            raise PartitionSpecError("TargetSpec.machine_id must be a non-empty string")
+        if not isinstance(self.devices, tuple) or not self.devices or not all(isinstance(group, DeviceGroupSpec) for group in self.devices):
+            raise PartitionSpecError("TargetSpec.devices must be a non-empty tuple of DeviceGroupSpec values")
+        device_ids = [group.device_id for group in self.devices]
+        if len(set(device_ids)) != len(device_ids):
+            raise PartitionSpecError("target.devices contains duplicate device_id groups")
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "machine_id": self.machine_id,
+                "devices": [group.to_json_dict() for group in self.devices]}
 
 
 @dataclass(frozen=True)
@@ -77,14 +106,20 @@ class PartitionSpec:
     graph_sha256: str
     targets: tuple[TargetSpec, ...] = ()
     host: str = "cpu"
-    unassigned: str = _UNASSIGNED_DEFAULT
     tags: tuple[str, ...] | None = None
     origin: tuple[tuple[str, Any], ...] | None = None
     infrastructure_init_collections: tuple[str, ...] | None = None
     interface: ExplicitInterfaceSpec | None = None
 
+    @property
+    def schema_version(self) -> int:
+        return SCHEMA_VERSION
+
     def __post_init__(self) -> None:
         validate_target_id(self.host, label="partition.host")
+        machine_ids = [target.machine_id for target in self.targets]
+        if len(set(machine_ids)) != len(machine_ids):
+            raise PartitionSpecError("partition.targets requires one target per machine")
         target_ids = [target.id for target in self.targets]
         if len(set(target_ids)) != len(target_ids):
             raise PartitionSpecError("partition.targets contains duplicate ids")
@@ -92,13 +127,6 @@ class PartitionSpec:
             raise PartitionSpecError(
                 f"partition.host {self.host!r} must name a declared target; "
                 f"declared={sorted(target_ids)}"
-            )
-        if self.unassigned != _UNASSIGNED_DEFAULT and (
-            self.unassigned not in target_ids or not self.targets
-        ):
-            raise PartitionSpecError(
-                f"partition.unassigned {self.unassigned!r} must be "
-                f"\"reject\" or one of {sorted(target_ids)}"
             )
 
     def target_ids(self) -> tuple[str, ...]:
@@ -125,7 +153,6 @@ class PartitionSpec:
         partition: dict[str, Any] = {
             "targets": [target.to_json_dict() for target in self.targets],
             "host": self.host,
-            "unassigned": self.unassigned,
         }
         payload: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,

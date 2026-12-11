@@ -1,6 +1,8 @@
 """Communication and output audits for explicit model interfaces."""
 
 from __future__ import annotations
+from tests.partition_fixtures import fixture_hardware
+
 
 import hashlib
 import json
@@ -52,7 +54,7 @@ def _interface():
 
 def _payload(path):
     return {
-        "schema_version": 5,
+        "schema_version": 6,
         "model": {
             "graph_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
             "tags": ["serve"],
@@ -60,17 +62,14 @@ def _payload(path):
         },
         "partition": {
             "targets": [
-                {
-                    "id": "cpu",
-                    "units": [
+                {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [
                         {"kind": "node", "id": "input"},
                         {"kind": "scope", "id": "cpu"},
-                    ],
-                },
-                {"id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]},
+                    ]}]},
+                {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}]},
             ],
             "host": "cpu",
-            "unassigned": "reject",
+
         },
     }
 
@@ -83,7 +82,7 @@ class ExplicitCommunicationTests(unittest.TestCase):
         self.model = SavedModelReader().read(self.path)
         self.spec_path = Path(self._directory.name) / "spec.json"
         self.spec_path.write_text(json.dumps(_payload(self.path)))
-        self.validated = GraphPartitioner().design(
+        self.validated = GraphPartitioner(hardware=fixture_hardware()).design(
             self.model, config_path=str(self.spec_path), prune_dead=True
         )
 
@@ -204,7 +203,7 @@ class ExplicitCommunicationTests(unittest.TestCase):
         )
         model = SavedModelReader().read(path)
         payload = {
-            "schema_version": 5,
+            "schema_version": 6,
             "model": {
                 "graph_sha256": hashlib.sha256(
                     Path(path).read_bytes()
@@ -231,22 +230,19 @@ class ExplicitCommunicationTests(unittest.TestCase):
             },
             "partition": {
                 "targets": [
-                    {
-                        "id": "cpu",
-                        "units": [
+                    {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [
                             {"kind": "node", "id": "input"},
                             {"kind": "scope", "id": "cpu"},
-                        ],
-                    },
-                    {"id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]},
+                        ]}]},
+                    {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}]},
                 ],
                 "host": "cpu",
-                "unassigned": "reject",
+
             },
         }
         spec_path = Path(self._directory.name) / "topk-spec.json"
         spec_path.write_text(json.dumps(payload))
-        validated = GraphPartitioner().design(
+        validated = GraphPartitioner(hardware=fixture_hardware()).design(
             model, config_path=str(spec_path), prune_dead=True
         )
         connected = CommunicationInserter().insert(model, validated)

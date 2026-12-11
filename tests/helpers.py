@@ -16,11 +16,53 @@ TYPE_ATTRS = (
 )
 
 
-def merge_partition_spec(scope):
-    """Two-target specification for synthetic merge CLI integration checks."""
-    return {"schema_version": 5, "model": {}, "partition": {"targets": [
-        {"id": "cpu", "units": []}, {"id": "gpu", "units": [{"kind": "scope", "id": scope}]}],
-        "host": "cpu", "unassigned": "cpu"}}
+def merge_partition_spec(primary, contract):
+    """Exhaustive v6 ownership for synthetic multi-call merge fixtures."""
+    model = saved_model_pb2.SavedModel.FromString(Path(primary).read_bytes())
+    meta = model.meta_graphs[0]
+    signature = meta.signature_def["serving_default"]
+    host_nodes = {
+        tensor.name.split(":", 1)[0] for tensor in signature.inputs.values()
+    }
+    if any(node.name.startswith("cpu/") for node in meta.graph_def.node):
+        host_nodes.update(
+            node.name for node in meta.graph_def.node if node.name.startswith("cpu/")
+        )
+    calls = contract.get("calls", [])
+    nodes = {node.name: node for node in meta.graph_def.node}
+    for call in calls:
+        boundary = nodes[call["primary_call"]]
+        host_nodes.update(
+            ref.lstrip("^").split(":", 1)[0]
+            for ref in boundary.input
+            if not ref.startswith("^")
+        )
+    host_units = [
+        {"kind": "node", "id": name}
+        for name in sorted(host_nodes)
+        if not name.startswith("cpu/")
+    ]
+    if any(node.name.startswith("cpu/") for node in meta.graph_def.node):
+        host_units.append({"kind": "scope", "id": "cpu"})
+    return {"schema_version": 6, "model": {}, "partition": {"targets": [
+        {"id": "cpu", "machine_id": "cpu", "devices": [
+            {"device_id": "cpu", "units": host_units}]},
+        {"id": "gpu", "machine_id": "gpu", "devices": [
+            {"device_id": "gpu", "units": [
+                {"kind": "scope", "id": call["namespace"]} for call in calls
+            ]}] }],
+        "host": "cpu"}}
+
+
+def merge_hardware_payload():
+    """Rich CPU/GPU facts matching the two-target merge CLI fixture."""
+    return {"schema_version": 1, "host_device_id": "cpu",
+            "cpu": {"value_source": "estimated", "devices": [
+                {"id": "cpu", "physical_node_id": "cpu"}]},
+            "xpu": {"value_source": "estimated", "devices": [
+                {"id": "gpu", "physical_node_id": "gpu", "kind": "gpu"}]},
+            "communication": {"physical_nodes": [{"id": "cpu"}, {"id": "gpu"}],
+                "links": [{"id": "cpu-gpu", "endpoint_device_ids": ["cpu", "gpu"], "directed": True}]}}
 
 
 def run_merge_cli(test, primary, secondary, destination, *, split=False, extra=()):
@@ -28,15 +70,16 @@ def run_merge_cli(test, primary, secondary, destination, *, split=False, extra=(
     import json
     import subprocess
     import sys
-    contract, partition = (test.root / name for name in ("merge.json", "partition.json"))
+    contract, partition, hardware = (test.root / name for name in ("merge.json", "partition.json", "hardware.json"))
     contract.write_text(json.dumps(test.config))
+    hardware.write_text(json.dumps(merge_hardware_payload()))
     args = ["-g", "scope"]
     if split:
-        partition.write_text(json.dumps(merge_partition_spec("g2")))
+        partition.write_text(json.dumps(merge_partition_spec(primary, test.config)))
         args = ["-c", str(partition)]
     return subprocess.run([sys.executable, "-m", "annc_partition", str(primary), "--merge", "--merge-model",
                            str(secondary), "--merge-config", str(contract), "--merge-output", str(destination),
-                           "-o", str(test.root / "split"), *args, *extra],
+                           "--hardware", str(hardware), "-o", str(test.root / "split"), *args, *extra],
                           env=test.env, capture_output=True, text=True, timeout=180)
 
 

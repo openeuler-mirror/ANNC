@@ -28,13 +28,14 @@ from annc_partition.reader.interface import (
 from annc_partition.reader.reader import SavedModelFile
 from annc_partition.reader.tensors import node_defs, observed_dtype, observed_shape, tensor_port
 from annc_partition.partition.prune import prune_dead_nodes
+from annc_partition.partition.placement import resolve_device_placement
 from annc_partition.partition.sketch import SketchHeuristic
 from annc_partition.partition.spec import (
+    DeviceGroupSpec,
     PartitionSpec,
     PartitionUnitSpec,
     TargetSpec,
     load_partition_spec,
-    validate_target_id,
 )
 from annc_partition.validate.validator import PartitionValidator, ValidationReport
 
@@ -103,6 +104,8 @@ class CutCandidate:
     expansion_notes: tuple[str, ...]
     metrics: StaticMetrics
     shared_infrastructure_nodes: tuple[str, ...] = ()
+    target_machines: tuple[tuple[str, str], ...] = ()
+    node_devices: tuple[tuple[str, str], ...] = ()
 
     @property
     def host(self) -> str:
@@ -130,6 +133,7 @@ class ValidatedPlan:
     )
     #: Contracts the plan was typed with; later stages reuse them.
     custom_ops: Any = field(default=None, compare=False, repr=False)
+    hardware: Any = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.report.errors:
@@ -143,6 +147,8 @@ class ValidatedPlan:
             "tags": list(self.tags),
             "host": self.candidate.host,
             "sides": [side.to_json_dict() for side in self.candidate.sides],
+            "target_machines": dict(self.candidate.target_machines),
+            "node_devices": dict(self.candidate.node_devices),
             "metrics": self.candidate.metrics.to_json_dict(),
             "shared_infrastructure_nodes": list(
                 self.candidate.shared_infrastructure_nodes
@@ -184,6 +190,7 @@ class PartitionPlan:
         default=None, compare=False, repr=False
     )
     custom_ops: Any = field(default=None, compare=False, repr=False)
+    hardware: Any = field(default=None, compare=False, repr=False)
 
     def validated(self, report: ValidationReport) -> ValidatedPlan:
         """Bind one validation report and return the downstream plan."""
@@ -196,56 +203,53 @@ class PartitionPlan:
             pruned_nodes=self.pruned_nodes,
             resolved_interface=self.resolved_interface,
             custom_ops=self.custom_ops,
+            hardware=self.hardware,
         )
 
 
 ResolvedCandidate = PartitionPlan
 
 
-def _unit_rank(unit: PartitionUnitSpec) -> tuple[int, int]:
-    """Specificity: node units outrank scope units; deeper scopes outrank."""
-    if unit.kind == "node":
-        return (2, 0)
-    return (1, unit.id.count("/") + 1)
+def _normalise_hardware(hardware: Any) -> Any:
+    """Load rich Hardware v1 from a path or decoded JSON payload."""
+    if isinstance(hardware, (str, Path)):
+        from annc_partition.hardware import Hardware
+
+        return Hardware.load(hardware)
+    if isinstance(hardware, dict):
+        from annc_partition.hardware import Hardware
+
+        return Hardware.from_payload(hardware)
+    return hardware
 
 
 class PartitionSpecResolver:
     """One model context; resolve() is deterministic per spec."""
 
     def __init__(
-        self, model: SavedModelFile, *, custom_ops: Any = None
+        self,
+        model: SavedModelFile,
+        hardware: Any,
+        *,
+        custom_ops: Any = None,
     ) -> None:
         self.model = model
+        self.hardware = _normalise_hardware(hardware)
         self.view = GraphView.from_graph_def(
             model.graph_def, label=model.path, custom_ops=custom_ops
         )
         self.node_defs = node_defs(model.graph_def)
         self._scopes = scope_index(self.view)
-        self._regions = control_flow_regions(self.view)
-        self._region_index = {
-            name: region for region in self._regions for name in region
-        }
 
     def resolve(self, spec: PartitionSpec) -> CutCandidate:
         self._verify_identity(spec)
-        target_units = self._target_units(spec)
         infrastructure = shared_infrastructure_nodes(
             self.view, self.model.meta_graph, spec.init_collections()
         )
         third = frozenset(infrastructure)
-        compute = frozenset(self.view.nodes) - third
-
-        expanded = {
-            target_id: self._expand_units(units, target_id, third)
-            for target_id, units in target_units.items()
-        }
-
-        notes: list[str] = []
-        sides = {target_id: set() for target_id in target_units}
-        self._resolve_claims(expanded, compute, sides, notes)
-        self._extend_atomic_regions(sides, compute, notes)
-        self._fill_unassigned(spec, sides, compute, notes)
-        self._check_sides(spec, sides)
+        sides, target_machines, node_devices, notes = resolve_device_placement(
+            self.view, spec, self.hardware, third
+        )
 
         side_of = {
             name: target_id
@@ -260,37 +264,12 @@ class PartitionSpecResolver:
                 for target_id in sorted(sides)
             ),
             boundary_edges=boundary,
-            expansion_notes=tuple(sorted(notes)),
+            expansion_notes=notes,
             metrics=self._metrics(sides, boundary, infrastructure),
             shared_infrastructure_nodes=tuple(sorted(infrastructure)),
+            target_machines=target_machines,
+            node_devices=node_devices,
         )
-
-    def _target_units(
-        self, spec: PartitionSpec
-    ) -> dict[str, tuple[PartitionUnitSpec, ...]]:
-        target_ids = [target.id for target in spec.targets]
-        if not target_ids:
-            raise PartitionSpecError(
-                "partition.targets must declare at least one target"
-            )
-        for target in spec.targets:
-            validate_target_id(target.id, label="partition.targets[].id")
-        if len(set(target_ids)) != len(target_ids):
-            raise PartitionSpecError("partition.targets contains duplicate ids")
-        if spec.host not in target_ids:
-            raise PartitionSpecError(
-                f"partition.host {spec.host!r} must name a declared target; "
-                f"declared={sorted(target_ids)}"
-            )
-        if spec.unassigned != "reject" and spec.unassigned not in target_ids:
-            raise PartitionSpecError(
-                f"partition.unassigned {spec.unassigned!r} must be \"reject\" "
-                f"or one of {sorted(target_ids)}"
-            )
-        return {
-            target.id: target.units
-            for target in sorted(spec.targets, key=lambda item: item.id)
-        }
 
     def _verify_identity(self, spec: PartitionSpec) -> None:
         if spec.graph_sha256 != self.model.sha256:
@@ -308,159 +287,6 @@ class PartitionSpecResolver:
             raise PartitionSpecError(
                 f"model.tags {sorted(spec.tags)} do not match the selected "
                 f"MetaGraph tags {sorted(self.model.tags)}"
-            )
-
-    def _expand_units(
-        self,
-        units: tuple[PartitionUnitSpec, ...],
-        target_id: str,
-        third: frozenset[str],
-    ) -> dict[PartitionUnitSpec, frozenset[str]]:
-        expanded: dict[PartitionUnitSpec, frozenset[str]] = {}
-        for unit in units:
-            if unit.kind == "node":
-                if unit.id not in self.view.nodes:
-                    raise PartitionSpecError(
-                        f"target {target_id!r} unit kind node references "
-                        f"unknown node {unit.id!r}"
-                    )
-                members = frozenset({unit.id})
-            else:
-                scope_members = self._scopes.get(unit.id)
-                if not scope_members:
-                    raise PartitionSpecError(
-                        f"target {target_id!r} unit kind scope references "
-                        f"unknown or empty scope {unit.id!r}"
-                    )
-                members = frozenset(scope_members)
-            if not (members - third):
-                raise PartitionResolveError(
-                    f"target {target_id!r} unit {unit.kind} {unit.id!r} has "
-                    "no compute members: every selected node is shared "
-                    "infrastructure"
-                )
-            expanded[unit] = members
-        return expanded
-
-    def _resolve_claims(
-        self,
-        expanded: dict[str, dict[PartitionUnitSpec, frozenset[str]]],
-        compute: frozenset[str],
-        sides: dict[str, set[str]],
-        notes: list[str],
-    ) -> None:
-        claims: dict[str, dict[str, tuple[int, int]]] = {}
-        for target_id in sorted(expanded):
-            for unit, members in expanded[target_id].items():
-                rank = _unit_rank(unit)
-                for name in members & compute:
-                    per_target = claims.setdefault(name, {})
-                    previous = per_target.get(target_id)
-                    if previous is None or rank > previous:
-                        per_target[target_id] = rank
-        overrides: dict[tuple[str, str], int] = {}
-        for name in sorted(claims):
-            ranks = claims[name]
-            best = max(ranks.values())
-            winners = sorted(
-                target_id for target_id, rank in ranks.items() if rank == best
-            )
-            if len(winners) > 1:
-                raise PartitionResolveError(
-                    f"node {name!r} is claimed by equally specific targets "
-                    f"{winners}; declare a node unit or a deeper scope on "
-                    "exactly one target"
-                )
-            winner = winners[0]
-            for loser in sorted(ranks):
-                if loser == winner:
-                    continue
-                overrides[(winner, loser)] = overrides.get((winner, loser), 0) + 1
-            sides[winner].add(name)
-        for (winner, loser), count in sorted(overrides.items()):
-            notes.append(
-                f"specificity: {winner} overrides {loser} for {count} node(s)"
-            )
-
-    def _extend_atomic_regions(
-        self,
-        sides: dict[str, set[str]],
-        compute: frozenset[str],
-        notes: list[str],
-    ) -> None:
-        for region in self._regions:
-            members = [name for name in region if name in compute]
-            if not members:
-                continue
-            claimed = sorted(
-                {
-                    target_id
-                    for target_id, assigned in sides.items()
-                    for name in members
-                    if name in assigned
-                }
-            )
-            if len(claimed) > 1:
-                raise PartitionResolveError(
-                    "control-flow region "
-                    f"{region[0]!r} spans targets {claimed}; control-flow "
-                    "regions stay atomic on one target"
-                )
-            if not claimed:
-                continue
-            target_id = claimed[0]
-            added = [name for name in members if name not in sides[target_id]]
-            sides[target_id].update(added)
-            if added:
-                source = next(
-                    (name for name in members if name in sides[target_id] and name not in added),
-                    members[0],
-                )
-                notes.append(
-                    f"control-flow unit {region[0]} extended from selection "
-                    f"{source} to {target_id}"
-                )
-
-    def _fill_unassigned(
-        self,
-        spec: PartitionSpec,
-        sides: dict[str, set[str]],
-        compute: frozenset[str],
-        notes: list[str],
-    ) -> None:
-        assigned = set().union(*sides.values()) if sides else set()
-        remaining = compute - assigned
-        if not remaining:
-            return
-        if spec.unassigned == "reject":
-            preview = sorted(remaining)[:10]
-            raise PartitionResolveError(
-                f"{len(remaining)} compute node(s) are not covered by any "
-                f"target: {preview}"
-            )
-        sides[spec.unassigned].update(remaining)
-        notes.append(
-            f"unassigned: {len(remaining)} compute node(s) filled to "
-            f"{spec.unassigned}"
-        )
-
-    def _check_sides(
-        self,
-        spec: PartitionSpec,
-        sides: dict[str, set[str]],
-    ) -> None:
-        if not sides.get(spec.host):
-            raise PartitionResolveError(
-                f"resolved host target {spec.host!r} is empty"
-            )
-        for target_id in sorted(sides):
-            if not sides[target_id]:
-                raise PartitionResolveError(
-                    f"resolved target {target_id!r} is empty"
-                )
-        if len(spec.targets) < 2:
-            raise PartitionResolveError(
-                "a split needs at least two deployment targets"
             )
 
     def _boundary_edges(
@@ -567,18 +393,69 @@ def _spec_for(
     heuristic_id: str,
     parameters: dict,
     units: list[PartitionUnitSpec],
+    hardware: Any,
+    *,
+    custom_ops: Any = None,
 ) -> PartitionSpec:
+    hardware = _normalise_hardware(hardware)
+    if hardware is None:
+        raise PartitionSpecError(f"{heuristic_id} scope selection requires rich Hardware v1")
+    devices = {device.id: device for device in hardware.devices}
+    host_device = devices[hardware.host]
+    accelerators = [device for device in hardware.devices if device.type == "gpu"]
+    if len(accelerators) != 1:
+        raise PartitionSpecError(
+            f"{heuristic_id} scope selection requires exactly one GPU in rich Hardware v1"
+        )
+    accelerator = accelerators[0]
+    selected = tuple(sorted(units, key=lambda unit: unit.key()))
+    view = GraphView.from_graph_def(
+        model.graph_def, label=model.path, custom_ops=custom_ops
+    )
+    infrastructure = shared_infrastructure_nodes(
+        view, model.meta_graph, default_init_collections()
+    )
+    compute = frozenset(view.nodes) - infrastructure
+    scopes = scope_index(view)
+    accelerator_nodes = set()
+    for unit in selected:
+        if unit.kind == "node":
+            if unit.id not in compute:
+                raise PartitionSpecError(f"{heuristic_id}: unknown node {unit.id!r}")
+            accelerator_nodes.add(unit.id)
+        else:
+            members = scopes.get(unit.id)
+            if not members:
+                raise PartitionSpecError(f"{heuristic_id}: unknown or empty scope {unit.id!r}")
+            accelerator_nodes.update(set(members) & compute)
+    accelerator_nodes.intersection_update(compute)
+    region_nodes = set(accelerator_nodes)
+    for region in control_flow_regions(view):
+        if accelerator_nodes.intersection(region):
+            region_nodes.update(set(region) & compute)
+    host_units = tuple(
+        PartitionUnitSpec("node", name)
+        for name in sorted(compute - region_nodes)
+    )
+    same_machine = host_device.machine_id == accelerator.machine_id
+    host_groups = [DeviceGroupSpec(host_device.id, host_units)]
+    accelerator_groups = [DeviceGroupSpec(accelerator.id, selected)]
+    targets = [
+        TargetSpec("cpu", host_device.machine_id, tuple(host_groups)),
+    ]
+    if same_machine:
+        targets[0] = TargetSpec(
+            "cpu",
+            host_device.machine_id,
+            (DeviceGroupSpec(host_device.id, host_units),
+             DeviceGroupSpec(accelerator.id, selected)),
+        )
+    else:
+        targets.append(TargetSpec("gpu", accelerator.machine_id, tuple(accelerator_groups)))
     return PartitionSpec(
         graph_sha256=model.sha256,
-        targets=(
-            TargetSpec(id="cpu"),
-            TargetSpec(
-                id="gpu",
-                units=tuple(sorted(units, key=lambda unit: unit.key())),
-            ),
-        ),
+        targets=tuple(targets),
         host="cpu",
-        unassigned="cpu",
         tags=tuple(sorted(model.tags)) if model.tags else None,
         infrastructure_init_collections=default_init_collections(),
         origin=tuple(
@@ -596,26 +473,27 @@ class ScopeHeuristic:
 
     def __init__(self, scope: str | None = None, *, hardware=None, op_affinity=None) -> None:
         self.scope = scope
-        self.hardware = hardware
+        self.hardware = _normalise_hardware(hardware)
         self.op_affinity = op_affinity
 
-    def propose(self, model: SavedModelFile) -> PartitionSpec:
+    def propose(
+        self, model: SavedModelFile, *, hardware: Any = None, custom_ops: Any = None
+    ) -> PartitionSpec:
+        hardware = _normalise_hardware(hardware) or self.hardware
         if self.scope is None:
-            from annc_partition.hardware import Hardware
             from annc_partition.partition.scope import OpAffinity, generate_scope_spec
 
-            hardware = self.hardware
             if hardware is None:
-                hardware = Hardware.cpu_only()
-            elif isinstance(hardware, (str, Path)):
-                hardware = Hardware.load(hardware)
-            elif isinstance(hardware, dict):
-                hardware = Hardware.from_payload(hardware)
+                raise PartitionSpecError("scope planning requires explicit rich Hardware v1")
             policy = self.op_affinity
             if not isinstance(policy, OpAffinity):
                 policy = OpAffinity.load(policy)
-            return generate_scope_spec(model, hardware, policy)
-        resolver = PartitionSpecResolver(model)
+            return generate_scope_spec(
+                model, hardware, policy, custom_ops=custom_ops
+            )
+        resolver = PartitionSpecResolver(
+            model, hardware, custom_ops=custom_ops
+        )
         members = resolver._scopes.get(self.scope)
         if not members:
             raise PartitionSpecError(
@@ -626,6 +504,8 @@ class ScopeHeuristic:
             self.id,
             {"scope": self.scope},
             [PartitionUnitSpec(kind="scope", id=self.scope)],
+            hardware,
+            custom_ops=custom_ops,
         )
 
 
@@ -655,6 +535,9 @@ class HeuristicResult:
 class GraphPartitioner:
     """Resolve one plan, optionally validate it, or batch-evaluate sources."""
 
+    def __init__(self, *, hardware: Any = None) -> None:
+        self.hardware = _normalise_hardware(hardware)
+
     def resolve(
         self,
         model: SavedModelFile,
@@ -683,6 +566,7 @@ class GraphPartitioner:
             resolved.view,
             bound_model.graph_def,
             bound_model.meta_graph,
+            hardware=self.hardware or resolved.hardware,
         )
         if report.errors:
             raise PartitionValidationError(report)
@@ -695,6 +579,7 @@ class GraphPartitioner:
             pruned_nodes=resolved.pruned_nodes,
             resolved_interface=resolved.resolved_interface,
             custom_ops=resolved.custom_ops,
+            hardware=self.hardware or resolved.hardware,
         )
 
     def plan(
@@ -726,6 +611,14 @@ class GraphPartitioner:
             manual = load_partition_spec(config_path)
         else:
             manual = None
+        strategy = None if manual is not None else self._heuristic(heuristic)
+        hardware = self.hardware or _normalise_hardware(
+            getattr(strategy, "hardware", None)
+        )
+        if hardware is None:
+            raise PartitionSpecError(
+                "partition planning requires explicit rich Hardware v1"
+            )
         declaration = manual
         if fetches:
             if manual is not None and manual.interface is not None:
@@ -750,9 +643,17 @@ class GraphPartitioner:
         if manual is not None:
             spec = manual
         else:
-            strategy = self._heuristic(heuristic)
             if isinstance(strategy, SketchHeuristic):
-                spec = strategy.propose(pruned_model, interface=interface)
+                spec = strategy.propose(
+                    pruned_model,
+                    interface=interface,
+                    hardware=hardware,
+                    custom_ops=custom_ops,
+                )
+            elif isinstance(strategy, ScopeHeuristic):
+                spec = strategy.propose(
+                    pruned_model, hardware=hardware, custom_ops=custom_ops
+                )
             else:
                 spec = strategy.propose(pruned_model)
             if interface is not None:
@@ -761,7 +662,9 @@ class GraphPartitioner:
                 resolved_interface = resolve_explicit_interface(
                     pruned_model, spec.interface, custom_ops=custom_ops
                 )
-        resolver = PartitionSpecResolver(pruned_model, custom_ops=custom_ops)
+        resolver = PartitionSpecResolver(
+            pruned_model, hardware, custom_ops=custom_ops
+        )
         candidate = resolver.resolve(spec)
         side_summary = ",".join(
             f"{side.id}:{len(side.nodes)}" for side in candidate.sides
@@ -780,6 +683,7 @@ class GraphPartitioner:
             pruned_nodes=pruned_nodes,
             resolved_interface=resolved_interface,
             custom_ops=custom_ops,
+            hardware=hardware,
         )
         _log_plan(plan)
         return plan
@@ -806,6 +710,7 @@ class GraphPartitioner:
             plan.view,
             plan.model.graph_def,
             plan.model.meta_graph,
+            hardware=plan.hardware,
         )
         if report.errors:
             raise PartitionValidationError(report)
@@ -827,7 +732,21 @@ class GraphPartitioner:
                 pruned_model, pruned_nodes = (
                     prune_dead_nodes(model) if prune_dead else (model, ())
                 )
-                spec = heuristic.propose(pruned_model)
+                strategy_hardware = self.hardware or _normalise_hardware(
+                    getattr(heuristic, "hardware", None)
+                )
+                if isinstance(heuristic, SketchHeuristic):
+                    spec = heuristic.propose(
+                        pruned_model,
+                        hardware=strategy_hardware,
+                        custom_ops=custom_ops,
+                    )
+                elif isinstance(heuristic, ScopeHeuristic):
+                    spec = heuristic.propose(
+                        pruned_model, hardware=strategy_hardware, custom_ops=custom_ops
+                    )
+                else:
+                    spec = heuristic.propose(pruned_model)
             except (PartitionSpecError, PartitionResolveError) as exc:
                 results.append(
                     HeuristicResult(
@@ -848,7 +767,14 @@ class GraphPartitioner:
                     if spec.interface is not None
                     else None
                 )
-                resolver = PartitionSpecResolver(pruned_model, custom_ops=custom_ops)
+                hardware = strategy_hardware
+                if hardware is None:
+                    raise PartitionSpecError(
+                        "partition planning requires explicit rich Hardware v1"
+                    )
+                resolver = PartitionSpecResolver(
+                    pruned_model, hardware, custom_ops=custom_ops
+                )
                 candidate = resolver.resolve(spec)
             except (PartitionSpecError, PartitionResolveError) as exc:
                 results.append(
@@ -867,6 +793,7 @@ class GraphPartitioner:
                 resolver.view,
                 pruned_model.graph_def,
                 pruned_model.meta_graph,
+                hardware=hardware,
             )
             if report.errors:
                 results.append(
@@ -894,6 +821,7 @@ class GraphPartitioner:
                         pruned_nodes=pruned_nodes,
                         resolved_interface=resolved_interface,
                         custom_ops=custom_ops,
+                        hardware=hardware,
                     ),
                     report=report,
                     error=None,
@@ -901,8 +829,7 @@ class GraphPartitioner:
             )
         return tuple(results)
 
-    @staticmethod
-    def _heuristic(heuristic: Heuristic | str) -> Heuristic:
+    def _heuristic(self, heuristic: Heuristic | str) -> Heuristic:
         if not isinstance(heuristic, str):
             return heuristic
         factory = BUILTIN_HEURISTICS.get(heuristic)
@@ -911,6 +838,8 @@ class GraphPartitioner:
                 f"unknown heuristic id {heuristic!r}; built-in ids: "
                 f"{sorted(BUILTIN_HEURISTICS)}"
             )
+        if heuristic == "scope":
+            return ScopeHeuristic(hardware=self.hardware)  # type: ignore[return-value]
         return factory()  # type: ignore[return-value]
 
 

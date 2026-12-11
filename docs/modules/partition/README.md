@@ -28,9 +28,10 @@ related:
 | 文件 | 角色 |
 |---|---|
 | `partition/partition.py` | 解析器、候选结构、`GraphPartitioner`、`Heuristic` 协议与 `ScopeHeuristic` 入口。 |
+| `partition/placement.py` | v6 设备组展开、完整互斥归属及机器/设备引用校验；由唯一解析器调用。 |
 | `partition/prune.py` | `prune_dead_nodes()`：按公开接口活性删除不可达节点，保留变量与元数据闭包。 |
 | `partition/spec.py` | 重导出 `spec/` 的 PartitionSpec 契约。 |
-| `partition/scope/` | 模拟硬件、scope 分析与自动配置生成，见 [scope.md](scope.md)。 |
+| `partition/scope/` | Hardware 输入适配、scope 分析与自动配置生成，见 [scope.md](scope.md)。 |
 | `partition/__init__.py` | 导出公共类型、`BUILTIN_HEURISTICS` 与加载函数。 |
 
 ## 3. 公共接口
@@ -75,10 +76,10 @@ related:
 
 ## 4. 不变量与跨模块约束
 
-- 归属展开遵循 `node` 优先于 `scope`、深 scope 优先于浅 scope、同特异性冲突报错。
+- v6 每个设备组显式声明 node/scope 单元；归属展开后设备组不得重叠，所有计算节点必须被覆盖。
 - 控制流区域由解析器扩展为原子单元，新增节点记入 `expansion_notes`；colocation 组要求配置显式归入同一目标，跨目标组由独立校验器以 `colocation_cut` 拒绝。
 - 共享基础设施从计算归属中剥离，双方保留同一闭包。
-- 候选至少包含两个非空目标；空侧与未覆盖节点在解析阶段报错。
+- 每个已声明目标必须非空；CLI 的通信阶段要求恰好两个目标。
 - 边界边从原图依赖重算，`evidence` 取 `observed` 或 `unknown`；unknown shape 与 dtype 保持空值。
 - 边界 dtype 与 shape 由 `reader/tensors.py` 的 `observed_dtype()`、`observed_shape()` 解析，与通信计划同源：`Cast`、`GatherV2`、`Equal` 等按 OpDef 取得类型，不按属性名猜测；已知 shape 计入 `known_boundary_bytes`。
 - `ValidatedPlan` 的构造断言报告无 error，避免未校验计划流入通信与输出。
@@ -87,7 +88,7 @@ related:
 ## 5. 修改与扩展指引
 
 - 新增启发式：实现 `id` 与 `propose(model)`，注册到 `BUILTIN_HEURISTICS`；CLI 选项自动生效。
-- 扩展归属单元：同步 `spec/loader.py` 的单元校验、`_expand_units()` 与 [spec.md](../spec.md)。
+- 扩展归属单元：同步 `spec/loader.py` 的单元校验、`placement.py` 中的 `_expand_units()` 与 [spec.md](../spec.md)。
 - 调整剪枝：保持“源不变、副本可重建、变量与 SaverDef 闭包保留”的契约，补 `tests/test_prune.py` 分支。
 - 调整候选指标：`StaticMetrics` 字段同步 manifest、查看器与测试夹具，保持序列化稳定。
 
@@ -95,7 +96,7 @@ related:
 
 | 测试文件 | 覆盖内容 |
 |---|---|
-| `tests/test_partition.py` | 归属展开、特异性、原子区域、unassigned、边界重算、指标、空侧、分层接口。 |
+| `tests/test_partition.py` | v6 设备组归属与重叠拒绝、原子区域、边界重算、指标、空侧、分层接口。 |
 | `tests/test_prune.py` | 签名/显式接口剪枝、元数据闭包、对象图分支。 |
 | `tests/test_custom_ops.py` | 自定义算子契约进入边界边 dtype，以及 `resolve()`、`evaluate()` 对契约的透传。 |
 | `tests/test_dtype_resolution.py` | 边界边的 dtype 与 shape 同通信计划、OpDef 一致：比较、`Cast`、`Shape` 与非零端口。 |

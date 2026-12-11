@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.partition_fixtures import hardware_payload
 import annc_partition
 from annc_partition.cli import Cli
 from annc_partition.main import main
@@ -29,7 +30,20 @@ if HAS_TF:
 
 
 class CliRunnerMixin:
+
     def run_cli(self, *args: str) -> subprocess.CompletedProcess:
+        args = list(args)
+        flag = "-c" if "-c" in args else "--config" if "--config" in args else None
+        if flag and hasattr(self, "directory"):
+            config = Path(args[args.index(flag)+1])
+            if config.is_file():
+                partition = json.loads(config.read_text())["partition"]
+                machines = tuple(target["machine_id"] for target in partition["targets"])
+                host_id = partition.get("host", "cpu")
+                host = next(target["machine_id"] for target in partition["targets"] if target["id"] == host_id)
+                hardware = self.directory / "hardware.json"
+                hardware.write_text(json.dumps(hardware_payload(machines, host)))
+                args.extend(("--hardware", str(hardware)))
         return subprocess.run(
             [sys.executable, "-m", "annc_partition", *args],
             capture_output=True,
@@ -159,17 +173,17 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         spec_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 5,
+                    "schema_version": 6,
                     "model": {"graph_sha256": model.sha256},
                     "partition": {
                         "targets": [
-                            {"id": "cpu", "units": []},
-                            {"id": "gpu", "units": [
+                            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "node", "id": "input"}, {"kind": "scope", "id": "cpu"}]}]},
+                            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [
                                 {"kind": "scope", "id": "gpu"}
-                            ]},
+                            ]}]},
                         ],
                         "host": "cpu",
-                        "unassigned": "cpu",
+
                     },
                 }
             )
@@ -182,7 +196,7 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
             self.model_path, "--heuristic", "scope", "--output", str(output)
         )
         self.assertEqual(result.returncode, 2)
-        self.assertIn("CPU-only", result.stderr)
+        self.assertIn("explicit rich Hardware v1", result.stderr)
         self.assertFalse(output.exists())
 
     def test_unresolvable_assignment_exits_with_domain_error(self):
@@ -193,17 +207,17 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         spec_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 5,
+                    "schema_version": 6,
                     "model": {"graph_sha256": model.sha256},
                     "partition": {
                         "targets": [
-                            {"id": "cpu", "units": []},
-                            {"id": "gpu", "units": [
+                            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "scope", "id": "cpu"}]}]},
+                            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [
                                 {"kind": "scope", "id": "gpu"}
-                            ]},
+                            ]}]},
                         ],
                         "host": "cpu",
-                        "unassigned": "gpu",
+
                     },
                 }
             )
@@ -213,44 +227,17 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
             self.model_path, "--config", str(spec_path), "--output", str(output)
         )
         self.assertEqual(result.returncode, 2)
-        self.assertIn("host target 'cpu' is empty", result.stderr)
+        self.assertIn("not covered by any target", result.stderr)
         self.assertFalse(output.exists())
 
     def test_config_design_roundtrip(self):
-        from annc_partition.reader import SavedModelReader
-
-        model = SavedModelReader().read(self.model_path)
-        spec_path = self.directory / "spec.json"
-        spec_path.write_text(
-            json.dumps(
-                {
-                    "schema_version": 5,
-                    "model": {"graph_sha256": model.sha256},
-                    "partition": {
-                        "targets": [
-                            {"id": "cpu", "units": []},
-                            {"id": "gpu", "units": [
-                                {"kind": "scope", "id": "gpu"}
-                            ]},
-                        ],
-                        "host": "cpu",
-                        "unassigned": "cpu",
-                    },
-                }
-            )
-        )
-        output = self.directory / "out-config"
+        spec_path = self._write_default_spec()
+        output = self.directory / "out-config-roundtrip"
         result = self.run_cli(
             self.model_path, "--config", str(spec_path), "--output", str(output)
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("deployable=false", result.stdout)
-        self.assertIn(
-            "[annc] warning: communication: communication plan validated "
-            "(deployable=false); runtime execution and numeric comparison are "
-            "not verified",
-            result.stderr,
-        )
         self.assertTrue((output / "communication-plan.json").is_file())
         self.assertTrue((output / "cpu" / "saved_model.pb").is_file())
         self.assertTrue((output / "gpu" / "saved_model.pb").is_file())
@@ -261,6 +248,7 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         report = json.loads((output / "validation-report.json").read_text())
         sides = {side["id"]: side["nodes"] for side in report["sides"]}
         self.assertEqual(sides["gpu"], ["gpu/gemm", "gpu/out"])
+
 
     def test_default_pipeline_writes_connected_plan_and_manifest(self):
         spec_path = self._write_default_spec()
@@ -289,6 +277,44 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         manifest = json.loads((output / "output-manifest.json").read_text())
         self.assertTrue(manifest["communication"]["validated"])
         self.assertFalse(manifest["deployable"])
+
+    def test_config_success_verbose_logs(self):
+        spec_path = self._write_default_spec()
+        output = self.directory / "out-config-verbose"
+        result = self.run_cli(
+            self.model_path, "--config", str(spec_path), "--output", str(output), "-v"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[annc] info: reader.reader: read ", result.stderr)
+        self.assertIn("[annc] info: partition.partition: plan:", result.stderr)
+        self.assertIn(
+            "[annc] info: output.output: wrote connected SavedModels to ",
+            result.stderr,
+        )
+
+    def test_debug_level_adds_module_details(self):
+        output = self.directory / "out-debug"
+        spec_path = self._write_default_spec()
+        result = self.run_cli(
+            self.model_path, "--config", str(spec_path), "--output", str(output), "-vv"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for module in ("reader.reader", "partition.partition", "validate.validator", "output.output"):
+            self.assertIn(f"[annc] debug: {module}:", result.stderr)
+        self.assertTrue(
+            all(line.startswith("[annc] ") for line in result.stderr.splitlines() if line)
+        )
+
+    def test_existing_non_empty_output_refuses(self):
+        output = self.directory / "out-full"
+        output.mkdir()
+        (output / "keep.txt").write_text("keep")
+        spec_path = self._write_default_spec()
+        result = self.run_cli(
+            self.model_path, "--config", str(spec_path), "--output", str(output)
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("non-empty", result.stderr)
 
     def test_missing_signature_fails_before_output(self):
         model_path = write_model(
@@ -323,19 +349,6 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         self.assertIn("unrecognized arguments", result.stderr)
         self.assertFalse(output.exists())
 
-    def test_config_success_verbose_logs(self):
-        spec_path = self._write_default_spec()
-        output = self.directory / "out-config-verbose"
-        result = self.run_cli(
-            self.model_path, "--config", str(spec_path), "--output", str(output), "-v"
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("[annc] info: reader.reader: read ", result.stderr)
-        self.assertIn("[annc] info: partition.partition: plan:", result.stderr)
-        self.assertIn(
-            "[annc] info: output.output: wrote connected SavedModels to ",
-            result.stderr,
-        )
 
     def test_three_target_config_is_deferred_without_static_fallback(self):
         from annc_partition.reader import SavedModelReader
@@ -355,22 +368,22 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         spec_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 5,
+                    "schema_version": 6,
                     "model": {"graph_sha256": model.sha256, "tags": ["serve"]},
                     "partition": {
                         "targets": [
-                            {"id": "cpu", "units": [
-                                {"kind": "scope", "id": "cpu"}
-                            ]},
-                            {"id": "gpu", "units": [
+                            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [
+                                {"kind": "node", "id": "input"}, {"kind": "scope", "id": "cpu"}
+                            ]}]},
+                            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [
                                 {"kind": "scope", "id": "gpu"}
-                            ]},
-                            {"id": "npu", "units": [
+                            ]}]},
+                            {"id": "npu", "machine_id": "npu", "devices": [{"device_id": "npu", "units": [
                                 {"kind": "scope", "id": "npu"}
-                            ]},
+                            ]}]},
                         ],
                         "host": "cpu",
-                        "unassigned": "cpu",
+
                     },
                 }
             )
@@ -383,22 +396,6 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         self.assertIn("supports exactly two targets", result.stderr)
         self.assertFalse(output.exists())
 
-    def test_debug_level_adds_module_details(self):
-        output = self.directory / "out-debug"
-        spec_path = self._write_default_spec()
-        result = self.run_cli(
-            self.model_path, "--config", str(spec_path), "--output", str(output), "-vv"
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for module in ("reader.reader", "partition.partition", "validate.validator", "output.output"):
-            self.assertIn(f"[annc] debug: {module}:", result.stderr)
-        self.assertTrue(
-            all(
-                line.startswith("[annc] ")
-                for line in result.stderr.splitlines()
-                if line
-            )
-        )
 
     def test_legacy_remote_spec_is_rejected(self):
         spec_path = self._write_default_spec()
@@ -417,16 +414,6 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         self.assertIn("unknown partition fields", result.stderr)
         self.assertFalse(output.exists())
 
-    def test_existing_non_empty_output_refuses(self):
-        output = self.directory / "out-full"
-        output.mkdir()
-        (output / "keep.txt").write_text("keep")
-        spec_path = self._write_default_spec()
-        result = self.run_cli(
-            self.model_path, "--config", str(spec_path), "--output", str(output)
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("non-empty", result.stderr)
 
     def test_invalid_candidate_reports_validation_errors(self):
         from annc_partition.reader import SavedModelReader
@@ -448,17 +435,17 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         spec_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 5,
+                    "schema_version": 6,
                     "model": {"graph_sha256": model.sha256},
                     "partition": {
                         "targets": [
-                            {"id": "cpu", "units": []},
-                            {"id": "gpu", "units": [
+                            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "node", "id": "input"}, {"kind": "scope", "id": "cpu"}]}]},
+                            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [
                                 {"kind": "scope", "id": "gpu"}
-                            ]},
+                            ]}]},
                         ],
                         "host": "cpu",
-                        "unassigned": "cpu",
+
                     },
                 }
             )

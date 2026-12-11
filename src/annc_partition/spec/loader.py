@@ -12,10 +12,10 @@ from annc_partition.common.config import default_init_collections
 from annc_partition.common.errors import PartitionSpecError
 from annc_partition.spec.interface import ExplicitInterfaceSpec
 from annc_partition.spec.partition import (
-    _UNASSIGNED_DEFAULT,
     SCHEMA_VERSION,
     PartitionSpec,
     PartitionUnitSpec,
+    DeviceGroupSpec,
     TargetSpec,
     validate_target_id,
 )
@@ -47,11 +47,10 @@ def load_partition_spec(path: str | Path) -> PartitionSpec:
         payload, source=str(path), base_dir=file_path.parent
     )
     logger.debug(
-        "loaded partition spec %s: targets=%d host=%s unassigned=%s",
+        "loaded partition spec %s: targets=%d host=%s",
         path,
         len(spec.targets),
         spec.host,
-        spec.unassigned,
     )
     return spec
 
@@ -62,32 +61,14 @@ def spec_from_payload(
     source: str = "<memory>",
     base_dir: str | Path | None = None,
 ) -> PartitionSpec:
-    """Validate a decoded schema-v5 payload and build the frozen spec."""
+    """Validate a decoded schema-v6 payload and build the frozen spec."""
     if not isinstance(payload, dict):
         raise PartitionSpecError(f"{source}: partition spec must be a JSON object")
-    if "legacy" in payload:
-        raise PartitionSpecError(
-            f"{source}: legacy communication bindings are not supported; "
-            "communication is generated from the validated partition"
-        )
     unknown = sorted(set(payload) - _TOP_FIELDS)
     if unknown:
         raise PartitionSpecError(f"{source}: unknown partition spec fields {unknown}")
     version = payload.get("schema_version")
     if version != SCHEMA_VERSION:
-        if version in (3, 4):
-            raise PartitionSpecError(
-                f"{source}: schema_version must be {SCHEMA_VERSION}; migrate "
-                f"the v{version} config by setting schema_version to "
-                f"{SCHEMA_VERSION}, leaving model, partition, infrastructure "
-                "and origin unchanged"
-            )
-        if version in (1, 2):
-            raise PartitionSpecError(
-                f"{source}: schema_version must be {SCHEMA_VERSION}; migrate "
-                "partition.cpu/partition.gpu to partition.targets, add "
-                f"partition.host, and set schema_version to {SCHEMA_VERSION}"
-            )
         raise PartitionSpecError(
             f"{source}: schema_version must be {SCHEMA_VERSION}"
         )
@@ -109,12 +90,6 @@ def spec_from_payload(
         raise PartitionSpecError(
             f"{source}: partition.host must name a declared target; "
             f"declared={list(target_ids)}"
-        )
-    unassigned = partition.get("unassigned", _UNASSIGNED_DEFAULT)
-    if unassigned != "reject" and unassigned not in target_ids:
-        raise PartitionSpecError(
-            f"{source}: partition.unassigned must be \"reject\" or one of "
-            f"{list(target_ids)}"
         )
 
     origin = payload.get("origin")
@@ -143,7 +118,6 @@ def spec_from_payload(
         graph_sha256=graph_sha256,
         targets=targets,
         host=host,
-        unassigned=unassigned,
         tags=tags,
         origin=origin_items,
         infrastructure_init_collections=init_collections,
@@ -155,7 +129,7 @@ _TOP_FIELDS = frozenset(
     {"schema_version", "model", "partition", "origin", "infrastructure"}
 )
 
-_PARTITION_FIELDS = frozenset({"targets", "host", "unassigned"})
+_PARTITION_FIELDS = frozenset({"targets", "host"})
 
 
 def _parse_identity(
@@ -192,15 +166,30 @@ def _parse_targets(value: Any, source: str) -> tuple[TargetSpec, ...]:
         label = f"{source}: partition.targets[{index}]"
         if not isinstance(entry, dict):
             raise PartitionSpecError(f"{label} must be an object")
-        unknown = sorted(set(entry) - {"id", "units"})
+        unknown = sorted(set(entry) - {"id", "machine_id", "devices"})
         if unknown:
             raise PartitionSpecError(f"{label} has unknown fields {unknown}")
-        target_id = entry.get("id")
-        target_id = validate_target_id(target_id, label=f"{label}.id")
+        target_id = validate_target_id(entry.get("id"), label=f"{label}.id")
         if target_id in targets:
             raise PartitionSpecError(f"{label}.id {target_id!r} is duplicated")
-        units = _parse_units(entry.get("units"), label)
-        targets[target_id] = TargetSpec(id=target_id, units=units)
+        machine_id = entry.get("machine_id")
+        if not isinstance(machine_id, str) or not machine_id:
+            raise PartitionSpecError(f"{label}.machine_id must be a non-empty string")
+        groups = entry.get("devices")
+        if not isinstance(groups, list) or not groups:
+            raise PartitionSpecError(f"{label}.devices must be a non-empty list")
+        devices = []
+        for group_index, group in enumerate(groups):
+            where = f"{label}.devices[{group_index}]"
+            if not isinstance(group, dict):
+                raise PartitionSpecError(f"{where} must be an object")
+            unknown = sorted(set(group) - {"device_id", "units"})
+            if unknown:
+                raise PartitionSpecError(f"{where} has unknown fields {unknown}")
+            devices.append(DeviceGroupSpec(group.get("device_id"),
+                                           _parse_units(group.get("units"), where)))
+        targets[target_id] = TargetSpec(target_id, machine_id,
+                                       tuple(sorted(devices, key=lambda group: group.device_id)))
     return tuple(sorted(targets.values(), key=lambda target: target.id))
 
 
@@ -250,11 +239,6 @@ def _validate_unit(
     if not isinstance(entry, dict):
         raise PartitionSpecError(f"{label} must be an object")
     kind = entry.get("kind")
-    if kind == "function":
-        raise PartitionSpecError(
-            f"{label}: function units are deferred; the minimal spike only "
-            "accepts node and scope units"
-        )
     if kind not in _UNIT_KINDS:
         raise PartitionSpecError(
             f"{label} has unsupported kind {kind!r}; expected one of "

@@ -42,6 +42,7 @@ from annc_partition.partition import (
     TargetSpec,
     ValidatedPlan,
 )
+from tests.partition_fixtures import fixture_hardware, complete_spec
 from annc_partition.reader import SavedModelReader
 from annc_partition.validate import PartitionValidator
 
@@ -75,26 +76,14 @@ class _Context:
 
 
 def _validated(model, targets):
-    spec = PartitionSpec(
-        graph_sha256=model.sha256,
-        targets=tuple(
-            TargetSpec(
-                id=target_id,
-                units=tuple(
-                    PartitionUnitSpec(kind="scope", id=scope)
-                    for scope in scopes
-                ),
-            )
-            for target_id, scopes in targets
-        ),
-        host="cpu",
-        unassigned="cpu",
-        tags=("serve",),
-    )
-    resolver = PartitionSpecResolver(model)
+    spec = complete_spec(model, {
+        target_id: tuple(PartitionUnitSpec("scope", scope) for scope in scopes)
+        for target_id, scopes in targets})
+    resolver = PartitionSpecResolver(model, hardware=fixture_hardware())
     candidate = resolver.resolve(spec)
     report = PartitionValidator().validate(
-        candidate, resolver.view, model.graph_def, model.meta_graph
+        candidate, resolver.view, model.graph_def, model.meta_graph,
+        hardware=fixture_hardware()
     )
     if report.errors:
         raise AssertionError(report.serialize())
