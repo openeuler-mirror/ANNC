@@ -29,6 +29,9 @@ Scope 只做静态规划，不探测机器、不运行 kernel，也不声明设�
 | `scope/analysis.py` | `analyze_scopes()`：选择完整 scope，分析依赖、硬约束与共享基础设施。 |
 | `scope/placement.py` | `place_scopes()`：按约束和硬件直连关系放置、合并规划单元。 |
 | `scope/specification.py` | `generate_scope_spec()`：生成 v6 target、machine、device group 和 unit。 |
+| `scope/liveness.py` | `analyze_live_nodes()`：以签名、元数据与效果根保留连通分量，返回不可变 `LiveNodes`。 |
+| `scope/request.py` | `request_inputs()` 与 `entry_prefix()`：选择公开入口并追踪具体张量端口到首个实质算子。 |
+| `scope/graph_facts.py`、`scope/shared_owners.py` | 原图状态边、可传输输出与资源所有权事实；后者提供 Scope 使用的状态辅助函数。 |
 | `scope/op-affinity.json` | 包内默认 CPU/GPU 算子偏好。 |
 
 Hardware 的唯一公共类型来自 `annc_partition.hardware.Hardware`；scope 不保留另一份设备解析器或硬件投影结构。
@@ -64,12 +67,19 @@ annc-partition model/saved_model.pb -c out/partition-spec.json \
 
 CLI 后续通信当前支持两个目标，因此可执行的自动切分需要恰好两台机器形成目标。其他目标数量仍可由库做静态候选分析，但不能通过 CLI 通信阶段。
 
+新增分析 API 可独立调用，现有 `analyze_scopes()`、`place_scopes()` 和默认生成入口继续使用当前算法。`analyze_live_nodes(view, meta_graph)` 保留签名、collection、SaverDef、asset、未知或有副作用算子关联的整个无向连通分量；只把无引用的纯计算分量记为 `inactive`。无签名输出且没有活跃核心时保留全图。
+
+`request_inputs(view, shared, meta_graph=None, interface=None)` 优先 `serving_default`，其次唯一签名；无签名时要求唯一非共享 `Placeholder`。签名输入必须是 dense、源 `Placeholder` 的 `:0` 输出。`interface` 接收已经过图绑定校验的 `ExplicitInterfaceSpec` 声明。入口选择失败抛 `PartitionSpecError`。`entry_prefix()` 按端口穿过 `Identity`、`IdentityN` 和 `StopGradient`，忽略控制消费者及共享基础设施，并返回入口闭包和首个实质计算 frontier。
+
+`GraphNode.input_dtypes` 按注册 OpDef 展开输入列表、数量与默认值并保留 `_ref`；`colocated_with` 保存 `_class` 的只读 `loc:@` 引用。`GraphView.output_dtype(name, port)` 和 `output_dtype_facts(name)` 复用 reader 的精确输出解析，提供不可变原图快照，不把未知类型补成已知类型。`graph_facts` 的纯函数据此区分原始 resource/ref/variant 传递与普通数值读取；`resource_owners()` 从实际原始状态消费者推导唯一设备、机器或 unresolved 所有权，不修改图及归属输入。
+
 ## 5. 测试
 
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `tests/test_scope_planner.py` | scope 选择、依赖补全、设备放置、方向链路、约束与合并。 |
 | `tests/test_scope_cli.py` | CLI 参数、自动导出与重放、确定性、硬件错误和可选 DLRM 规划。 |
+| `tests/scope/test_liveness.py`、`test_request.py`、`test_graph_facts.py` | 活性、公开入口、端口/状态事实与输入不可变。 |
 
 ```bash
 PYTHONPATH=src python -m unittest tests.test_scope_planner tests.test_scope_cli -q

@@ -111,6 +111,7 @@ class GraphNode:
     #: TensorFlow does not register this op and a customop contract describes
     #: it; the contract is the evidence that its outputs may cross a boundary.
     described: bool = False
+    colocated_with: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -160,11 +161,16 @@ class GraphView:
         nodes: Mapping[str, GraphNode],
         edges: tuple[GraphEdge, ...],
         functions: FunctionCatalog,
+        output_dtype_facts: Mapping[str, tuple[tuple[int, str | None], ...]] | None = None,
     ) -> None:
         self._label = label
         self._nodes = MappingProxyType(dict(nodes))
         self._edges = edges
         self._functions = functions
+        self._output_dtype_facts = MappingProxyType(dict(
+            output_dtype_facts if output_dtype_facts is not None else
+            {name: tuple(enumerate(node.output_dtypes)) for name, node in nodes.items()}
+        ))
         self._incoming: dict[str, list[GraphEdge]] = defaultdict(list)
         self._outgoing: dict[str, list[GraphEdge]] = defaultdict(list)
         for edge in edges:
@@ -197,11 +203,16 @@ class GraphView:
                 category=category,
                 device=node.device or None,
                 scope=node.name.rsplit("/", 1)[0] if "/" in node.name else "",
-                input_dtypes=tuple(_dtype_names(node.attr.get("InputTypes"))),
+                input_dtypes=_input_dtypes(node),
                 output_dtypes=_output_dtypes(node, described),
                 output_shapes=tuple(_output_shapes(node.attr.get("_output_shapes"))),
                 function=_function_name(node),
                 described=described is not None,
+                colocated_with=tuple(sorted(
+                    value.decode("utf-8", errors="replace")[5:]
+                    for value in node.attr["_class"].list.s
+                    if value.startswith(b"loc:@")
+                )) if "_class" in node.attr else (),
             )
             for index, ref in enumerate(node.input):
                 source, control = _parse_ref(ref)
@@ -219,6 +230,7 @@ class GraphView:
             nodes=nodes,
             edges=tuple(edges),
             functions=_function_catalog(graph_def),
+            output_dtype_facts=_observed_output_facts(graph_def, nodes, edges),
         )
 
     @property
@@ -239,6 +251,14 @@ class GraphView:
 
     def node(self, name: str) -> GraphNode | None:
         return self._nodes.get(name)
+
+    def output_dtype(self, name: str, port: int) -> str | None:
+        """Observed dtype of an original output port; unknown facts stay ``None``."""
+        return dict(self.output_dtype_facts(name)).get(port)
+
+    def output_dtype_facts(self, name: str) -> tuple[tuple[int, str | None], ...]:
+        """Immutable facts for declared outputs and ports actually referenced."""
+        return self._output_dtype_facts.get(name, ())
 
     def incoming(self, name: str) -> tuple[GraphEdge, ...]:
         return tuple(self._incoming.get(name, ()))
@@ -523,6 +543,61 @@ def _dtype_names(attr: Any) -> list[str]:
     if attr is None:
         return []
     return [_dtype_name(value) for value in attr.list.type]
+
+
+def _input_dtypes(node: Any) -> tuple[str, ...]:
+    """Raw input ports from OpDef, retaining reference flags and defaults."""
+    from tensorflow.python.framework import op_def_registry
+
+    definition = op_def_registry.get(node.op)
+    if definition is None:
+        attr = node.attr.get("InputTypes")
+        return (_dtype_name(attr.type),) if attr is not None and attr.type else tuple(_dtype_names(attr))
+    defaults = {item.name: item.default_value for item in definition.attr
+                if item.HasField("default_value")}
+
+    def attribute(name):
+        return node.attr.get(name, defaults.get(name))
+
+    result = []
+    for arg in definition.input_arg:
+        if arg.type_list_attr:
+            value = attribute(arg.type_list_attr)
+            if value is None:
+                return ()
+            types = value.list.type
+        else:
+            value = attribute(arg.type_attr) if arg.type_attr else None
+            dtype = arg.type or (value.type if value is not None else 0)
+            count = attribute(arg.number_attr) if arg.number_attr else None
+            if not dtype or (arg.number_attr and count is None):
+                return ()
+            types = [dtype] * (count.i if count is not None else 1)
+        try:
+            result.extend(_dtype_name(dtype + 100 if arg.is_ref and dtype < 100 else dtype)
+                          for dtype in types)
+        except TypeError:
+            return ()
+    return tuple(result)
+
+
+def _observed_output_facts(graph_def, nodes, edges):
+    from annc_partition.reader.tensors import observed_dtype, output_arity
+
+    referenced = defaultdict(set)
+    for edge in edges:
+        if not edge.control:
+            suffix = edge.tensor.rsplit(":", 1)[-1]
+            referenced[edge.source].add(int(suffix) if suffix.isdigit() else 0)
+    facts = {}
+    for node_def in graph_def.node:
+        node = nodes[node_def.name]
+        arity = output_arity(node_def)
+        ports = referenced[node.name] | set(range(len(node.output_dtypes)))
+        ports.update(range(arity) if arity is not None else (0,))
+        facts[node.name] = tuple((port, observed_dtype(node, node_def, port))
+                                 for port in sorted(ports))
+    return facts
 
 
 def _output_dtypes(node: Any, described: Any) -> tuple[str, ...]:
