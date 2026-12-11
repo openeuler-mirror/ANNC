@@ -63,4 +63,5 @@ Hardware 可解析不等于算法或 kernel 支持。CPU、GPU、NPU 等真实�
 
 ## 7. 关联项
 
+- [PartitionSpec v6](spec-v6.md)
 - [Scope 算法及支持范围](partition/scope.md)
