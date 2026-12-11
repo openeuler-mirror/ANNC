@@ -13,11 +13,13 @@ from pathlib import Path
 from annc_partition.common.errors import stable_json_bytes
 from annc_partition.merge.contract import ALIASES, base, canonical, fail, load_contract, reference
 from annc_partition.merge.boundary import plan_boundary
+from annc_partition.merge.expansion import expand_calls
+from annc_partition.merge.namespace import bind_contexts, isolate_resource_names
+from annc_partition.merge.recovery import EVIDENCE, RESOURCE_DIRS, combine_metadata, run_recovery
 from annc_partition.merge.facts import check_graph, check_new_cycles, op_catalog, serial, signature
 from annc_partition.reader import SavedModelReader
 
 logger = logging.getLogger(__name__)
-_RESOURCE_DIRS = ("variables", "assets", "assets.extra")
 _OP_SIGNATURE_KEYS = {"__saved_model_init_op", "__saved_model_train_op"}
 
 
@@ -74,6 +76,9 @@ def _mapped_reference(ref, alias, removed, bindings, subject, *, operation=False
 def _metadata(meta, config, live: set, bindings: dict, audit: dict) -> None:
     owner = config["metadata_owner"]
     removed = set(config["drop_nodes"][owner])
+    if "calls" in config:
+        bind_contexts(meta, lambda ref: _mapped_reference(ref, owner, removed, bindings,
+                                                        "control flow context", operation=":" not in ref))
     for key, collection in meta.collection_def.items():
         if collection.WhichOneof("kind") == "node_list":
             refs = []
@@ -152,7 +157,7 @@ def _resources(models: dict, nodes: dict, config: dict) -> tuple[str | None, lis
     for alias, model in models.items():
         kept = nodes[alias]
         variable_names = sorted(n.name for n in kept if n.op in {"Variable", "VariableV2", "VarHandleOp"})
-        dirs = [name for name in _RESOURCE_DIRS if (Path(model.path).parent / name).exists()]
+        dirs = [name for name in RESOURCE_DIRS if (Path(model.path).parent / name).exists()]
         inventory.append({"model": alias, "variable_nodes": variable_names, "resource_directories": dirs})
         if policy == "none" and (variable_names or dirs or model.meta_graph.asset_file_def):
             fail("merge_resources", alias, "resources=none requires no retained variables, assets or resource directories")
@@ -178,18 +183,28 @@ def _destination(output: str, paths: list[str], partition_output: str | None) ->
     return target
 
 
-def merge_models(primary: str, secondary: str, contract: str, output: str, *, partition_output: str | None = None) -> str:
+def merge_models(primary: str, secondary: str, contract: str, output: str, *, partition_output: str | None = None,
+                 recover: bool = False, validation: str | None = None, op_libraries=()) -> str:
     """Publish merged/saved_model.pb and merge-report.json before partitioning.
 
-    This is static composition, not weight averaging or runtime validation.
+    With recover=True, restore state and verify the exported bundle in fresh processes.
     A completed merge remains available if a later partition stage fails.
     """
     config = load_contract(contract)
+    if not recover and (validation or op_libraries):
+        fail("merge_recovery", "options", "validation and op libraries require recover=True")
+    requested_resources = config["resources"]
+    if recover:
+        config = {**config, "resources": "graph_only", "_recover": True}
+        if "primary_call" in config:
+            config.update(calls=[{"primary_call": config.pop("primary_call"), "namespace": "annc_inline_g"}],
+                          variable_policy="share", external_resources="preserve")
     target = _destination(output, [primary, secondary], partition_output)
     if target == Path(contract).resolve() or target in Path(contract).resolve().parents:
         fail("merge_output", str(target), "output must not contain the merge contract")
     paths = dict(zip(ALIASES, (primary, secondary)))
     models = {a: SavedModelReader().read(p) for a, p in paths.items()}
+    sources = models.copy()
     for alias, model in models.items():
         if model.meta_graph.HasField("object_graph_def") and model.meta_graph.object_graph_def.nodes:
             fail("merge_object_graph", alias, "TF2 object graph/captures require restore-and-re-export; merge supports graph-style SavedModels")
@@ -197,7 +212,14 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
     catalog = op_catalog(models)
     for alias, model in models.items():
         check_graph(list(model.graph_def.node), catalog, alias)
-    plan = plan_boundary(config, models, catalog)
+    expansion = None
+    if "calls" in config:
+        models, plan, expansion = expand_calls(config, models, catalog)
+        by = {a: {n.name: n for n in m.graph_def.node} for a, m in models.items()}
+        catalog = op_catalog(models)
+        check_graph(list(models["secondary"].graph_def.node), catalog, "expanded secondary")
+    else:
+        plan = plan_boundary(config, models, catalog, by=by)
     config = {**config, **plan}
     drops = {a: set(config["drop_nodes"][a]) for a in ALIASES}
     for alias in ALIASES:
@@ -222,6 +244,7 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
         observations.append({"replace": alias + "::" + old, "with": new_alias + "::" + new, "dtype": [old_type, new_type], "shape": [old_shape, new_shape], "unknown": unknown})
     kept = {a: [copy.deepcopy(n) for n in m.graph_def.node if n.name not in drops[a]] for a, m in models.items()}
     resource_owner, inventory = _resources(models, kept, config)
+    resource_renames = isolate_resource_names(kept["primary"], kept["secondary"])
     origins = {}
     uses = {key: 0 for key in bindings}
     for alias, nodes in kept.items():
@@ -261,12 +284,23 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
     other = "secondary" if owner == "primary" else "primary"
     other_meta = models[other].meta_graph
     discarded = [field.name for field, _ in other_meta.ListFields() if field.name not in {"graph_def", "meta_info_def", "signature_def"}]
-    if discarded and config["non_owner_metadata"] == "reject":
+    if discarded and config["non_owner_metadata"] == "reject" and not recover:
         fail("merge_metadata", other, f"non-owner metadata needs explicit discard consent: {discarded}")
     saved = models[owner].copy_saved_model()
     meta = copy.deepcopy(models[owner].meta_graph)
-    audit = {"discarded_non_owner_metadata": discarded, "metadata_owner": owner, "resource_inventory": inventory}
+    audit = {"discarded_non_owner_metadata": discarded, "metadata_owner": owner, "resource_inventory": inventory,
+             "runtime_resource_renames": resource_renames}
     _metadata(meta, config, live, bindings, audit)
+    recovery_blocker = None
+    if recover:
+        try:
+            combine_metadata(meta, models, sources,
+                             lambda ref, alias, operation: _mapped_reference(
+                                 ref, alias, drops[alias], bindings, "runtime metadata", operation=operation), live)
+            audit["discarded_non_owner_metadata"] = []
+            audit["runtime_metadata_source"] = "both"
+        except (ValueError, TypeError) as exc:
+            recovery_blocker = str(exc)
     _primary_signatures(meta, models["primary"].meta_graph, config,
                         {n.name: n for n in merged}, bindings, catalog, audit)
     # Stripped OpDefs are needed to inspect private operators offline.
@@ -295,7 +329,7 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
                 "selected_tags": list(model.tags),
                 "metagraph_count": model.meta_graph_count,
             }
-            for alias, model in models.items()
+            for alias, model in sources.items()
         },
         "contract": config,
         "bindings": observations,
@@ -322,12 +356,31 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
             else "Resources, if selected, are copied from one explicit owner",
         ],
     }
+    if expansion is not None:
+        report["expansion"] = expansion
+        report["limitations"][2] = "G parameter sharing/isolation follows explicit declarations; no C/G resource identity inference or external-service migration"
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{target.name}-", dir=target.parent))
     try:
         (staging / "saved_model.pb").write_bytes(data)
+        if recover:
+            result = run_recovery(staging, sources, config, live, validation=validation,
+                                  op_libraries=op_libraries, blocker=recovery_blocker)
+            report["recovery"] = {**result, "requested_resources": requested_resources}
+            report["states"].update({key: result[key] for key in EVIDENCE})
+            report["states"]["runtime_ready"] = result["ok"] and result["bundle_load_verified"] and result["inference_executed"]
+            if not result.get("ok") and not result["bundle_load_verified"]:
+                (staging / "saved_model.pb").write_bytes(data)
+                variables = staging / "variables"
+                if variables.exists() and variables.resolve().parent == staging.resolve():
+                    shutil.rmtree(variables)
+            artifact = SavedModelReader().read(str(staging / "saved_model.pb"))
+            report.update(sha256=artifact.sha256, node_count=len(artifact.graph_def.node))
+            report["limitations"] = ["Direct tensor bindings do not prove external-call execution semantics",
+                                     "Runtime evidence is limited to the declared environment and supplied cases",
+                                     "Unsupported state or restoration stays a reported failure; deployable=false"]
         if resource_owner is not None:
-            for name in _RESOURCE_DIRS:
+            for name in RESOURCE_DIRS:
                 source = Path(models[resource_owner].path).parent / name
                 if source.exists():
                     # Refuse symlinks rather than reading unbounded external trees.
@@ -342,4 +395,6 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
         shutil.rmtree(staging, ignore_errors=True)
         raise
     logger.info("merged %d nodes into %s (deployable=false)", len(merged), target)
+    if recover and not report["recovery"].get("ok"):
+        fail("merge_recovery", str(target), f"{report['recovery'].get('stage')}: {report['recovery'].get('error')}; candidate and merge-report.json retained")
     return str(target / "saved_model.pb")

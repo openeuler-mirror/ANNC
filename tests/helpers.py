@@ -16,6 +16,40 @@ TYPE_ATTRS = (
 )
 
 
+def merge_partition_spec(scope):
+    """Two-target specification for synthetic merge CLI integration checks."""
+    return {"schema_version": 5, "model": {}, "partition": {"targets": [
+        {"id": "cpu", "units": []}, {"id": "gpu", "units": [{"kind": "scope", "id": scope}]}],
+        "host": "cpu", "unassigned": "cpu"}}
+
+
+def run_merge_cli(test, primary, secondary, destination, *, split=False, extra=()):
+    """Invoke the shared merge CLI fixture and leave result checks to each suite."""
+    import json
+    import subprocess
+    import sys
+    contract, partition = (test.root / name for name in ("merge.json", "partition.json"))
+    contract.write_text(json.dumps(test.config))
+    args = ["-g", "scope"]
+    if split:
+        partition.write_text(json.dumps(merge_partition_spec("g2")))
+        args = ["-c", str(partition)]
+    return subprocess.run([sys.executable, "-m", "annc_partition", str(primary), "--merge", "--merge-model",
+                           str(secondary), "--merge-config", str(contract), "--merge-output", str(destination),
+                           "-o", str(test.root / "split"), *args, *extra],
+                          env=test.env, capture_output=True, text=True, timeout=180)
+
+
+def run_python(test, script, *args):
+    """Execute an E2E fixture/probe with the test's isolated environment."""
+    import subprocess
+    import sys
+    result = subprocess.run([sys.executable, "-c", script, *map(str, args)], env=test.env,
+                            capture_output=True, text=True, timeout=120)
+    test.assertEqual(result.returncode, 0, result.stderr)
+    return result.stdout
+
+
 def build_model(
     nodes: list[dict[str, Any]],
     tags: list[str] | None = None,
@@ -235,3 +269,55 @@ def add_identity_outputs(meta, name="multi", inputs=("gin", "gin")):
     """Add float32 IdentityN outputs to a synthetic MetaGraph."""
     node = meta.graph_def.node.add(name=name, op="IdentityN", input=inputs)
     node.attr["T"].list.type.extend([1] * len(inputs))
+
+
+def write_multi_merge_pair(directory, count=3):
+    """Independent synthetic invocations with one shared callee definition."""
+    import copy
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    primary, secondary, contract = write_merge_pair(directory)
+    model = saved_model_pb2.SavedModel.FromString(Path(primary).read_bytes())
+    meta = model.meta_graphs[0]
+    template = list(meta.graph_def.node)
+    calls = [{"primary_call": "stub", "namespace": "g0"}]
+    for index in range(1, count):
+        names = {n.name: n.name + f"_{index}" for n in template}
+        for old in template:
+            node = copy.deepcopy(old)
+            node.name = names[old.name]
+            node.input[:] = [names[r] for r in old.input]
+            meta.graph_def.node.add().CopyFrom(node)
+        sig = meta.signature_def["serving_default"]
+        sig.inputs[f"x{index}"].CopyFrom(sig.inputs["x"])
+        sig.inputs[f"x{index}"].name = names["input"] + ":0"
+        sig.outputs[f"y{index}"].CopyFrom(sig.outputs["y"])
+        sig.outputs[f"y{index}"].name = names["stub"] + ":0"
+        calls.append({"primary_call": names["stub"], "namespace": f"g{index}"})
+    Path(primary).write_bytes(model.SerializeToString(deterministic=True))
+    contract.pop("primary_call")
+    contract.update(calls=calls, variable_policy="auto", external_resources="reject")
+    return primary, secondary, contract
+
+
+def add_merge_parameter(meta):
+    """Add a scalar parameter, its initializer and a typed VariableDef."""
+    from tensorflow.core.framework import variable_pb2
+    var = meta.graph_def.node.add(name="weight", op="VarHandleOp")
+    var.attr["dtype"].type = 1
+    var.attr["shape"].shape.SetInParent()
+    var.attr["shared_name"].s = b"weight"
+    initial = meta.graph_def.node.add(name="initial", op="Const")
+    initial.attr["dtype"].type = 1
+    initial.attr["value"].tensor.dtype = 1
+    initial.attr["value"].tensor.float_val.append(2.)
+    init = meta.graph_def.node.add(name="init", op="AssignVariableOp", input=["weight", "initial"])
+    init.attr["dtype"].type = 1
+    read = meta.graph_def.node.add(name="read", op="ReadVariableOp", input=["weight"])
+    read.attr["dtype"].type = 1
+    out = next(n for n in meta.graph_def.node if n.name == "gpu/out")
+    out.op = "Mul"
+    out.input.append("read")
+    definition = variable_pb2.VariableDef(variable_name="weight:0", initializer_name="init",
+                                         initial_value_name="initial:0", snapshot_name="read:0", is_resource=True)
+    meta.collection_def["variables"].bytes_list.value.append(definition.SerializeToString())
+    meta.collection_def["serving_init_op"].node_list.value.append("init")

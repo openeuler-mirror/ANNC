@@ -4,7 +4,7 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-02
-updated: 2026-12-07
+updated: 2026-12-10
 tags: [docs, index]
 related:
   - architecture.md

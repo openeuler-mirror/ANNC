@@ -12,9 +12,9 @@ import unittest
 from tensorflow.core.protobuf import saved_model_pb2
 
 try:
-    from tests.helpers import add_identity_outputs, write_merge_pair
+    from tests.helpers import add_identity_outputs, merge_partition_spec, run_python, write_merge_pair
 except ImportError:
-    from helpers import add_identity_outputs, write_merge_pair
+    from helpers import add_identity_outputs, merge_partition_spec, run_python, write_merge_pair
 
 
 class MergeCliTests(unittest.TestCase):
@@ -33,9 +33,7 @@ class MergeCliTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-m", "annc_partition", self.primary, "--merge", "--merge-model", self.secondary, "--merge-config", str(self.contract), "--merge-output", str(output), "-o", str(self.root / "partitioned"), *args], capture_output=True, text=True, timeout=120, env=self.env)
 
     def run_script(self, script, *args):
-        result = subprocess.run([sys.executable, "-c", script, *map(str, args)], capture_output=True, text=True, timeout=120, env=self.env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout
+        return run_python(self, script, *args)
 
     def preview(self):
         output = self.root / "preview"
@@ -48,7 +46,7 @@ class MergeCliTests(unittest.TestCase):
 
     def test_full_merge_partition_and_source_immutability(self):
         before = [Path(p).read_bytes() for p in (self.primary, self.secondary)]
-        spec = {"schema_version": 5, "model": {}, "partition": {"targets": [{"id": "cpu", "units": []}, {"id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}], "host": "cpu", "unassigned": "cpu"}}
+        spec = merge_partition_spec("gpu")
         config = self.root / "partition.json"
         config.write_text(json.dumps(spec))
         merged = self.root / "merged"

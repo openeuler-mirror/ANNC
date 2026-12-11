@@ -4,7 +4,7 @@ type: architecture
 status: active
 owner: "@li-yancheng"
 created: 2026-10-16
-updated: 2026-12-09
+updated: 2026-12-10
 tags: [architecture]
 related:
   - README.md
@@ -112,6 +112,9 @@ scope 入口由 `hardware`、`affinity`、`analysis`、`placement` 和 `specific
 边界类型解析、切分及通信独立校验均使用公共管线，合并不绕过这些约束。
 切分失败时已经完成的合并产物和配置绑定保留；静态证据不宣称运行等价或可部署。
 字段参考、资源策略及扩展信息需求见 [合并模块](modules/merge.md)。
+`calls` 契约将每个调用展开为独立 secondary 计算副本，复用接口绑定和最终独立校验。
+参数共享来自明确声明，临时资源按调用隔离；未知外部行为不自动推断。
+名称改写及运行限制见 [多调用直接连接](modules/merge.md#多调用直接连接)。
 
 ## 5. 独立切分校验
 

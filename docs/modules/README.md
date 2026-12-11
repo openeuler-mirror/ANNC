@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-07
+updated: 2026-12-10
 tags: [module, index]
 related:
   - ../README.md
@@ -22,7 +22,7 @@ related:
 | `main.py`、`cli/` | [cli.md](cli.md) | 命令行解析、阶段编排、退出码与输出契约 |
 | `common/` | [common.md](common.md) | 领域错误、日志通道、包内默认配置 |
 | `reader/` | [reader.md](reader.md) | SavedModel 静态读取、GraphView、接口解析、inspect |
-| `merge/` | [merge.md](merge.md) | 可选的双模型静态合并、显式映射与资源审计 |
+| `merge/` | [merge.md](merge.md) | 单调用内联、多副本展开、显式映射与资源审计 |
 | `spec/` | [spec.md](spec.md) | PartitionSpec v5 契约、严格加载、规范化与哈希、自定义算子契约 |
 | `spec/v6/` | [spec-v6.md](spec-v6.md) | 隔离的 PartitionSpec v6 数据契约（尚未接入运行时） |
 | `hardware.py` | [hardware.md](hardware.md) | Hardware v1 rich 机器、设备与通信事实 |

@@ -1,4 +1,4 @@
-"""Explicit, static composition of two manually partitioned SavedModels."""
+"""Explicit model composition with optional isolated state recovery."""
 
 from annc_partition.merge.contract import MergeError
 from annc_partition.merge.merge import merge_models
