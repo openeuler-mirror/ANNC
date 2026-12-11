@@ -55,11 +55,11 @@ class Cli(argparse.ArgumentParser):
             metavar="ID",
             choices=sorted(BUILTIN_HEURISTICS),
             help=f"built-in heuristic id: {sorted(BUILTIN_HEURISTICS)} "
-            "(scope uses simulated hardware)",
+            "(scope uses rich CPU/GPU Hardware)",
         )
         self.add_argument("--fetch", action="append", metavar="[NAME=]NODE[:PORT]",
                           help="public output for a signature-less model; repeat for multiple outputs")
-        self.add_argument("--hardware", metavar="PATH", help="simulated devices/links/host JSON; default is simulated CPU-only")
+        self.add_argument("--hardware", metavar="PATH", help="rich v1 Hardware JSON with CPU/GPU devices, host and directed links; default is CPU-only diagnostic")
         self.add_argument("--op-affinity", metavar="PATH", help="optional small cpu/gpu op-type policy JSON")
         self.add_argument("--merge", action="store_true", help="merge two SavedModels using a named-field boundary contract before partitioning")
         self.add_argument("--merge-model", metavar="SAVED_MODEL", help="secondary SavedModel protobuf (requires --merge)")
@@ -125,7 +125,7 @@ class Cli(argparse.ArgumentParser):
         return self._options["heuristic"]
 
     def get_hardware(self) -> str | None:
-        """Injected simulated hardware path, if given."""
+        """Rich Hardware v1 path for Scope, if given."""
         return self._options["hardware"]
 
     def get_sketch_options(self) -> dict[str, int | float | str]:

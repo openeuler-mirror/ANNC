@@ -590,7 +590,7 @@ def _spec_for(
 
 
 class ScopeHeuristic:
-    """Generate an automatic simulated scope plan, or select an explicit scope."""
+    """Generate an automatic scope plan, or select an explicit scope."""
 
     id = "scope"
 
@@ -601,7 +601,8 @@ class ScopeHeuristic:
 
     def propose(self, model: SavedModelFile) -> PartitionSpec:
         if self.scope is None:
-            from annc_partition.partition.scope import Hardware, OpAffinity, generate_scope_spec
+            from annc_partition.hardware import Hardware
+            from annc_partition.partition.scope import OpAffinity, generate_scope_spec
 
             hardware = self.hardware
             if hardware is None:

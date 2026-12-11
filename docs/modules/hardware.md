@@ -17,7 +17,7 @@ related:
 
 ## 1. 职责与边界
 
-`annc_partition.hardware.Hardware` 是配套 PartitionSpec v6 的 rich 硬件事实类型。当前阶段只增加解析与数据结构，v5 运行路径不读取 Hardware。输入使用 `config/hardware/hardware-spec.json` 的 rich v1：`schema_version: 1`、`cpu`、`xpu`、`communication`，可选 `host_device_id`。加载只读取显式事实，不探测部署设备，也不表示资源已经激活。
+`annc_partition.hardware.Hardware` 是配套 PartitionSpec v6 的 rich 硬件事实类型。Scope 已直接读取这个公共类型的设备、入口和有向直连事实，当前仍输出 v5 PartitionSpec。输入使用 `config/hardware/hardware-spec.json` 的 rich v1：`schema_version: 1`、`cpu`、`xpu`、`communication`，可选 `host_device_id`。加载只读取显式事实，不探测部署设备，也不表示资源已经激活。
 
 调用方可以建立设备索引和路由图，但不能重新定义设备类型、资源来源或 unknown 语义。
 
@@ -45,7 +45,7 @@ related:
 
 `communication.links[].endpoint_device_ids` 按顺序给出两个不同的已知设备。`directed: true` 只允许第一个端点到第二个端点；缺省或 `false` 表示双向。链路 ID 与路径不可重复。`route(a,b)` 沿显式方向确定性 BFS，同设备返回自身路径，未知或不可达返回 `None`。
 
-原 [`hardware-spec.json`](../../config/hardware/hardware-spec.json) 保持 rich v1 原始事实：`cpu0`、`npu0` 属于 `node0`，`npu1` 属于 `node1`。CPU/GPU 双机回归使用同格式 rich v1 配置。
+原 [`hardware-spec.json`](../../config/hardware/hardware-spec.json) 保持 rich v1 原始事实：`cpu0`、`npu0` 属于 `node0`，`npu1` 属于 `node1`。CPU/GPU 双机回归使用同格式的 [`cpu-entry-two-machine.json`](../../config/hardware/cpu-entry-two-machine.json)。
 
 ## 4. 内存事实与保守性
 

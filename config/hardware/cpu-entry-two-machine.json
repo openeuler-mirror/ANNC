@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "host_device_id": "cpu-a",
+  "cpu": {
+    "devices": [
+      {"id": "cpu-a", "physical_node_id": "machine-a"},
+      {"id": "cpu-b", "physical_node_id": "machine-b"}
+    ]
+  },
+  "xpu": {
+    "devices": [
+      {"id": "gpu-b", "physical_node_id": "machine-b", "kind": "gpu"}
+    ]
+  },
+  "communication": {
+    "physical_nodes": [{"id": "machine-a"}, {"id": "machine-b"}],
+    "links": [
+      {"id": "a-to-b", "endpoint_device_ids": ["cpu-a", "cpu-b"], "directed": true},
+      {"id": "b-to-a", "endpoint_device_ids": ["cpu-b", "cpu-a"], "directed": true},
+      {"id": "cpu-to-gpu", "endpoint_device_ids": ["cpu-b", "gpu-b"], "directed": true},
+      {"id": "gpu-to-cpu", "endpoint_device_ids": ["gpu-b", "cpu-b"], "directed": true},
+      {"id": "entry-to-gpu", "endpoint_device_ids": ["cpu-a", "gpu-b"], "directed": true},
+      {"id": "gpu-to-entry", "endpoint_device_ids": ["gpu-b", "cpu-a"], "directed": true}
+    ]
+  }
+}
