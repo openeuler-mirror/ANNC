@@ -5,8 +5,8 @@ import heapq
 from dataclasses import dataclass
 
 from annc_partition.common.errors import PartitionSpecError
+from annc_partition.hardware import Hardware
 from .analysis import ScopeAnalysis
-from .hardware import Hardware
 
 
 class _Groups:
@@ -63,8 +63,10 @@ class PlacementPlan:
 
 
 def place_scopes(analysis: ScopeAnalysis, hardware: Hardware) -> PlacementPlan:
+    if any(device.type not in {"cpu", "gpu"} for device in hardware.devices):
+        raise PartitionSpecError("unsupported_topology: Scope supports only CPU and GPU devices")
     if not any(d.type == "gpu" for d in hardware.devices):
-        raise PartitionSpecError("cannot_split: CPU-only simulated hardware; at least two deployment units required")
+        raise PartitionSpecError("cannot_split: CPU-only hardware; at least two deployment units required")
     units = {u.key: u for u in analysis.units}
     for key, unit in sorted(units.items()):
         if unit.preference not in {"cpu", "gpu"}:

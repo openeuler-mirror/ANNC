@@ -1,14 +1,14 @@
 """Scope planner contracts: configuration, whole-scope inference and placement."""
 from dataclasses import replace
-import json
 from pathlib import Path
 import tempfile
 import unittest
 
 from annc_partition.common.errors import PartitionSpecError, PartitionValidationError
 from annc_partition.partition import GraphPartitioner, ScopeHeuristic
+from annc_partition.hardware import Hardware
 from annc_partition.partition.scope import (
-    Constraint, Device, Hardware, OpAffinity, ScopeAnalysis, SelectedUnit,
+    Constraint, OpAffinity, ScopeAnalysis, SelectedUnit,
     analyze_scopes, generate_scope_spec, place_scopes,
 )
 from annc_partition.reader import SavedModelReader
@@ -57,57 +57,7 @@ class ScopePlannerTests(unittest.TestCase):
     def model(self, nodes):
         return SavedModelReader().read(write_model(self.path, nodes))
 
-    def test_configuration(self):
-        hw = hardware()
-        payload = {
-            'schema_version': 1,
-            'cpu': {'value_source': 'measured', 'devices': [{'id': 'cpu0'}]},
-            'xpu': {'value_source': 'estimated', 'devices': [{'id': 'gpu0', 'kind': 'gpu'}]},
-            'communication': {
-                'value_source': 'estimated',
-                'links': [
-                    {'id': 'l1', 'endpoint_device_ids': ['gpu0', 'cpu0'], 'directed': False},
-                    {'id': 'l2', 'endpoint_device_ids': ['cpu0', 'gpu0'], 'directed': True},
-                ],
-            },
-        }
-        self.assertEqual(Hardware.from_payload(payload), hw)
-        self.assertEqual(Hardware.cpu_only().devices, (Device('cpu0', 'cpu'),))
-        self.assertTrue(hw.connected('gpu0', 'cpu0'))
-        self.assertTrue(hw.connected('cpu0', 'cpu0'))
-        for patch in (
-            {'schema_version': 2},
-            {'devices': [{'id': 'cpu0', 'type': 'cpu'}]},
-            {'cpu': {'value_source': 'measured', 'devices': []}},
-            {'cpu': {'value_source': 'measured', 'devices': [{'id': 'x'}, {'id': 'x'}]}},
-            {'xpu': {'value_source': 'estimated', 'devices': [{'id': 'x', 'kind': 'tpu'}]}},
-            {'xpu': {'value_source': 'estimated', 'devices': [{'id': 'cpu0', 'kind': 'gpu'}]}},
-            {'communication': {'value_source': 'estimated'}},
-            {'communication': {'value_source': 'estimated', 'links': 'bad'}},
-            {'communication': {'value_source': 'estimated', 'links': [
-                {'id': 'l', 'endpoint_device_ids': ['cpu0', 'cpu0'], 'directed': False}]}},
-            {'communication': {'value_source': 'estimated', 'links': [
-                {'id': 'l', 'endpoint_device_ids': ['cpu0', 'missing'], 'directed': False}]}},
-            {'communication': {'value_source': 'estimated', 'links': [
-                {'id': 'l', 'endpoint_device_ids': ['cpu0'], 'directed': False}]}},
-            {'communication': {'value_source': 'estimated', 'links': [
-                {'id': 'l', 'endpoint_device_ids': ['cpu0', 'gpu0'], 'directed': 'no'}]}},
-            {'communication': {'value_source': 'estimated', 'links': [
-                {'id': 'l', 'endpoint_device_ids': ['cpu0', 'gpu0']},
-                {'id': 'l', 'endpoint_device_ids': ['cpu0', 'gpu0']}]}},
-        ):
-            with self.subTest(patch=patch), self.assertRaises(PartitionSpecError):
-                Hardware.from_payload({**payload, **patch})
-        chain = Hardware.from_payload({
-            'schema_version': 1,
-            'cpu': {'value_source': 'measured', 'devices': [{'id': 'cpu0'}]},
-            'xpu': {'value_source': 'estimated', 'devices': [
-                {'id': 'gpu0', 'kind': 'gpu'}, {'id': 'gpu1', 'kind': 'gpu'}]},
-            'communication': {'value_source': 'estimated', 'links': [
-                {'id': 'l1', 'endpoint_device_ids': ['cpu0', 'gpu0'], 'directed': False},
-                {'id': 'l2', 'endpoint_device_ids': ['gpu0', 'gpu1'], 'directed': False}]},
-        })
-        self.assertFalse(chain.connected('cpu0', 'gpu1'))
+    def test_affinity_configuration(self):
         policy = OpAffinity.load()
         self.assertEqual((policy.preference('GatherV2'), policy.preference('MatMul'), policy.preference('Identity')),
                          ('cpu', 'gpu', None))
@@ -118,12 +68,6 @@ class ScopePlannerTests(unittest.TestCase):
         path = self.path / 'config.json'
         path.write_text('{"cpu": ["Identity", "Identity"], "gpu": []}')
         self.assertEqual(OpAffinity.load(path), OpAffinity(('Identity',), ()))
-        path.write_text(json.dumps(payload))
-        self.assertEqual(Hardware.load(path), hw)
-        for value in ('{', None):
-            path.write_text(value) if value else path.unlink()
-            with self.subTest(value=value), self.assertRaises(PartitionSpecError):
-                Hardware.load(path)
 
     def test_whole_scope_affinity_and_neutral_children(self):
         cases = [
@@ -235,6 +179,42 @@ class ScopePlannerTests(unittest.TestCase):
             with self.subTest(error=error), self.assertRaisesRegex(PartitionSpecError, error):
                 place_scopes(replace(analysis, **patch), hw)
 
+    def test_rich_hardware_uses_explicit_host_and_directed_links(self):
+        payload = hardware().to_json_dict()
+        payload['cpu']['devices'].append({'id': 'cpu9'})
+        payload['host_device_id'] = 'cpu9'
+        payload['communication']['links'] = [
+            {'id': 'outbound', 'endpoint_device_ids': ['cpu9', 'gpu0'], 'directed': True}]
+        rich = Hardware.from_payload(payload)
+        units = tuple(SelectedUnit('scope', name, (name + '/x',), preference)
+                      for name, preference in zip('abc', ('cpu', 'gpu', 'cpu')))
+        edges = tuple(GraphEdge(a + '/x', a + '/x', b + '/x', 0, False)
+                      for a, b in (('a', 'b'), ('b', 'c')))
+        analysis = ScopeAnalysis(units, (), edges,
+            (Constraint('host_required', ('scope:a',), 'public input'),))
+        plan = place_scopes(analysis, rich)
+        self.assertEqual([(part.device_id, part.members) for part in plan.partitions],
+                         [('cpu9', ('a/x',)), ('gpu0', ('b/x', 'c/x'))])
+        self.assertEqual(plan.host, 'part_000')
+
+    def test_scope_rejects_real_npu_kind(self):
+        model = self.model([node('input/x', 'GatherV2'), node('hidden/x', 'MatMul', 'input/x')])
+        for include_gpu in (False, True):
+            payload = hardware().to_json_dict()
+            payload['xpu']['devices'] = (
+                payload['xpu']['devices'] if include_gpu else []
+            ) + [{'id': 'npu0', 'kind': 'npu'}]
+            payload['communication']['links'] = []
+            rich = Hardware.from_payload(payload)
+            with self.subTest(include_gpu=include_gpu), self.assertRaisesRegex(
+                PartitionSpecError, 'Scope supports only CPU and GPU devices'
+            ):
+                ScopeHeuristic(hardware=rich).propose(model)
+            with self.subTest(entry='placement', include_gpu=include_gpu), self.assertRaisesRegex(
+                PartitionSpecError, 'Scope supports only CPU and GPU devices'
+            ):
+                place_scopes(ScopeAnalysis((), (), (), ()), rich)
+
     def test_public_spec_roundtrip_and_compact_result(self):
         model = self.model([node('input/x', 'GatherV2'), node('hidden/x', 'MatMul', 'input/x'),
                             node('result/x', 'GatherV2', 'hidden/x')])
@@ -249,7 +229,7 @@ class ScopePlannerTests(unittest.TestCase):
         metadata = dict(spec.origin)['planning']
         self.assertEqual(set(metadata), {'hardware_source', 'target_devices', 'deployable', 'kernel_support', 'communication'})
         self.assertEqual((metadata['hardware_source'], metadata['deployable'], metadata['kernel_support']),
-                         ('simulated', False, 'unknown'))
+                         ('framework_hardware', False, 'unknown'))
         self.assertEqual(metadata['communication'], 'annc_remote_call')
         self.assertEqual({n: metadata['target_devices'][s.id]['type'] for s in plan.candidate.sides for n in s.nodes},
                          {'input/x': 'cpu', 'hidden/x': 'gpu', 'result/x': 'cpu'})

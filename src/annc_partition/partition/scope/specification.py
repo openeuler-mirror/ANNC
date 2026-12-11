@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from annc_partition.common.config import default_init_collections
 from annc_partition.common.errors import PartitionSpecError
+from annc_partition.hardware import Hardware
 from annc_partition.spec import PartitionSpec, PartitionUnitSpec, TargetSpec
 from .affinity import OpAffinity
 from .analysis import analyze_scopes
-from .hardware import Hardware
 from .placement import PlannedPartition, place_scopes
 
 
@@ -25,9 +25,11 @@ def _deployment_partitions(placement, host_device: str) -> tuple[PlannedPartitio
 
 
 def generate_scope_spec(model, hardware: Hardware, policy: OpAffinity | None = None) -> PartitionSpec:
+    if any(device.type not in {"cpu", "gpu"} for device in hardware.devices):
+        raise PartitionSpecError("unsupported_topology: Scope supports only CPU and GPU devices")
     # CPU-only is an explicit supported diagnostic, including unanchored graphs.
     if not any(device.type == "gpu" for device in hardware.devices):
-        raise PartitionSpecError("cannot_split: CPU-only simulated hardware; at least two deployment units required")
+        raise PartitionSpecError("cannot_split: CPU-only hardware; at least two deployment units required")
     policy = policy or OpAffinity.load()
     analysis = analyze_scopes(model, policy)
     placement = place_scopes(analysis, hardware)
@@ -37,7 +39,7 @@ def generate_scope_spec(model, hardware: Hardware, policy: OpAffinity | None = N
         (PartitionUnitSpec(units[key].kind, units[key].id) for key in p.source_unit_ids),
         key=lambda unit: unit.key()))) for p in partitions)
     device_types = {device.id: device.type for device in hardware.devices}
-    metadata = {"hardware_source": "simulated",
+    metadata = {"hardware_source": "framework_hardware",
                 "target_devices": {p.id: {"id": p.device_id, "type": device_types[p.device_id]}
                                    for p in partitions},
                 "deployable": False, "kernel_support": "unknown", "communication": "annc_remote_call"}

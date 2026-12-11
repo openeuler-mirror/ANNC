@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from annc_partition.common.errors import PartitionSpecError
-from .hardware import read_json
+from annc_partition.hardware import read_json
 
 
 @dataclass(frozen=True)

@@ -194,7 +194,7 @@ class ScopeCliTests(unittest.TestCase):
             {'name': 'features/lookup', 'op': 'GatherV2', 'inputs': ['input'],
              'attrs': {'Tparams': 1, 'Tindices': 3}},
             {'name': 'layers/project', 'op': 'MatMul', 'inputs': ['features/lookup'], 'attrs': {'T': 1}}])
-        self.hw = Path(__file__).resolve().parents[1] / 'config/hardware/hardware-spec.json'
+        self.hw = Path(__file__).resolve().parents[1] / 'config/hardware/cpu-entry-two-machine.json'
 
     def cli(self, *args, seed='1'):
         return subprocess.run([sys.executable, '-m', 'annc_partition', self.model, *map(str, args)],
