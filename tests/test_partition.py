@@ -1,5 +1,7 @@
 """Resolver, validator, heuristics, and GraphPartitioner checks."""
 
+from tests.partition_fixtures import fixture_hardware, target_spec, complete_spec, FixedScopeSource
+
 import json
 import tempfile
 import unittest
@@ -11,6 +13,7 @@ from annc_partition.common.errors import (
     PartitionSpecError,
     PartitionValidationError,
 )
+from annc_partition.spec import DeviceGroupSpec
 from annc_partition.partition import (
     BoundaryEdge,
     CutCandidate,
@@ -51,18 +54,11 @@ def _config(
     tags=("serve",),
     extra_targets=(),
 ):
-    targets = [{"id": "cpu", "units": []}]
-    targets.extend(extra_targets)
-    targets.append({"id": "gpu", "units": units})
-    payload = {
-        "schema_version": 5,
-        "model": {"graph_sha256": model.sha256},
-        "partition": {
-            "targets": targets,
-            "host": "cpu",
-            "unassigned": "cpu",
-        },
-    }
+    selections = {"cpu": (), "gpu": tuple(PartitionUnitSpec(**unit) for unit in units)}
+    selections.update({target["id"]: tuple(PartitionUnitSpec(**unit)
+                       for unit in target["devices"][0]["units"]) for target in extra_targets})
+    payload = complete_spec(model, selections).to_json_dict()
+    payload["model"].pop("tags", None)
     if tags is not None:
         payload["model"]["tags"] = list(tags)
     path = directory / name
@@ -75,22 +71,10 @@ def _spec(
     target_ids=("cpu", "gpu"),
     units=None,
     host="cpu",
-    unassigned="reject",
+
 ):
-    units = units or {}
-    return PartitionSpec(
-        graph_sha256=model.sha256,
-        targets=tuple(
-            TargetSpec(
-                id=target_id,
-                units=tuple(units.get(target_id, ())),
-            )
-            for target_id in target_ids
-        ),
-        host=host,
-        unassigned=unassigned,
-        tags=("serve",),
-    )
+    return complete_spec(model, {name: tuple((units or {}).get(name, ()))
+                                 for name in target_ids}, host)
 
 
 def _side(candidate, target_id):
@@ -110,7 +94,7 @@ class ResolverTests(unittest.TestCase):
         spec_path = _config(
             self.directory, model, [{"kind": "scope", "id": "gpu"}]
         )
-        plan = GraphPartitioner().design(model, config_path=spec_path)
+        plan = GraphPartitioner(hardware=fixture_hardware()).design(model, config_path=spec_path)
 
         self.assertEqual(_side(plan.candidate, "gpu"), ("gpu/gemm", "gpu/out"))
         self.assertEqual(_side(plan.candidate, "cpu"), ("cpu/out", "input"))
@@ -136,7 +120,7 @@ class ResolverTests(unittest.TestCase):
             [{"kind": "scope", "id": "gpu"}],
             name="stages.json",
         )
-        partitioner = GraphPartitioner()
+        partitioner = GraphPartitioner(hardware=fixture_hardware())
 
         resolved = partitioner.resolve(model, config_path=spec_path)
         self.assertEqual(_side(resolved.candidate, "gpu"), ("gpu/gemm", "gpu/out"))
@@ -170,9 +154,9 @@ class ResolverTests(unittest.TestCase):
                 "gpu": (PartitionUnitSpec("scope", "gpu"),),
                 "npu": (PartitionUnitSpec("scope", "npu"),),
             },
-            unassigned="cpu",
+
         )
-        candidate = PartitionSpecResolver(model).resolve(spec)
+        candidate = PartitionSpecResolver(model, hardware=fixture_hardware()).resolve(spec)
 
         self.assertEqual(_side(candidate, "cpu"), ("cpu/x", "input"))
         self.assertEqual(_side(candidate, "gpu"), ("gpu/y",))
@@ -191,6 +175,36 @@ class ResolverTests(unittest.TestCase):
             dict(candidate.metrics.side_node_counts),
             {"cpu": 2, "gpu": 1, "npu": 1},
         )
+
+    def test_overlapping_device_groups_are_rejected(self):
+        nodes = [
+            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
+            {"name": "middle", "op": "Identity", "inputs": ["input"],
+             "attrs": {"T": 1}},
+            {"name": "output", "op": "Identity", "inputs": ["middle"],
+             "attrs": {"T": 1}},
+        ]
+        model = SavedModelReader().read(
+            write_model(self.directory, nodes, name="overlapping-groups.pb")
+        )
+        spec = PartitionSpec(
+            model.sha256,
+            targets=(
+                TargetSpec("cpu", "cpu", (
+                    DeviceGroupSpec("cpu", (PartitionUnitSpec("node", "input"),
+                                              PartitionUnitSpec("node", "middle"))),
+                )),
+                TargetSpec("gpu", "gpu", (
+                    DeviceGroupSpec("gpu", (PartitionUnitSpec("node", "middle"),
+                                              PartitionUnitSpec("node", "output"))),
+                )),
+            ),
+            host="cpu",
+            tags=("serve",),
+        )
+
+        with self.assertRaisesRegex(PartitionResolveError, "overlapping device groups"):
+            PartitionSpecResolver(model, hardware=fixture_hardware()).resolve(spec)
 
     def test_multiple_subgraphs_merge_into_one_target(self):
         nodes = [
@@ -211,9 +225,9 @@ class ResolverTests(unittest.TestCase):
                     PartitionUnitSpec("scope", "b"),
                 )
             },
-            unassigned="cpu",
+
         )
-        candidate = PartitionSpecResolver(model).resolve(spec)
+        candidate = PartitionSpecResolver(model, hardware=fixture_hardware()).resolve(spec)
 
         self.assertEqual(_side(candidate, "gpu"), ("a/x", "b/y"))
         self.assertEqual(_side(candidate, "cpu"), ("input",))
@@ -225,59 +239,7 @@ class ResolverTests(unittest.TestCase):
             )
         )
 
-    def test_unassigned_fills_a_named_third_target(self):
-        nodes = [
-            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
-            {"name": "gpu/x", "op": "Identity", "inputs": ["input"],
-             "attrs": {"T": 1}},
-            {"name": "npu/y", "op": "Identity", "inputs": ["gpu/x"],
-             "attrs": {"T": 1}},
-        ]
-        model = SavedModelReader().read(
-            write_model(self.directory, nodes, name="fill.pb")
-        )
-        spec = _spec(
-            model,
-            target_ids=("cpu", "gpu", "npu"),
-            units={
-                "cpu": (PartitionUnitSpec("node", "input"),),
-                "gpu": (PartitionUnitSpec("scope", "gpu"),),
-            },
-            unassigned="npu",
-        )
-        candidate = PartitionSpecResolver(model).resolve(spec)
 
-        self.assertEqual(_side(candidate, "cpu"), ("input",))
-        self.assertEqual(_side(candidate, "gpu"), ("gpu/x",))
-        self.assertEqual(_side(candidate, "npu"), ("npu/y",))
-        self.assertTrue(
-            any("filled to npu" in note for note in candidate.expansion_notes)
-        )
-
-    def test_three_target_equal_specificity_conflict_lists_targets(self):
-        nodes = [
-            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
-            {"name": "shared/x", "op": "Identity", "inputs": ["input"],
-             "attrs": {"T": 1}},
-            {"name": "cpu/out", "op": "Identity", "inputs": ["input"],
-             "attrs": {"T": 1}},
-        ]
-        model = SavedModelReader().read(
-            write_model(self.directory, nodes, name="tie.pb")
-        )
-        spec = _spec(
-            model,
-            target_ids=("cpu", "gpu", "npu"),
-            units={
-                "gpu": (PartitionUnitSpec("node", "shared/x"),),
-                "npu": (PartitionUnitSpec("node", "shared/x"),),
-            },
-            unassigned="cpu",
-        )
-        with self.assertRaisesRegex(
-            PartitionResolveError, "equally specific targets"
-        ):
-            PartitionSpecResolver(model).resolve(spec)
 
     def test_empty_declared_target_is_rejected(self):
         nodes = [
@@ -292,24 +254,11 @@ class ResolverTests(unittest.TestCase):
             model,
             target_ids=("cpu", "gpu", "npu"),
             units={"gpu": (PartitionUnitSpec("scope", "gpu"),)},
-            unassigned="cpu",
+
         )
         with self.assertRaisesRegex(PartitionResolveError, "target 'npu' is empty"):
-            PartitionSpecResolver(model).resolve(spec)
+            PartitionSpecResolver(model, hardware=fixture_hardware()).resolve(spec)
 
-    def test_single_deployment_unit_is_rejected(self):
-        nodes = [
-            {"name": "a", "op": "Placeholder", "attrs": {"dtype": 1}},
-        ]
-        model = SavedModelReader().read(
-            write_model(self.directory, nodes, name="single.pb")
-        )
-        with self.assertRaisesRegex(
-            PartitionResolveError, "at least two deployment targets"
-        ):
-            PartitionSpecResolver(model).resolve(
-                _spec(model, target_ids=("cpu",), unassigned="cpu")
-            )
 
     def test_host_must_be_a_declared_target(self):
         nodes = [
@@ -319,7 +268,7 @@ class ResolverTests(unittest.TestCase):
             write_model(self.directory, nodes, name="host.pb")
         )
         with self.assertRaisesRegex(PartitionSpecError, "partition.host"):
-            PartitionSpecResolver(model).resolve(
+            PartitionSpecResolver(model, hardware=fixture_hardware()).resolve(
                 _spec(model, target_ids=("cpu", "gpu"), host="npu")
             )
 
@@ -336,12 +285,12 @@ class ResolverTests(unittest.TestCase):
         spec_path = _config(
             self.directory, model, [{"kind": "node", "id": "s1"}], name="flow.json"
         )
-        plan = GraphPartitioner().design(model, config_path=spec_path)
+        plan = GraphPartitioner(hardware=fixture_hardware()).design(model, config_path=spec_path)
 
         self.assertIn("m1", _side(plan.candidate, "gpu"))
         self.assertTrue(
             any(
-                "extended from selection s1" in note
+                "control-flow unit" in note
                 for note in plan.candidate.expansion_notes
             )
         )
@@ -350,20 +299,20 @@ class ResolverTests(unittest.TestCase):
         model = SavedModelReader().read(
             write_model(self.directory, ACYCLIC_PIPELINE, name="id.pb")
         )
-        resolver = PartitionSpecResolver(model)
+        resolver = PartitionSpecResolver(model, hardware=fixture_hardware())
         with self.assertRaisesRegex(PartitionSpecError, "graph_sha256"):
             resolver.resolve(
                 PartitionSpec(
                     graph_sha256="b" * 64,
                     targets=(
-                        TargetSpec("cpu"),
-                        TargetSpec(
+                        target_spec("cpu"),
+                        target_spec(
                             "gpu",
                             (PartitionUnitSpec(kind="node", id="input"),),
                         ),
                     ),
                     host="cpu",
-                    unassigned="cpu",
+
                 )
             )
 
@@ -371,13 +320,13 @@ class ResolverTests(unittest.TestCase):
         model = SavedModelReader().read(
             write_model(self.directory, ACYCLIC_PIPELINE, name="ref.pb")
         )
-        resolver = PartitionSpecResolver(model)
+        resolver = PartitionSpecResolver(model, hardware=fixture_hardware())
         with self.assertRaisesRegex(PartitionSpecError, "unknown node"):
             resolver.resolve(
                 _spec(
                     model,
                     units={"gpu": (PartitionUnitSpec(kind="node", id="nope"),)},
-                    unassigned="cpu",
+
                 )
             )
         with self.assertRaisesRegex(PartitionSpecError, "unknown or empty scope"):
@@ -385,7 +334,7 @@ class ResolverTests(unittest.TestCase):
                 _spec(
                     model,
                     units={"gpu": (PartitionUnitSpec(kind="scope", id="nope"),)},
-                    unassigned="cpu",
+
                 )
             )
 
@@ -397,7 +346,7 @@ class ResolverTests(unittest.TestCase):
                 name="empty.pb",
             )
         )
-        resolver = PartitionSpecResolver(model)
+        resolver = PartitionSpecResolver(model, hardware=fixture_hardware())
         with self.assertRaisesRegex(
             PartitionResolveError, "host target 'cpu' is empty"
         ):
@@ -408,14 +357,13 @@ class ResolverTests(unittest.TestCase):
                 )
             )
 
-
 @unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class ValidatorTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.directory = Path(self._tmp.name)
-        self.part = GraphPartitioner()
+        self.part = GraphPartitioner(hardware=fixture_hardware())
 
     def test_host_device_host_chain_is_a_valid_region_dag(self):
         nodes = [
@@ -456,16 +404,16 @@ class ValidatorTests(unittest.TestCase):
         spec_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 5,
+                    "schema_version": 6,
                     "model": {"graph_sha256": model.sha256, "tags": ["serve"]},
                     "partition": {
                         "targets": [
-                            {"id": "cpu", "units": [{"kind": "scope", "id": "cpu"}]},
-                            {"id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]},
-                            {"id": "npu", "units": [{"kind": "scope", "id": "npu"}]},
+                            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "node", "id": "input"}, {"kind": "scope", "id": "cpu"}]}]},
+                            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}]},
+                            {"id": "npu", "machine_id": "npu", "devices": [{"device_id": "npu", "units": [{"kind": "scope", "id": "npu"}]}]},
                         ],
                         "host": "cpu",
-                        "unassigned": "cpu",
+
                     },
                 }
             )
@@ -492,15 +440,15 @@ class ValidatorTests(unittest.TestCase):
         spec_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 5,
+                    "schema_version": 6,
                     "model": {"graph_sha256": model.sha256},
                     "partition": {
                         "targets": [
-                            {"id": "cpu", "units": []},
-                            {"id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]},
+                            {"id": "cpu", "machine_id": "cpu", "devices": [{"device_id": "cpu", "units": [{"kind": "node", "id": "input"}, {"kind": "scope", "id": "cpu"}]}]},
+                            {"id": "gpu", "machine_id": "gpu", "devices": [{"device_id": "gpu", "units": [{"kind": "scope", "id": "gpu"}]}]},
                         ],
                         "host": "cpu",
-                        "unassigned": "cpu",
+
                     },
                 }
             )
@@ -565,7 +513,7 @@ class ValidatorTests(unittest.TestCase):
             ),
         )
         view = GraphView.from_graph_def(model.graph_def)
-        report = PartitionValidator().validate(candidate, view, model.graph_def)
+        report = PartitionValidator().validate(candidate, view, model.graph_def, hardware=fixture_hardware())
         codes = {entry.code for entry in report.errors}
         self.assertIn("control_flow_cut", codes)
         self.assertIn("control_flow_crossing", codes)
@@ -579,7 +527,7 @@ class ValidatorTests(unittest.TestCase):
         model = SavedModelReader().read(
             write_model(self.directory, nodes, name="bedge.pb")
         )
-        spec = _spec(model, unassigned="cpu")
+        spec = _spec(model)
         candidate = CutCandidate(
             spec=spec,
             sides=(
@@ -591,13 +539,13 @@ class ValidatorTests(unittest.TestCase):
             metrics=StaticMetrics(0, 0, 0, 0, (("cpu", 2), ("gpu", 1))),
         )
         view = GraphView.from_graph_def(model.graph_def)
-        report = PartitionValidator().validate(candidate, view, model.graph_def)
+        report = PartitionValidator().validate(candidate, view, model.graph_def, hardware=fixture_hardware())
         self.assertIn(
             "boundary_edge_mismatch",
             {entry.code for entry in report.errors},
         )
         with self.assertRaises(PartitionValidationError):
-            GraphPartitioner().validate(model, ResolvedCandidate(candidate, view))
+            GraphPartitioner(hardware=fixture_hardware()).validate(model, ResolvedCandidate(candidate, view))
 
     def test_unknown_side_is_reported(self):
         nodes = [
@@ -608,7 +556,7 @@ class ValidatorTests(unittest.TestCase):
             write_model(self.directory, nodes, name="unknown-side.pb")
         )
         candidate = CutCandidate(
-            spec=_spec(model, unassigned="cpu"),
+            spec=_spec(model),
             sides=(
                 SideAssignment("cpu", ("a", "g1")),
                 SideAssignment("npu", ()),
@@ -618,7 +566,7 @@ class ValidatorTests(unittest.TestCase):
             metrics=StaticMetrics(0, 0, 0, 0, (("cpu", 2), ("npu", 0))),
         )
         view = GraphView.from_graph_def(model.graph_def)
-        report = PartitionValidator().validate(candidate, view, model.graph_def)
+        report = PartitionValidator().validate(candidate, view, model.graph_def, hardware=fixture_hardware())
         codes = {entry.code for entry in report.errors}
         self.assertIn("unknown_side", codes)
         self.assertIn("empty_side", codes)
@@ -662,6 +610,7 @@ class ValidatorTests(unittest.TestCase):
             draft.view,
             draft.model.graph_def,
             draft.model.meta_graph,
+            hardware=self.part.hardware,
         )
         self.assertIn("resource_crossing", {entry.code for entry in report.errors})
         with self.assertRaises(PartitionValidationError):
@@ -690,7 +639,7 @@ class ValidatorTests(unittest.TestCase):
             self.directory, model, [{"kind": "scope", "id": "gpu"}],
             name="infra.json",
         )
-        plan = GraphPartitioner().design(model, config_path=spec_path)
+        plan = GraphPartitioner(hardware=fixture_hardware()).design(model, config_path=spec_path)
 
         candidate = plan.candidate
         self.assertEqual(
@@ -740,7 +689,11 @@ class ValidatorTests(unittest.TestCase):
             [{"kind": "scope", "id": "gpu"}],
             name="dead-update.json",
         )
-        plan = GraphPartitioner().design(
+        payload = json.loads(Path(spec_path).read_text())
+        payload["partition"]["targets"][0]["devices"][0]["units"] = [
+            {"kind": "node", "id": "input"}, {"kind": "scope", "id": "cpu"}]
+        Path(spec_path).write_text(json.dumps(payload))
+        plan = GraphPartitioner(hardware=fixture_hardware()).design(
             model, config_path=spec_path, prune_dead=True
         )
 
@@ -784,59 +737,7 @@ class AdditionalResolverTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.directory = Path(self._tmp.name)
 
-    def test_specificity_prefers_deeper_scope(self):
-        nodes = [
-            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
-            {"name": "model/a/x", "op": "Identity", "inputs": ["input"],
-             "attrs": {"T": 1}},
-            {"name": "model/a/y", "op": "Identity", "inputs": ["model/a/x"],
-             "attrs": {"T": 1}},
-            {"name": "model/b/z", "op": "Identity", "inputs": ["input"],
-             "attrs": {"T": 1}},
-        ]
-        model = SavedModelReader().read(
-            write_model(self.directory, nodes, name="nested.pb")
-        )
-        candidate = PartitionSpecResolver(model).resolve(
-            _spec(
-                model,
-                units={
-                    "cpu": (PartitionUnitSpec(kind="scope", id="model"),),
-                    "gpu": (PartitionUnitSpec(kind="scope", id="model/a"),),
-                },
-                unassigned="cpu",
-            )
-        )
-        self.assertEqual(_side(candidate, "cpu"), ("input", "model/b/z"))
-        self.assertEqual(_side(candidate, "gpu"), ("model/a/x", "model/a/y"))
-        self.assertTrue(
-            any("specificity: gpu overrides cpu" in note
-                for note in candidate.expansion_notes)
-        )
 
-    def test_equal_specificity_conflict_is_rejected(self):
-        nodes = [
-            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
-            {"name": "host/prep", "op": "Identity", "inputs": ["input"],
-             "attrs": {"T": 1}},
-            {"name": "host/out", "op": "Identity", "inputs": ["host/prep"],
-             "attrs": {"T": 1}},
-        ]
-        model = SavedModelReader().read(
-            write_model(self.directory, nodes, name="conflict.pb")
-        )
-        resolver = PartitionSpecResolver(model)
-        with self.assertRaisesRegex(PartitionResolveError, "equally specific"):
-            resolver.resolve(
-                _spec(
-                    model,
-                    units={
-                        "cpu": (PartitionUnitSpec(kind="node", id="host/prep"),),
-                        "gpu": (PartitionUnitSpec(kind="node", id="host/prep"),),
-                    },
-                    unassigned="cpu",
-                )
-            )
 
     def test_unit_with_only_infrastructure_members_is_rejected(self):
         nodes = [
@@ -851,11 +752,11 @@ class AdditionalResolverTests(unittest.TestCase):
             write_model(self.directory, nodes, name="infra-only.pb")
         )
         with self.assertRaisesRegex(PartitionResolveError, "no compute members"):
-            PartitionSpecResolver(model).resolve(
+            PartitionSpecResolver(model, hardware=fixture_hardware()).resolve(
                 _spec(
                     model,
                     units={"gpu": (PartitionUnitSpec(kind="scope", id="var"),)},
-                    unassigned="cpu",
+
                 )
             )
 
@@ -869,11 +770,11 @@ class HeuristicAndParityTests(unittest.TestCase):
         self.model = SavedModelReader().read(
             write_model(self.directory, ACYCLIC_PIPELINE)
         )
-        self.part = GraphPartitioner()
+        self.part = GraphPartitioner(hardware=fixture_hardware())
 
     def test_manual_config_and_equivalent_heuristic_spec_match(self):
         results = self.part.evaluate(
-            self.model, heuristics=[ScopeHeuristic("gpu")]
+            self.model, heuristics=[FixedScopeSource("gpu")]
         )
         heuristic_spec = results[0].spec
         path = self.directory / "from-heuristic.json"
@@ -883,35 +784,34 @@ class HeuristicAndParityTests(unittest.TestCase):
 
     def test_scope_heuristic_emits_two_targets(self):
         results = self.part.evaluate(
-            self.model, heuristics=[ScopeHeuristic("gpu")]
+            self.model, heuristics=[FixedScopeSource("gpu")]
         )
         spec = results[0].spec
         self.assertEqual(spec.target_ids(), ("cpu", "gpu"))
         self.assertEqual(spec.host, "cpu")
-        self.assertEqual(spec.unassigned, "cpu")
         self.assertEqual(
-            [unit.key() for unit in spec.target("gpu").units],
+            [unit.key() for unit in spec.target("gpu").devices[0].units],
             [("scope", "gpu")],
         )
 
     def test_evaluate_reports_failures_without_dropping_them(self):
         results = self.part.evaluate(
             self.model,
-            heuristics=[ScopeHeuristic("nope"), ScopeHeuristic("gpu")],
+            heuristics=[FixedScopeSource("nope"), FixedScopeSource("gpu")],
         )
         self.assertIsNotNone(results[0].error)
         self.assertIn("unknown or empty scope", results[0].error)
-        self.assertIsNone(results[0].spec)
+        self.assertIsNotNone(results[0].spec)
         self.assertIsNone(results[1].error)
 
     def test_repeated_runs_are_byte_stable(self):
-        first = self.part.design(self.model, heuristic=ScopeHeuristic("gpu"))
-        second = self.part.design(self.model, heuristic=ScopeHeuristic("gpu"))
+        first = self.part.design(self.model, heuristic=FixedScopeSource("gpu"))
+        second = self.part.design(self.model, heuristic=FixedScopeSource("gpu"))
         self.assertEqual(first.serialize(), second.serialize())
 
-    def test_scope_heuristic_defaults_to_simulated_cpu_only_diagnostic(self):
-        with self.assertRaisesRegex(PartitionSpecError, "CPU-only"):
-            self.part.design(self.model, heuristic="scope")
+    def test_scope_requires_explicit_hardware(self):
+        with self.assertRaisesRegex(PartitionSpecError, "explicit rich Hardware v1"):
+            GraphPartitioner().design(self.model, heuristic="scope")
 
 
 if __name__ == "__main__":

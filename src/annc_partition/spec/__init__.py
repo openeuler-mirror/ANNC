@@ -14,6 +14,7 @@ from annc_partition.spec.interface import (
 from annc_partition.spec.loader import load_partition_spec, spec_from_payload
 from annc_partition.spec.partition import (
     SCHEMA_VERSION,
+    DeviceGroupSpec,
     PartitionSpec,
     PartitionUnitSpec,
     TargetSpec,
@@ -27,6 +28,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "CustomOpCatalog",
     "CustomOpSpec",
+    "DeviceGroupSpec",
     "ExplicitInterfaceSpec",
     "ExplicitTensorSpec",
     "PartitionSpec",

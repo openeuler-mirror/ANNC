@@ -6,7 +6,7 @@ from pathlib import Path
 from annc_partition.common.errors import PartitionSpecError
 from annc_partition.hardware import Hardware
 
-from tests.hardware_fixtures import rich_hardware_payload
+from tests.partition_fixtures import rich_hardware_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 

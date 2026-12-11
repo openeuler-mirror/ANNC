@@ -8,7 +8,7 @@ from annc_partition.common.errors import PartitionResolveError, PartitionSpecErr
 from annc_partition.hardware import Hardware
 from annc_partition.partition.placement import resolve_device_placement
 from annc_partition.reader import GraphView, SavedModelReader
-from annc_partition.spec.v6 import DeviceGroupSpec, PartitionSpec, PartitionUnitSpec, TargetSpec
+from annc_partition.spec import DeviceGroupSpec, PartitionSpec, PartitionUnitSpec, TargetSpec
 from annc_partition.validate.placement import check_device_placement
 from tests.helpers import write_model
 

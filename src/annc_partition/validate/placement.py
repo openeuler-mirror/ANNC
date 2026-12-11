@@ -109,3 +109,28 @@ def _resolve_device_groups(spec, view, infrastructure, entry):
         else:
             node_targets[name], node_devices[name] = owners[0]
     return node_targets, node_devices
+
+
+def check_placement(candidate, view, infrastructure, hardware, entry):
+    """Compare candidate ownership with independently replayed placement."""
+    placement = check_device_placement(
+        candidate.spec, view, infrastructure, hardware, entry
+    )
+    if placement is None:
+        return None
+    claimed_targets = {
+        name: side.id for side in candidate.sides for name in side.nodes
+        if name in view.nodes
+    }
+    if placement["node_targets"] != claimed_targets:
+        entry("error", "node_target_mismatch", "partition.targets",
+              "candidate node-to-target assignments differ from device-group resolution")
+    if tuple(sorted(placement["target_machines"].items())) != tuple(candidate.target_machines):
+        entry("error", "target_machine_mismatch", "partition.targets",
+              "candidate target-to-machine assignments differ from the v6 spec")
+    if tuple(sorted(placement["node_devices"].items())) != tuple(candidate.node_devices):
+        entry("error", "node_device_mismatch", "partition.targets",
+              "candidate node-to-device assignments differ from device-group resolution")
+    return {"target_machines": placement["target_machines"],
+            "node_devices": placement["node_devices"],
+            "node_locations": placement["node_locations"]}
