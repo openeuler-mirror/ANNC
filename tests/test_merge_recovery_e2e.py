@@ -54,7 +54,7 @@ with tf.Graph().as_default(), tf.compat.v1.Session() as session:
 """, bundle, json.dumps(inputs), json.dumps(assigned))
         return json.loads(result)
 
-    def sources(self, *, checkpoint=True, assets=False, count=3, ref_variables=False, local_mode="none", collide=False, alternate=False):
+    def sources(self, *, checkpoint=True, assets=False, count=3, ref_variables=False, local_mode="none", collide=False, alternate=False, partitioned=False, function_initializer=False):
         run_python(self, '''
 import sys,tensorflow as tf
 from pathlib import Path
@@ -62,6 +62,8 @@ from tensorflow.core.protobuf import saved_model_pb2
 tf.compat.v1.disable_eager_execution()
 root=Path(sys.argv[1]);checkpoint=sys.argv[2]=="True";assets=sys.argv[3]=="True";count=int(sys.argv[4]);ref=sys.argv[5]=="True"
 local_mode=sys.argv[6]; collide=sys.argv[7]=="True"; alternate=sys.argv[8]=="True"
+partitioned=sys.argv[9]=="True"
+function_initializer=sys.argv[10]=="True"
 for alias,value in [("primary",3.),("secondary",2.)]:
  directory=root/alias;directory.mkdir()
  graph=tf.Graph()
@@ -75,7 +77,13 @@ for alias,value in [("primary",3.),("secondary",2.)]:
    initializer=tf.lookup.TextFileInitializer(asset,tf.int64,0,tf.int64,1,delimiter=" ")
    table=tf.lookup.StaticHashTable(initializer,-1)
   else:
-   weight=tf.compat.v1.get_variable("weight",initializer=99.,use_resource=not ref)
+   @tf.function(autograph=False)
+   def inner_initial():return tf.constant(99.)
+   @tf.function(autograph=False)
+   def initial():return inner_initial()
+   weight=tf.compat.v1.get_variable("weight",initializer=tf.compat.v1.constant_initializer(99.) if partitioned else initial() if function_initializer else 99.,
+      shape=[4] if partitioned else None,use_resource=not ref,
+      partitioner=tf.compat.v1.fixed_size_partitioner(2) if partitioned else None)
    if local_mode!="none":
     initial=weight.read_value() if local_mode=="dependent" else 1.
     collection=tf.compat.v1.GraphKeys.GLOBAL_VARIABLES if local_mode=="global" else tf.compat.v1.GraphKeys.LOCAL_VARIABLES
@@ -92,7 +100,10 @@ for alias,value in [("primary",3.),("secondary",2.)]:
   with tf.compat.v1.Session(graph=graph) as session:
    session.run(init)
    if local is not None:session.run(local.initializer)
-   if weight is not None:session.run(weight.assign(value))
+   if weight is not None:
+    if partitioned:
+     for part in weight:session.run(part.assign(tf.ones_like(part)*value))
+    else:session.run(weight.assign(value))
    if checkpoint and saver:
     (directory/"variables").mkdir();saver.save(session,str(directory/"variables/variables"),write_meta_graph=False)
    meta=tf.compat.v1.train.export_meta_graph(saver_def=saver.as_saver_def() if saver else None)
@@ -120,12 +131,14 @@ for alias,value in [("primary",3.),("secondary",2.)]:
   model=saved_model_pb2.SavedModel(saved_model_schema_version=1);model.meta_graphs.add().CopyFrom(meta)
   model.meta_graphs[0].meta_info_def.tags[:]=["serve"]
   (directory/"saved_model.pb").write_bytes(model.SerializeToString(deterministic=True))
-''', self.root, checkpoint, assets, count, ref_variables, local_mode, collide, alternate)
+''', self.root, checkpoint, assets, count, ref_variables, local_mode, collide, alternate, partitioned, function_initializer)
         self.config["calls"] = self.config["calls"][:count]
 
-    def merge(self, validation=None, *, failure=None, split=False, name="merged"):
+    def merge(self, validation=None, *, failure=None, split=False, name="merged", verify_load=True):
         destination = self.root / name
         extra = ["--merge-recover"]
+        if verify_load:
+            extra += ["--merge-verify-load"]
         if validation is not None:
             samples = self.root / "samples.json"
             samples.write_text(json.dumps(validation))
@@ -137,9 +150,134 @@ for alias,value in [("primary",3.),("secondary",2.)]:
             self.assertEqual(report["recovery"]["validation_sha256"], hashlib.sha256(samples.read_bytes()).hexdigest())
         self.assertEqual(report["recovery"]["ok"], failure is None, process.stderr)
         if failure:
-            self.assertEqual(report["recovery"]["stage"], failure[0])
+            self.assertEqual(report["recovery"]["stage"], failure[0], process.stderr)
             self.assertIn(failure[1], report["recovery"]["error"])
         return destination, report
+
+    def test_partitioned_parameter_migration_and_optional_loading(self):
+        self.sources(count=1, partitioned=True)
+        for verify_load in (False, True):
+            bundle, report = self.merge(name=str(verify_load), verify_load=verify_load)
+            self.assertEqual(self.evaluate(bundle, {"x0": [1., 1., 1., 1.]}), {"y0": [18.] * 4})
+            if not verify_load:
+                self.assertTrue(report["recovery"]["parameter_values_verified"])
+                self.assertTrue(report["recovery"]["parameter_restore_verified"])
+                self.assertFalse(report["states"]["bundle_load_verified"])
+                self.assertFalse(report["states"]["runtime_ready"])
+                run_python(self, '''
+import sys, tensorflow as tf
+from pathlib import Path
+with tf.Graph().as_default(), tf.compat.v1.Session() as session:
+ tf.compat.v1.saved_model.loader.load(session,["serve"],sys.argv[1])
+ variables=tf.compat.v1.global_variables()
+ assert all(v._get_save_slice_info() is None for v in variables)
+ prefix=str(Path(sys.argv[1])/"resave/variables")
+ Path(prefix).parent.mkdir()
+ tf.compat.v1.train.Saver().save(session,prefix)
+ assert set(tf.train.load_checkpoint(prefix).get_variable_to_shape_map())=={v.op.name for v in variables}
+''', bundle)
+
+    def test_recovery_does_not_import_private_inference_nodes(self):
+        self.sources(count=1, partitioned=True)
+        model = self.model("primary")
+        model.meta_graphs[0].graph_def.node.add(name="unused_private", op="UnregisteredInferenceKernel")
+        self.pb("primary").write_bytes(model.SerializeToString())
+        bundle, report = self.merge(verify_load=False)
+        self.assertTrue(report["recovery"]["parameter_restore_verified"])
+        self.assertFalse(report["recovery"]["full_graph_imported"])
+        self.assertFalse(report["states"]["deployable"])
+        manifest = json.loads((bundle / "parameter-plan.json").read_text())
+        self.assertEqual(len(manifest["records"]), 4)
+        self.assertTrue(all(r["slice_spec"] for r in manifest["records"]))
+        self.merge(name="full", failure=("load", "UnregisteredInferenceKernel"))
+
+    def test_recovery_reports_checkpoint_and_metadata_failures(self):
+        self.sources(count=1)
+        self.config["variable_policy"] = "isolate"
+        bundle, report = self.merge(name="isolated", verify_load=False)
+        self.assertEqual(self.evaluate(bundle, {"x0": [1.]}), {"y0": [18.]})
+        self.assertEqual(report["recovery"]["parameter_count"], 2)
+        (self.root / "primary/variables/variables.index").unlink()
+        self.merge(name="missing", verify_load=False, failure=("parameter_plan", "checkpoint"))
+
+    def test_initializer_recovery_does_not_import_private_inference_nodes(self):
+        self.sources(checkpoint=False, count=1)
+        for side in ("primary", "secondary"):
+            model = self.model(side)
+            model.meta_graphs[0].ClearField("saver_def")
+            if side == "primary":
+                model.meta_graphs[0].graph_def.node.add(name="private_inference", op="UnregisteredInferenceKernel")
+            self.pb(side).write_bytes(model.SerializeToString())
+        _, report = self.merge(verify_load=False)
+        self.assertTrue(report["recovery"]["parameter_restore_verified"])
+        self.assertTrue(all(v["origin"] == "declared_initializer" for v in report["recovery"]["variable_sources"]))
+        self.assertFalse(report["recovery"]["full_graph_imported"])
+        model = self.model("primary")
+        meta = model.meta_graphs[0]
+        assign = next(n for n in meta.graph_def.node if n.op == "AssignVariableOp" and n.name == "weight/Assign")
+        assign.input[1] = "private_inference:0"
+        self.pb("primary").write_bytes(model.SerializeToString())
+        self.merge(name="unsupported-initializer", verify_load=False, failure=("initialization", "unsupported state"))
+
+    def test_nested_function_initializers(self):
+        self.sources(checkpoint=False, count=1, function_initializer=True)
+        for side in ("primary", "secondary"):
+            model = self.model(side)
+            model.meta_graphs[0].ClearField("saver_def")
+            self.pb(side).write_bytes(model.SerializeToString())
+        self.numeric({"x0": [1.]}, {"y0": [970299.]})
+
+    def test_table_startup_cannot_reinitialize_restored_weights(self):
+        self.sources(count=1)
+        run_python(self, '''
+import sys,tensorflow as tf
+from pathlib import Path
+from tensorflow.core.protobuf import saved_model_pb2
+p=Path(sys.argv[1]);model=saved_model_pb2.SavedModel.FromString(p.read_bytes());meta=model.meta_graphs[0]
+with tf.Graph().as_default():
+ weight=tf.compat.v1.get_variable("weight",initializer=99.)
+ with tf.control_dependencies([weight.initializer]):
+  table=tf.lookup.StaticHashTable(tf.lookup.KeyValueTensorInitializer(tf.constant(["k"]),tf.constant([1.])),0.)
+ table_init=tf.compat.v1.tables_initializer(name="review_table_init")
+ extra=tf.compat.v1.get_default_graph().as_graph_def()
+ known={n.name for n in meta.graph_def.node}
+ meta.graph_def.node.extend(n for n in extra.node if n.name not in known)
+ root=meta.collection_def["serving_init_op"].node_list.value[0]
+ next(n for n in meta.graph_def.node if n.name==root).input.append("^"+table_init.name)
+p.write_bytes(model.SerializeToString())
+''', self.pb("primary"))
+        self.merge(verify_load=False, failure=("startup_plan", "overwrite restored variable state"))
+
+    def test_full_loading_checks_parameter_values_after_custom_startup(self):
+        self.sources(count=1)
+        secondary = self.model("secondary")
+        secondary.meta_graphs[0].collection_def.pop("serving_init_op", None)
+        self.pb("secondary").write_bytes(secondary.SerializeToString())
+        run_python(self, '''
+import sys,tensorflow as tf
+from pathlib import Path
+from tensorflow.core.protobuf import saved_model_pb2
+p=Path(sys.argv[1]);model=saved_model_pb2.SavedModel.FromString(p.read_bytes());meta=model.meta_graphs[0]
+with tf.Graph().as_default():
+ weight=tf.compat.v1.get_variable("weight",initializer=99.)
+ @tf.function(autograph=False)
+ def update():
+  weight.assign(99.)
+  return tf.constant(0.)
+ result=update();extra=tf.compat.v1.get_default_graph().as_graph_def()
+ known={n.name for n in meta.graph_def.node}
+ for node in extra.node:
+  if node.name in known:continue
+  copy=meta.graph_def.node.add();copy.CopyFrom(node)
+  if node.name==result.op.name:
+   copy.op=node.attr["f"].func.name
+   copy.ClearField("attr")
+ meta.graph_def.library.MergeFrom(extra.library)
+ meta.collection_def.pop("serving_init_op",None)
+ meta.collection_def["saved_model_main_op"].node_list.value.append(result.op.name)
+p.write_bytes(model.SerializeToString())
+''', self.pb("primary"))
+        self.merge(failure=("load", "startup changed restored parameter weight"))
 
     def test_restore_mapping_and_colliding_checkpoints_survive_partition(self):
         self.sources(collide=True, alternate=True)
@@ -174,7 +312,7 @@ for alias,value in [("primary",3.),("secondary",2.)]:
 
     def test_unsaved_global_variable_is_not_silently_initialized(self):
         self.sources(count=1, local_mode="global")
-        self.merge(failure=("restore", "no checkpoint mapping for primary::scratch"))
+        self.merge(failure=("parameter_plan", "no checkpoint mapping for primary::scratch"))
 
     def test_unsupported_startup_and_restore_are_rejected(self):
         self.sources(count=1)
@@ -182,7 +320,7 @@ for alias,value in [("primary",3.),("secondary",2.)]:
         meta = model.meta_graphs[0]
         meta.collection_def["saved_model_main_op"].CopyFrom(meta.collection_def["serving_init_op"])
         self.pb("primary").write_bytes(model.SerializeToString())
-        self.merge(name="startup", failure=("import", "unsupported startup side effect"))
+        self.merge(name="startup", failure=("startup_plan", "unsupported startup side effect"))
         del meta.collection_def["saved_model_main_op"]
         by = {node.name: node for node in meta.graph_def.node}
         assign = by[by[meta.saver_def.restore_op_name].input[0].lstrip("^")]
@@ -190,16 +328,19 @@ for alias,value in [("primary",3.),("secondary",2.)]:
         transform.attr["T"].type = 1
         assign.input[1] = transform.name
         self.pb("primary").write_bytes(model.SerializeToString())
-        self.merge(name="unsupported", failure=("restore", "unsupported checkpoint restore operation restore_transform"))
+        self.merge(name="unsupported", failure=("parameter_plan", "unsupported checkpoint restore operation restore_transform"))
         meta.ClearField("collection_def")
         self.pb("primary").write_bytes(model.SerializeToString())
-        self.merge(failure=("import", "variable definitions missing"))
+        self.merge(failure=("parameter_plan", "variable definitions missing"))
 
     def test_ref_variables_and_single_call_contract(self):
         self.sources(count=1, ref_variables=True, collide=True)
         self.config = {k: v for k, v in self.config.items() if k not in {"calls", "variable_policy", "external_resources"}}
         self.config["primary_call"] = "stub0"
         self.numeric({"x0": [2.]}, {"y0": [72.]})
+        bundle, report = self.merge(name="parameters", verify_load=False)
+        self.assertTrue(report["recovery"]["parameter_restore_verified"])
+        self.assertEqual(self.evaluate(bundle, {"x0": [2.]}), {"y0": [72.]})
 
     def test_isolated_g_states_restore_independently(self):
         self.sources()
@@ -211,7 +352,7 @@ for alias,value in [("primary",3.),("secondary",2.)]:
 
     def test_pb_declared_initializers_without_checkpoint(self):
         self.sources(checkpoint=False, count=1)
-        bundle, failed = self.merge(name="missing", failure=("restore", "variables"))
+        bundle, failed = self.merge(name="missing", failure=("parameter_plan", "variables"))
         self.assertEqual(failed["recovery"]["resource_directories"]["primary"]["variables"]["state"], "not_found_skipped")
         self.assertFalse(failed["states"]["runtime_ready"])
         self.assertTrue((bundle / "saved_model.pb").is_file())

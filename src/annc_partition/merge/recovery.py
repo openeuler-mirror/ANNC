@@ -31,8 +31,10 @@ def _copy_verified(source, destination, expected_sha256):
 
 def combine_metadata(meta, models, sources, transform, live):
     """Merge only understood runtime metadata, independent of metadata owner."""
+    from annc_partition.merge.initialization import definitions
     known_keys = VARIABLE_COLLECTIONS | {"cond_context", "while_context"}
     for alias, model in sources.items():
+        definitions(model.meta_graph)
         for key, value in model.meta_graph.collection_def.items():
             kind = value.WhichOneof("kind")
             if kind not in {None, "node_list"} and key not in known_keys and (key, kind) != ("saved_model_assets", "any_list"):
@@ -129,9 +131,10 @@ def _worker(action, scratch, plan):
         return dict(ok=False, stage=action, error=str(exc))
 
 
-def run_recovery(staging, sources, config, live, *, validation, op_libraries, blocker=None):
-    """Restore/export and then verify in separate fresh Python processes."""
+def run_recovery(staging, sources, config, live, *, validation, op_libraries, blocker=None, verify_load=False):
+    """Migrate parameters, verify them, and optionally load the complete model."""
     result = dict.fromkeys(EVIDENCE, False)
+    result["full_load_requested"] = bool(verify_load or validation or op_libraries)
     try:
         result["resource_directories"] = _discover(sources, staging)
     except (OSError, ValueError) as exc:
@@ -162,7 +165,7 @@ def run_recovery(staging, sources, config, live, *, validation, op_libraries, bl
             return dict(result, ok=False, stage="snapshot", error=str(exc))
         plan = dict(bundle=str(staging), sources=source_paths, targets=_targets(sources, config, live),
                     validation=samples, op_libraries=list(map(str, libraries)))
-        for action in ("export", "verify"):
+        for action in ("migrate", "verify_parameters", *(("verify",) if result["full_load_requested"] else ())):
             result.update(_worker(action, Path(scratch), plan))
             if not result["ok"]:
                 return result

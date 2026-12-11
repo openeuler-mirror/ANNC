@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,9 +12,11 @@ import numpy as np
 from tensorflow import bool as tf_bool, float32, int32, string
 
 from annc_partition.cli import Cli
-from annc_partition.merge import MergeError
+from annc_partition.merge import MergeError, merge_models
 from annc_partition.merge.recovery import _discover, combine_metadata
 from annc_partition.merge.recovery_worker import _validation_input
+from annc_partition.merge.parameter_recovery import slice_shape
+from annc_partition.merge.initialization import definitions, initializer_functions
 from annc_partition.reader import SavedModelReader
 try:
     from tests.helpers import write_merge_pair
@@ -22,6 +25,59 @@ except ModuleNotFoundError:
 
 
 class RecoveryPlanningTests(unittest.TestCase):
+    def test_initializer_function_state_and_resource_captures_are_rejected(self):
+        from tensorflow.core.framework import graph_pb2, node_def_pb2
+        graph = graph_pb2.GraphDef()
+        function = graph.library.function.add()
+        function.signature.name = "initial"
+        function.node_def.add(name="value", op="Const")
+        call = node_def_pb2.NodeDef(op="PartitionedCall")
+        call.attr["f"].func.name = "initial"
+        self.assertEqual(len(initializer_functions([call], graph.library).function), 1)
+        function.signature.is_stateful = True
+        with self.assertRaisesRegex(ValueError, "initializer function requires unsupported state initial"):
+            initializer_functions([call], graph.library)
+        function.signature.is_stateful = False
+        function.signature.input_arg.add(name="resource", type=20)
+        with self.assertRaisesRegex(ValueError, "unsupported state initial"):
+            initializer_functions([call], graph.library)
+
+    def test_variable_definitions_deduplicate_and_reject_conflicts(self):
+        from tensorflow.core.framework.variable_pb2 import VariableDef
+        from tensorflow.core.protobuf.meta_graph_pb2 import MetaGraphDef
+        for keys in [("variables", "trainable_variables"), ("trainable_variables", "variables"), ("variables", "variables")]:
+            meta = MetaGraphDef()
+            value = VariableDef(variable_name="weight:0", initializer_name="init_a")
+            for key in keys:
+                meta.collection_def[key].bytes_list.value.append(value.SerializeToString())
+            self.assertEqual(definitions(meta)["weight"], value)
+            value.initializer_name = "init_b"
+            meta.collection_def[keys[-1]].bytes_list.value.append(value.SerializeToString())
+            with self.assertRaisesRegex(ValueError, "conflicting VariableDef for weight"):
+                definitions(meta)
+        meta = MetaGraphDef()
+        meta.collection_def["variables"].bytes_list.value.append(b"\x80")
+        with self.assertRaisesRegex(ValueError, "invalid VariableDef in collection variables"):
+            definitions(meta)
+
+    def test_load_verification_requires_recovery(self):
+        contract = self.source / "verify.json"
+        directory = self.root / "mode-source"
+        directory.mkdir()
+        _, _, config = write_merge_pair(directory)
+        contract.write_text(json.dumps(config))
+        with self.assertRaisesRegex(MergeError, "merge_recovery: options:"):
+            merge_models(self.models["primary"].path, self.models["secondary"].path,
+                         str(contract), str(self.output / "invalid"), verify_load=True)
+
+    def test_slice_shapes_preserve_full_dimensions_and_reject_invalid_ranges(self):
+        for spec, shape, expected in [("", [4, 6], [4, 6]), ("4 6 1,2:-", [4, 6], [2, 6]),
+                                      ("4 6 0,4:2,3", [4, 6], [4, 3])]:
+            self.assertEqual(slice_shape(spec, shape), expected)
+        for spec in ["4 6 3,2:-", "4 6 -1,2:-", "4 6 0,-1:-", "4 6 0,1", "5 6 -:-", "bad"]:
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "invalid checkpoint slice"):
+                slice_shape(spec, [4, 6])
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.source = self.root / "sources"
@@ -64,7 +120,8 @@ class RecoveryPlanningTests(unittest.TestCase):
             _discover(self.models, self.output)
 
     def test_cli_requires_explicit_recovery(self):
-        for extra in (["--merge-recover"], ["--merge-validation", "samples.json"], ["--merge-op-library", "kernel.so"]):
+        for extra in (["--merge-recover"], ["--merge-validation", "samples.json"], ["--merge-op-library", "kernel.so"],
+                      ["--merge-verify-load"]):
             with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 Cli().parse([self.models["primary"].path, "-g", "scope", "-o", "split", *extra])
 
@@ -92,3 +149,7 @@ class RecoveryPlanningTests(unittest.TestCase):
         self.assertEqual(cli.get_merge_options(), dict(secondary=self.models["secondary"].path, contract="merge.json",
                                                        output="merged", recover=True, validation="samples.json",
                                                        op_libraries=("kernel.so",)))
+        arguments = [self.models["primary"].path, "--merge", "--merge-model", self.models["secondary"].path,
+                     "--merge-config", "merge.json", "--merge-output", "merged", "--merge-recover",
+                     "--merge-verify-load", "-g", "scope", "-o", "split"]
+        self.assertTrue(Cli().parse(arguments).get_merge_options()["verify_load"])
