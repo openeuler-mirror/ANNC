@@ -40,6 +40,8 @@ Scope 只做静态规划，不探测机器、不运行 kernel，也不声明设�
 | `scope/route_objective.py` | `evaluate_route_objective()`：独立按原始 tensor 的有向路由并集重算跨机器与 CPU/GPU 事件。 |
 | `scope/tensor_nets.py` | `build_tensor_nets()`：按原图端口构造 tensor 超边，保留共享状态归属缺失诊断。 |
 | `scope/unit_placement.py`、`scope/ingress.py` | 细单元设备分配独立检查与请求入口约束。 |
+| `scope/planner.py` | `plan_scope()`：既有四阶段算法的完整候选、trace 与条件证明；`generate_scope_spec()`：经当前 resolver/validator 检查的 v6 投影。 |
+| `scope/planning_types.py` | 新 planner 暂用的机器级 `PlannedPartition/PlacementPlan`；默认旧放置类型仍在 `placement.py`。 |
 | `scope/op-affinity.json` | 包内默认 CPU/GPU 算子偏好。 |
 
 Hardware 的唯一公共类型来自 `annc_partition.hardware.Hardware`；scope 不保留另一份设备解析器或硬件投影结构。
@@ -91,6 +93,10 @@ CLI 后续通信当前支持两个目标，因此可执行的自动切分需要�
 
 `validate_unit_placement()` 从原图重新检查硬单元、控制/状态/未知输出边界、资源所有权、入口位置和实际有向路由。它分别报告结构、能力、容量与安全证据；未知 owner 或能力保持 unknown，静态结果保持 `deployable=false`。
 
+新完整算法可从 `annc_partition.partition.scope.planner` 直接导入，包根与默认 Scope 入口继续使用现有算法。调用方显式提供 Hardware，可传入已由公共 reader 绑定检查的 `ExplicitInterfaceSpec` 声明和 custom-op catalog；不能把 `ResolvedInterface` 写回规格。规划按活性、完整硬单元、可逆粗化和条件联合割执行，保留原始 trace 与有限搜索证明范围，不声明全局最优或可部署性。
+
+规格投影按机器生成 target，仅压缩完整且归属同一设备的 scope，其余节点使用精确 selector；未剪枝 inactive 节点回填入口设备。当前公共 resolver 重算 target/机器/设备归属，独立 validator 使用其真实 GraphView 校验。生成器保留公共校验拒绝；去除 origin 后可通过同一公共解析路径重放相同归属。
+
 ## 5. 测试
 
 | 测试文件 | 覆盖内容 |
@@ -103,6 +109,9 @@ CLI 后续通信当前支持两个目标，因此可执行的自动切分需要�
 | `tests/scope/test_joint_cut.py` | 小图独立枚举、端口/共享 fanout、条件不可行、软约束释放、同值 incumbent、原始路由事件及未知投影。 |
 
 | `tests/scope/test_unit_placement.py`、`test_tensor_nets.py` | 原始资源/端口、归属缺失、独立拒绝诊断及分析到分配校验的直接组合。 |
+
+| `tests/scope/test_planner.py` | 联合机器/设备搜索、软组释放、请求工作见证与预算、能力条件、trace、未知共享投影、inactive 回填、接口/custom-op、精确无 origin 重放及公共校验拒绝。 |
+
 
 ```bash
 PYTHONPATH=src python -m unittest discover -s tests -q
