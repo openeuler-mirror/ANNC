@@ -54,7 +54,7 @@ tests/
 - 现有 `tests/test_*.py` 按归属迁入 `unit/` 或 `e2e/`：`test_cli.py` 中解析/accessor 留在 `unit/`，subprocess 用例迁入 `e2e/`；其余现有文件先整体迁入 `unit/`，再补纯模块用例。`tests/helpers.py` 收敛为 `tests/fixtures/models.py` 的构造器，不再保留双路径 import fallback。
 - `tests/fixtures` 只构造真实 protobuf，不 mock TF 内部；每个用例用 `TemporaryDirectory` 隔离，不写仓库目录。可替换文件系统/环境边界（如读取失败、资源目录形态），但不 mock 被测模块本身。
 - 共享夹具需要覆盖：多 MetaGraph/tags、SignatureDef、CollectionDef（node_list/bytes_list）、SaverDef、FunctionLibraryDef、`_output_shapes`、`_class` colocation、`cond_context`/`while_context`、变量与初始化闭包、`variables/`/`assets/`/`assets.extra/` 资源目录。
-- 真实模型不进入仓库：`ANNC_PARTITION_TEST_MODEL`（任意单文件 SavedModel）、`ANNC_PARTITION_TEST_DLRM`（DLRM）按需提供；DLRM 配置需先核对 `graph_sha256`，不匹配时 skip 并写明原因。真实模型用例只进 nightly/manual，不参与逐提交门禁的覆盖率分母。
+- 真实模型不进入仓库：`ANNC_PARTITION_TEST_MODEL`（任意单文件 SavedModel）、`ANNC_PARTITION_TEST_DLRM`（DLRM）按需提供；DLRM 用例先核对固定图哈希，不匹配时 skip 并写明原因。当前 v6 规范由测试夹具按图构造，不保留旧版 DLRM 配置。真实模型用例只进 nightly/manual，不参与逐提交门禁的覆盖率分母。
 
 ## 覆盖率统计工具（已实现）
 
@@ -78,13 +78,13 @@ python tests/tools/coverage_report.py --no-subprocess   # 快速，但 CLI 子�
 | `cli` / `main` | 选项解析、互斥与必选、accessor、`-v`/`-vv` 分级、`[annc]` 前缀、成功时 stdout 仅 NOTICE、各模块 warning 进 stderr、读/切分/校验/通信/输出各阶段错误映射到退出码 2、成功退出码 0、失败时 `-v` 输出完整报告、`--custom-ops` 解析与契约出错时退出码 2 |
 | `log` | 默认 WARNING、`-v` INFO、`-vv` DEBUG 的级别映射；`[annc]` 格式；多行与异常行前缀；`configure` 幂等、保留外部 handler、清除 NullHandler、不触碰 root；`emit_result` 写 stdout |
 | `config` / `errors` | 包内 `infrastructure.json` 默认值与排序去重、非法配置报错、`stable_json_bytes` 稳定序列化、`PartitionValidationError` 摘要截断 |
-| `spec` | schema v5 全部分支：未知字段、版本与 v1–v4 迁移提示、`model.interface` 严格解析/规范化/哈希、零签名显式接口与已有签名拒绝、SHA256、tags、`partition.targets` 目标与单元、目标 id 整串匹配与保留值（`shared`/`remote`/`model`）、直接构造校验、`partition.host`、旧 `partition.remote` 与声明式 `communication` 字段拒绝、`partition.unassigned` 目标 id、function 单元延后、origin、infrastructure 覆盖、重复项、文件不存在/读取失败/JSON 解析失败、稳定字节往返；自定义算子契约的版本与 `spec_kind`、`output_dtypes` 与 `output_types_attr` 二选一、dtype 名称规范化、重复算子、单文件与目录加载、空目录与读取失败、显式路径与同目录 `customop/` 的查找顺序 |
+| `spec` | PartitionSpec v6 全部分支：未知字段与版本拒绝、`model.interface` 严格解析/规范化/哈希、零签名显式接口与已有签名拒绝、SHA256、tags、`partition.targets[].machine_id/devices[].units`、目标 id 与保留值、直接构造校验、`partition.host`、重复项、origin、infrastructure 覆盖、文件不存在/读取失败/JSON 解析失败、稳定字节往返；自定义算子契约的版本与 `spec_kind`、`output_dtypes` 与 `output_types_attr` 二选一、dtype 名称规范化、重复算子、单文件与目录加载、空目录与读取失败、显式路径与同目录 `customop/` 的查找顺序 |
 | `reader` | 单/多 MetaGraph、tags 精确匹配、空 tags、字符串 tags 拒绝、无匹配/歧义、空图、缺失文件、读取失败、解码失败、SHA/大小/版本/签名/函数计数、`copy_*` 隔离；`reader/tensors.py` 的输出 dtype 解析（节点 `OutputTypes`/契约 → 已注册 OpDef → unknown，不按属性名猜测：固定类型、类型属性与默认值、`number_attr`/`type_list_attr`、非零端口、定宽属性缺失与 OpDef 默认值、引用型输出、仅占位符读 `shape` 属性） |
 | `graph` | OpClassifier 五类分类（含未注册 custom）、GraphView 节点/边/控制边/端口、scope_index 祖先与前缀、colocation 组、控制流原子区域、共享基础设施闭包（变量、写、读、传递生产者、SaverDef/初始化 collection 根）、dtype/shape unknown、FunctionCatalog、自定义算子契约只填充未注册算子的输出 dtype、`io.output_types_attr` 逐节点读取（单个类型、类型列表、缺属性/不存类型报错）、同一算子不同节点各取各的类型、节点 `OutputTypes` 优先与矛盾报错 |
-| `partition` | 身份与 tags 校验、N 目标 node/scope 展开、多子图归入同一目标、未知/空作用域、特异性消解与同特异性冲突、`unassigned` 取目标 id 或 reject、仅基础设施单元拒绝、控制流扩展记录、边界重算（数据/控制、dtype/shape、端口、未知 dtype；dtype 与 shape 均与通信阶段同源）、指标、空侧、至少两个部署目标、显式与自动 scope、公开输入 host 约束、同设备部署目标合并、`resolve()/validate()` 分层、`plan()` 只生成不校验、`design()` 组合独立校验、`evaluate()` 失败与成功、`resolve()`/`evaluate()` 对自定义算子契约的透传 |
+| `partition` | 身份与 tags 校验、N 目标 node/scope 展开、多子图归入同一 target、未知/空作用域、设备组重叠拒绝、仅基础设施单元拒绝、控制流扩展记录、边界重算（数据/控制、dtype/shape、端口、未知 dtype；dtype 与 shape 均与通信阶段同源）、指标、空侧、显式与自动 scope、公开输入 host 约束、同一 target 内设备组归属、`resolve()/validate()` 分层、`plan()` 只生成不校验、`design()` 组合独立校验、`evaluate()` 失败与成功、`resolve()`/`evaluate()` 对自定义算子契约的透传 |
 | `validator` | 每个诊断码至少一例：`overlap`、`coverage`、`unknown_side`、`empty_side`、`shared_infrastructure_mismatch`、`shared_infrastructure_input`、`unresolved_input`、`control_flow_cut`、`colocation_cut`、`quotient_cycle`（host→device→host 合法链与真实区域环拒绝）、`boundary_edge_mismatch`、`control_flow_crossing`、`resource_crossing`、`save_restore_crossing`、`custom_crossing`（无契约、控制边跨界或端口超出契约声明的输出数）、`boundary_dtype_conflict`（契约类型或已注册算子的输出类型与消费端 OpDef 要求的输入类型不一致；控制输入不占数据输入位置，消费端未注册、类型无法确定或槽位未经图确认时不判定；独立校验入口拒绝未携带或违背契约 dtype 的候选边）、`boundary_dtype_unknown`、`boundary_signature_unknown`（warning）、info `custom_op_described`（数据边、端口在契约范围内且类型一致）；报告排序、severity 分组、JSON/字节序列化 |
 | `output` | 输出目录校验（等于输入目录、非目录、非空、空目录）、ConnectedPlan 双目标写出、AnncRemoteCall/callee 边界与共享基础设施、manifest `host`/`sides`/通信摘要、SignatureDef 与 Collection 删除记录、资源复制与 SHA、原子发布与失败清理、非法目标 id、确定性 protobuf 与 JSON 序列化；不再覆盖纯静态或纯远程输出 |
-| `viewer` / `tools/partition-viewer.html` | 完整节点/内部边/控制边/shared 与各目标归属、稳定 graph JSON 与 SHA；目录消歧、四件一致性校验、`partition-spec.json` v1–v5 接受与未知版本拒绝；环/自环布局、同侧连通分量不重叠、fit、内存 side 调整重算；按目标动态区域与图例、host 置首与目标 id 排序、跨目标切分边、共享置底、折叠后跨区域聚合边；大图默认区域展开与主组件展开、scope 前缀树/剪枝/标签、常量组聚合与 Top op 排除常量、override 优先级、自动下钻预算、聚合边样式、搜索展开上限、多层嵌套 bounds、宽 rank 换行/高瘦平衡；固定 HTML 无模型数据 |
+| `viewer` / `tools/partition-viewer.html` | 完整节点/内部边/控制边/shared 与各目标归属、稳定 graph JSON 与 SHA；目录消歧、四件一致性校验、`partition-spec.json` v6 接受与其他版本拒绝；环/自环布局、同侧连通分量不重叠、fit、内存 side 调整重算；按目标动态区域与图例、host 置首与目标 id 排序、跨目标切分边、共享置底、折叠后跨区域聚合边；大图默认区域展开与主组件展开、scope 前缀树/剪枝/标签、常量组聚合与 Top op 排除常量、override 优先级、自动下钻预算、聚合边样式、搜索展开上限、多层嵌套 bounds、宽 rank 换行/高瘦平衡；固定 HTML 无模型数据 |
 | `inspect` / `communication` | 报告字段、设备/算子/custom op、全部告警分支、`format_text` 文本渲染、`ModelReadError` 转 `InspectError`；通信：默认签名与唯一签名解析、无签名/多非默认签名拒绝、调用区域划分与 host→device→host 合法链、多输入多输出、非零端口、未知秩/动态维度、schema v2 计划稳定序列化、caller/callee 重写、签名重建、独立复核、部署配置与线协议转换 |
 
 ## E2E 场景矩阵
@@ -94,7 +94,7 @@ python tests/tools/coverage_report.py --no-subprocess   # 快速，但 CLI 子�
 | E2E-01 | `--help` / `--version`（`python -m annc_partition` 与安装后的 `annc-partition`） | 退出码 0、关键选项与版本号一致；无 `--communication`/`--interface`，旧选项退出码 2 |
 | E2E-02 | 缺少 model/`-o`、`-c` 与 `-g` 同时或都不给、未知选项/启发式 | 退出码 2、stderr 含 usage/错误原因 |
 | E2E-03 | 模型路径不存在、目录输入、GraphDef-only 输入 | 退出码 2、明确诊断、无输出目录 |
-| E2E-04 | `--heuristic scope` 模拟硬件 | 默认 CPU-only 退出码 2；提供 CPU/GPU 硬件时自动规划并生成 caller/callee；公开输入固定 host，配置可重放 |
+| E2E-04 | `--heuristic scope` 与 rich Hardware v1 | CPU-only 硬件不能形成 Scope 规划；提供含两台机器、CPU/GPU 和所需有向直连的 Hardware 时生成 caller/callee；公开输入固定入口机器，配置可重放 |
 | E2E-05 | `--config` 成功 | caller/callee、communication-plan/spec/report/graph/manifest 齐全，节点集合、AnncRemoteCall、自动签名与指标符合配置 |
 | E2E-06 | 配置错误或校验失败（JSON/SHA/tags、商图有环、colocation、控制流、资源、未知边界 dtype） | 退出码 2、stderr 含对应 code、不产生部分输出；`-v` 输出完整报告 |
 | E2E-07 | 输出目录等于输入目录、已存在文件、非空目录 | 退出码 2、原目录内容不变 |
@@ -106,9 +106,9 @@ python tests/tools/coverage_report.py --no-subprocess   # 快速，但 CLI 子�
 | E2E-13 | SignatureDef/Collection 跨侧引用 | 被删除的签名与集合记录在 manifest；留存的签名引用全部可解析 |
 | E2E-14 | 资源快照 | `variables/`、`assets/`、`assets.extra/` 各目标完整复制，文件 SHA 与源一致；缺失目录不报错 |
 | E2E-15 | TF 2.20 加载冒烟 | 合成无变量模型各目标可被 `tf.compat.v1.saved_model.loader.load` 导入；不执行推理、不声明数值一致 |
-| E2E-16 | DLRM 真实模型（env-gated） | 两目标默认通信产物可加载，节点/共享基础设施/调用计数与固定证据一致；三目标明确拒绝且无静态回退 |
+| E2E-16 | DLRM 真实模型（env-gated） | hash 匹配时，以 v6 设备组 fixture 验证两机器 Scope 规划、剪枝和通信产物；可选加载算子库后加载 caller，不匹配时明确 skip |
 | E2E-17 | legacy 配置与缺签名模型 | `partition.remote` 按未知字段拒绝；零签名且无 `model.interface` 或多个非默认签名失败且无输出目录 |
-| E2E-18 | v5 零签名显式接口 | 显式接口驱动剪枝、切分与通信；caller 有 `serving_default`，callee 只有调用签名；manifest interface 审计可重算；已有签名时拒绝 `model.interface` |
+| E2E-18 | v6 零签名显式接口 | 显式接口驱动剪枝、切分与通信；caller 有 `serving_default`，callee 只有调用签名；manifest interface 审计可重算；已有签名时拒绝 `model.interface` |
 | E2E-19 | 自定义算子契约：`--custom-ops PATH`（文件或目录）与模型同目录的 `customop/` | 有契约的未注册算子跨边界成功，调用输入 dtype 等于契约值或节点 `output_types_attr` 属性的值，manifest `custom_ops` 记录来源路径与 SHA256，`deployable=false`；无契约或契约非法时退出码 2、stderr 含对应 code 或位置、不产生部分输出；模型与契约文件字节不变 |
 
 ## 覆盖率门禁

@@ -9,7 +9,7 @@
 - 输入为 TensorFlow 2.20 的单个 `saved_model.pb`，模型旁的 `variables/`、`assets/` 按原样复制。
 - 每次 CLI 运行执行推理活性剪枝、独立切分校验、通信计划、caller/callee 图重写与通信复核；产物固定 `deployable=false`。
 - 可执行通信支持两个目标：一个 caller 与一个 callee。三目标配置保留解析与校验能力，通信阶段明确报错。
-- 公开接口自动选择 `serving_default` 或唯一 SignatureDef；零签名模型通过 PartitionSpec v5 的 `model.interface` 内联声明。
+- 公开接口自动选择 `serving_default` 或唯一 SignatureDef；零签名模型通过 PartitionSpec v6 的 `model.interface` 内联声明。
 - TensorFlow 未注册的算子由 customop 契约描述（模型同目录的 `customop/`，或 `--custom-ops PATH`），一个算子一份；契约 `io` 里的输出 dtype 是该算子跨目标边界的证据。
 
 ## 安装
@@ -38,14 +38,13 @@ ANNC 在选择 Sketch 策略时按需加载扩展。运行参数见 [CLI 文档]
 ## 最短示例
 
 ```bash
-sha256sum /path/to/dlrm/saved_model.pb
 annc-partition /path/to/dlrm/saved_model.pb \
-  --config config/partition/dlrm-mlp-gpu.json \
+  -g scope --hardware config/hardware/cpu-entry-two-machine.json \
   --output out-connected \
   --verbose
 ```
 
-把模型哈希写入配置的 `model.graph_sha256` 后执行。完整步骤、自动 scope 规划与产物判读见 [快速上手](docs/guides/getting-started.md)。
+Hardware 使用 rich v1 描述两台机器上的 CPU、GPU 与有向链路。完整步骤、PartitionSpec v6 字段、自动 scope 规划与产物判读见 [快速上手](docs/guides/getting-started.md)。
 
 可选先合并两个手工拆分的图式 SavedModel，再执行同一切分流程：
 

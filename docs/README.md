@@ -21,7 +21,7 @@ related:
 ### 1.1 使用与交付
 
 1. 根 [README](../README.md)：项目概览、安装与最短示例。
-2. [快速上手](guides/getting-started.md)：安装、DLRM 示例、产物判读。
+2. [快速上手](guides/getting-started.md)：安装、两机器自动规划、PartitionSpec v6 与产物判读。
 3. [部署指南](guides/deployment.md)：caller/callee 双容器、gRPC、版本兼容。
 4. [图查看器](guides/viewer.md)：离线查看切分结果与原始拓扑。
 5. [排障指南](guides/troubleshooting.md)：按阶段的诊断与处理。
@@ -46,7 +46,7 @@ related:
 
 | 文档 | 内容 |
 |---|---|
-| [快速上手](guides/getting-started.md) | 环境、安装、DLRM 示例、自动 scope、产物判读、测试。 |
+| [快速上手](guides/getting-started.md) | 环境、安装、两机器自动 scope、手动 PartitionSpec v6、产物判读、测试。 |
 | [部署指南](guides/deployment.md) | 双容器部署、部署配置、版本矩阵、运行验证与失败处理。 |
 | [图查看器](guides/viewer.md) | 切分目录、SavedModel、原始图 JSON 的离线查看与交互。 |
 | [排障指南](guides/troubleshooting.md) | 输入、配置、校验、通信、运行时与测试的常见诊断。 |
@@ -61,8 +61,6 @@ related:
 | [common](modules/common.md) | `common/` |
 | [reader](modules/reader.md) | `reader/` |
 | [spec](modules/spec.md) | `spec/` |
-| [spec v6](modules/spec-v6.md) | `spec/v6/`，隔离契约 |
-| [hardware](modules/hardware.md) | `hardware.py` |
 | [partition](modules/partition/README.md) | `partition/` |
 | [scope](modules/partition/scope.md) | `partition/scope/` |
 | [validate](modules/validate.md) | `validate/` |

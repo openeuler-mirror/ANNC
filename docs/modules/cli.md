@@ -42,9 +42,9 @@ related:
 | `--merge-model PATH` | 合并时 | 第二个模型 PB。 |
 | `--merge-config PATH` | 合并时 | [merge 契约](merge.md)，与切分规则独立；合并后自动绑定并写回 `--config` 中的真实 PB 哈希。 |
 | `--merge-output DIR` | 合并时 | 新目录，保存合并 PB 和报告；与输入、切分输出分离。 |
-| `-c`、`--config PATH` | 二选一 | PartitionSpec v5 JSON 文件。 |
+| `-c`、`--config PATH` | 二选一 | PartitionSpec v6 JSON 文件。 |
 | `-g`、`--heuristic ID` | 二选一 | `scope`、`sketch` 或 `sketch-v2`。 |
-| `--hardware PATH` | 否 | rich Hardware v1 的 CPU/GPU 设备、入口和有向链路 JSON，仅与 `-g scope` 搭配。 |
+| `--hardware PATH` | 否 | rich Hardware v1 JSON，仅与 `-g scope` 搭配；描述设备、物理机器、入口设备与有向链路。 |
 | `--fetch [NAME=]NODE[:PORT]` | 否 | 运行切分时为零签名模型声明输出，可重复使用。省略端口时取 0。可配合自动切分或未声明接口的手动 SPEC。 |
 | `--op-affinity PATH` | 否 | 覆盖包内算子亲和策略的 JSON，仅与 `-g scope` 搭配。 |
 | `--custom-ops PATH` | 否 | TensorFlow 未注册算子的 customop 契约：`PATH` 为单个契约文件或契约目录；缺省读取被切分模型同目录的 `customop/`（未给 `--merge` 时即 `SAVED_MODEL` 同目录），两种来源都可缺省。 |

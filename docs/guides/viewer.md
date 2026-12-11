@@ -28,7 +28,7 @@ related:
 
 查看器只读取这四份 JSON，不读取 SavedModel、`variables/` 或 `assets/`；数据只在浏览器本地解析与校验，不上传，也不需要启动服务。
 
-切分目录按 schema v5 产物解析：接受 `partition-spec.json` 的 `schema_version: 5`，同时兼容 v1–v4 历史产物。`partition-graph.json` 的节点 `side` 取目标 id 或 `shared`，`host` 字段决定置首区域。
+切分目录按当前 schema 解析：`partition-spec.json` 必须使用 `schema_version: 6`；查看器不加载旧版 PartitionSpec。`partition-graph.json` 的节点 `side` 取目标 id 或 `shared`，`host` 字段决定置首区域。
 
 ## 2. 直接查看 SavedModel 或 .pb 文件
 

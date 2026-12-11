@@ -40,28 +40,17 @@ annc-partition --help
 pip install -e ".[tf,remote]"
 ```
 
-## 3. 最小示例：DLRM 两目标切分
+## 3. 最小示例：两机器自动规划
 
-`config/partition/dlrm-mlp-gpu.json` 把输入处理与 Embedding 留在 CPU，把 `mlp_bot_layer`、`concat`、`mlp_top_layer`、`logits` 分配给 GPU callee。配置中的 `model.graph_sha256` 必须与输入文件一致：
-
-```bash
-sha256sum /path/to/dlrm/saved_model.pb
-```
-
-把该哈希写入配置的 `model.graph_sha256`，然后执行：
+使用随仓库提供的 rich Hardware v1 拓扑描述入口机器上的 CPU、远端机器上的 CPU/GPU 与显式链路：
 
 ```bash
-annc-partition /path/to/dlrm/saved_model.pb \
-  --config config/partition/dlrm-mlp-gpu.json \
-  --output out-connected \
-  --verbose
+annc-partition /path/to/model/saved_model.pb \
+  -g scope --hardware config/hardware/cpu-entry-two-machine.json \
+  --output out-connected --verbose
 ```
 
-命令同时完成推理活性剪枝、切分、独立校验、通信计划、caller/callee 重写与通信复核。执行过程只解析 protobuf，不加载或执行模型。
-
-真实 DLRM 剪除 248 个推理不可达节点后，切分结果由 CPU 2,045 个计算节点、GPU 102 个计算节点与双方各 481 个共享基础设施节点组成，生成一次远程调用，包含两个 CPU→GPU 输入与一个 GPU→CPU 公开输出。
-
-三目标示例 `config/partition/dlrm-three-target.json` 作为后续多 callee 扩展输入保留；当前执行会返回“通信仅支持两个目标”的领域错误，并保持输出目录不变。
+Scope 当前支持有物理机器归属的 CPU/GPU 设备；规划结果按机器生成 PartitionSpec v6 target，并在每个 target 中列出 `devices[].units`。CLI 会继续执行独立校验和通信阶段，整个过程只解析 protobuf，不加载或执行模型。零签名模型需用 `--fetch` 声明公开输出。
 
 ### 模型含 TensorFlow 未注册的算子
 
@@ -80,18 +69,18 @@ annc-partition /path/to/dlrm/saved_model.pb \
 
 把契约放进 `saved_model.pb` 同目录的 `customop/` 即可自动生效，也可以用 `--custom-ops PATH` 显式指定一个文件或目录。契约只补节点缺少的信息：节点自带 `OutputTypes` 时以节点为准，两者矛盾时报错；类型取自节点属性，属性名由契约给出。有契约算子的输出可以跨目标边界：`validation-report.json` 以 info 条目 `custom_op_described` 记录这一证据，`output-manifest.json` 的 `custom_ops` 记录契约来源及其 SHA256。完整字段见 [spec 模块](../modules/spec.md) §3.9。
 
-## 4. 自动 scope 规划
+## 4. 手动 PartitionSpec
 
-以硬件 SPEC 描述的 CPU/XPU 拓扑自动生成同一 schema v5 配置：
+需要固定节点归属时，按 [PartitionSpec v6 字段说明](../modules/spec.md) 为每台机器声明一个 target，并通过 `devices[].units` 明确覆盖计算节点。手动配置必须与 `saved_model.pb` 的 SHA256 和 tags 对应；运行时传入相同的 rich Hardware 文件：
 
 ```bash
-annc-partition /path/to/dlrm/saved_model.pb \
-  -g scope \
-  --hardware config/hardware/hardware-spec.json \
-  --output out-auto
+annc-partition /path/to/model/saved_model.pb \
+  --config partition-spec.json \
+  --hardware config/hardware/cpu-entry-two-machine.json \
+  --output out-manual
 ```
 
-公开输入 Placeholder 固定归属 caller；同一物理设备上的规划分区合并为一个部署目标。自动配置与人工配置走相同的剪枝、校验、通信与输出管线。省略硬件时使用模拟 CPU-only，并因无法形成两目标切分而明确失败。规划细节见 [scope 模块](../modules/partition/scope.md)。
+自动规划的策略与硬件支持范围见 [scope 模块](../modules/partition/scope.md)。
 
 ## 5. 产物判读
 

@@ -122,7 +122,7 @@ annc-partition inputs/a.pb --merge --merge-model inputs/b.pb \
 3. 签名引用已删除且无替代关系的节点或不存在的张量时报错，禁止静默删除。
 4. 检查 TensorInfo 的 dtype、shape 与合并图的已知信息是否兼容；未知信息在
    `metadata.signature_observations` 中逐项记录，不伪造确定值，也不证明数值等价。
-5. primary 无签名时保持无签名，不使用 secondary 的中间接口；后续可用 PartitionSpec v5 的 `model.interface`。
+5. primary 无签名时保持无签名，不使用 secondary 的中间接口；后续可用 PartitionSpec v6 的 `model.interface`。
 
 推理签名当前只支持 dense TensorInfo；稀疏或复合编码明确报错，不自动清除签名。
 TensorFlow 保留的 `__saved_model_init_op`、`__saved_model_train_op` 必须无输入、仅有同名输出，
@@ -190,7 +190,7 @@ Tensor 引用保留端口并执行已知 dtype/shape 校验。
 合并及绑定成功但后续切分失败时，合并模型和更新后的配置均保留，哈希仍指向已生成的模型。
 该更新不代表切分规则语义已被批准；节点规则仍须针对合并图，随后执行独立校验。
 未启用 `--merge` 时，严格检查配置中声明的哈希，不自动补齐、覆盖或写回。
-primary 无签名时，可在 PartitionSpec v5 中使用 `model.interface`；已有签名不可覆盖。
+primary 无签名时，可在 PartitionSpec v6 中使用 `model.interface`；已有签名不可覆盖。
 启发式模式不需要预填切分哈希，但仍需可解析的公开接口及有效硬件描述。
 
 Python API `merge_models()` 仅生成合并模型。需要绑定配置时，显式调用公开 API

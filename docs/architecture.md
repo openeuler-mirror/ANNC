@@ -73,7 +73,7 @@ runtime：分别恢复变量、握手、gRPC 请求/响应、数值验收
 
 ## 4. 切分与共享基础设施
 
-PartitionSpec v5 通过 `targets` 声明目标及 `node`/`scope` 单元，由 `spec/` 契约包解析、规范化和哈希；v3/v4 配置只需升级版本号。`node` 优先于 `scope`，深 scope 优先于浅 scope；同特异性冲突直接报错。`unassigned` 指定剩余计算节点去向或拒绝。零签名模型可在 `model.interface` 中内联声明公开输入输出；已有签名时该字段非法，工具继续自动选择 `serving_default` 或唯一签名。
+PartitionSpec v6 通过 `targets[].machine_id` 与 `devices[].units` 声明机器、设备和 node/scope 归属，由 `spec/` 契约包解析、规范化和哈希。每个计算节点必须且只能出现在一个设备组中；没有默认归属字段。零签名模型可在 `model.interface` 中内联声明公开输入输出；已有签名时该字段非法，工具继续自动选择 `serving_default` 或唯一签名。
 
 共享基础设施包括变量、必要变量读取、初始化与 save/restore 闭包。它们从计算归属中剥离并在双方保留，资源目录按同源快照复制。该机制只支持只读推理恢复，不表示训练状态或可变状态会在请求间同步。
 
@@ -93,9 +93,9 @@ DLRM 的 BatchNorm 训练更新若不剪除，会把在线激活链错误拉入�
 
 ### 4.2 自动 scope 规划
 
-scope 入口由 `hardware`、`affinity`、`analysis`、`placement` 和 `specification` 组成：读取模拟设备与算子偏好，选择完整 scope，按数据拓扑补全亲和性，再执行约束闭包、稳定放置与合法合并。它只生成 PartitionSpec，不替代独立校验。
+scope 入口由 `affinity`、`analysis`、`placement` 和 `specification` 组成：读取 rich Hardware v1 与算子偏好，选择完整 scope，按数据拓扑补全亲和性，再执行约束闭包、稳定放置与合法合并。它生成 PartitionSpec v6，由 resolver 与 validator 独立核对归属和合法性。
 
-为适配两目标通信，公开 Placeholder 通过 `host_required` 固定在 caller，配置适配层再把同一物理设备上的分区合并为一个部署目标。底层放置 API 仍可表达多目标；只要最终存在多个非 host 设备目标，通信阶段就明确失败，不生成静态替代模型。自动配置的 origin 只保留最终设备映射和必要能力状态，不导出内部分析明细。
+公开 Placeholder 通过 `host_required` 固定在入口设备；配置适配层按物理机器生成 target，并将该机器上的设备分组写入 `devices[].units`。Scope 当前支持有物理归属的 CPU/GPU 和满足依赖方向的直接链路。CLI 通信阶段支持两个目标；目标数不符合要求时明确失败，不生成静态替代模型。
 
 ### 4.3 切分前模型合并
 
@@ -213,8 +213,7 @@ manifest 的顶层 `interface` 记录接口来源、签名名和规范化映射�
 - 显式接口不注入合成 SignatureDef：caller 由通信转换器按 `CommunicationPlan.interface` 重建 `serving_default`，callee 只保留调用签名，避免签名与真实图接口不一致。
 - resolver 只提出候选：`validate` 从原图和配置独立重算覆盖、互斥、原子性、边界与区域 DAG；任何 error 阻止通信与写出。
 - 审计身份固定：manifest 绑定模型哈希、计划哈希和接口映射哈希；静态阶段 `runtime_ready` 与 `numerically_validated` 固定为 false，`deployable=false`。
-- 硬件 SPEC 与 scope 投影分离：scope 只消费拓扑子集，GPU/NPU 统一映射为加速器 `gpu`；资源、成本、物理节点与通信域留给后续规划。已知限制见 [scope 模块](modules/partition/scope.md) §7。
-- 旧硬件格式 `{devices, links, host}` 不再接受；迁移到 `cpu`/`xpu`/`communication` 结构，旧格式兼容适配列为 TODO。
+- Hardware 是公共 rich v1 事实源：保留实际设备类型、资源字段、物理机器和有向链路；Scope 只接受 CPU/GPU 子集，并在 `machine_id + devices[].units` 中记录归属。能力未知时不做设备替换或兼容推断，支持范围见 [scope 模块](modules/partition/scope.md)。
 - 自定义算子用契约文件而不是加载算子库或改写模型：`tf.load_op_library()` 要求与规划进程 ABI 匹配的 `.so` 并在规划期执行客户代码，给节点补 `OutputTypes` 会修改输入模型，把有契约的算子改归类为 `standard` 会丢失外部声明的审计信息。契约只在节点缺少 `OutputTypes` 时生效，矛盾即报错，已注册算子不受影响；来源与所读内容的 SHA256 记入 manifest。独立校验按消费端 OpDef 核对契约类型，数据边、端口范围、类型一致三者同时成立才记为跨边界证据；计划记录所用契约，供通信与写出复用。
 - 契约复用规划器的 customop 模板而不另建格式：切分只读其中 `io` 的类型信息，为此在模板里加一个字段 `output_dtypes`（按端口列出固定类型）；类型因节点而异的算子用模板已有的 `output_types_attr` 指向节点属性，做法与 OpDef 的 `type_attr` 相同——属性名由模型提供方按算子给出，程序不枚举，同一个属性名可以是一个算子的输出类型、另一个算子的输入类型。所指属性缺失或不存类型时报错。
 

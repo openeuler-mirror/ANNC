@@ -43,13 +43,11 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 
 | 诊断片段 | 原因 | 处理 |
 |---|---|---|
-| `hardware spec has unknown fields ['devices','host','links']` | 使用旧的 `{devices, links, host}` 格式。 | 迁移为 `cpu`/`xpu`/`communication` 结构，字段示例见 [scope 模块](../modules/partition/scope.md)；旧格式适配仍为 TODO。 |
-| `hardware requires at least one CPU device` | 未声明 CPU 设备。 | 至少声明一个 CPU 设备作为 host。 |
-| `endpoint_device_ids references an unknown device` | 链路端点未在设备块中声明。 | 修正链路端点。 |
-| `kind must be one of ['gpu', 'npu']` | XPU 类型非法。 | 使用 `gpu` 或 `npu`。 |
-| `hardware schema_version must be 1` | 版本不匹配。 | 使用 `schema_version: 1`；布尔与浮点版本的严格拒绝仍为 TODO。 |
-
-`directed=true` 当前按无向连通处理，不能用于表达单向依赖；已知限制与计划见 [scope 模块](../modules/partition/scope.md) §7。
+| `hardware requires schema_version 1 and cpu/xpu/communication` | Hardware 结构或版本不符合 rich v1。 | 参考 [Hardware 模块](../modules/hardware.md) 与 `config/hardware/` 中的示例。 |
+| `hardware requires at least one CPU device` | 未声明 CPU 设备。 | 至少声明一个 CPU，并用 `host_device_id` 指定入口（多 CPU 时必填）。 |
+| `unsupported_topology: Scope requires physical_node_id for every device` | 有设备没有机器归属。 | 为每个 CPU/GPU 设备提供 `physical_node_id`。 |
+| `unsupported_topology: existing Scope requires CPU and GPU devices` | 当前 scope 算法需要 CPU 与 GPU。 | 声明两类设备；NPU/TPU 不在当前 Scope 支持范围。 |
+| `no_compatible_candidate` / `missing direct link` | 设备间缺少满足依赖方向的直接链路。 | 在 `communication.links` 中声明对应方向；规划不使用多跳路径代替直连。 |
 
 ## 3. 配置（PartitionSpec）
 
@@ -59,8 +57,8 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 | `model.tags must be given` | 多 MetaGraph 模型需在 `model.tags` 显式给出去重后的 tag 集合。 |
 | `unknown partition fields ['remote']` | 删除已移除的 `partition.remote`。 |
 | `node ... references unknown` | 修正节点或 scope 名称。 |
-| `claimed by equally specific targets` | 用 `node` 单元或更深 scope 区分归属。 |
-| `compute node(s) are not covered` | 补充单元或把 `unassigned` 设为目标 id。 |
+| `overlapping device groups` | 同一计算节点出现在多个设备组或 target 中。 | 调整 `devices[].units`，确保节点只归属一个设备组。 |
+| `compute node(s) are not covered` | 有计算节点未由任何设备组显式声明。 | 在对应 target 的 `devices[].units` 中补充 node 或 scope 单元。 |
 | `target must match` / `is reserved` | 目标 id 使用小写字母开头，避开 `shared`、`remote`、`model`。 |
 | `partition.host ... must name a declared target` | `host` 取 `targets` 中的 id。 |
 | `supports exactly two targets` | 当前通信生成两个目标；多 callee 留待扩展。 |
@@ -73,7 +71,7 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 | `io.output_types_attr ... names an attribute the node does not carry` | 契约写错了属性名，或该节点没有这个属性：改成节点上实际存放输出类型的属性名，或改用 `io.output_dtypes` 写固定类型。 |
 | `io.output_types_attr ... does not carry a dtype` | 所指属性不是类型；按节点实际属性修正契约。 |
 
-字段定义与 v2→v5 迁移步骤见 [spec 模块](../modules/spec.md) §3.7–§3.8。
+字段定义与当前解析规则见 [spec 模块](../modules/spec.md)。加载器只接受 PartitionSpec v6。
 
 ## 4. 切分与独立校验
 
