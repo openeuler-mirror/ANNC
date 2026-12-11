@@ -116,6 +116,10 @@ class Hardware:
         communication = payload['communication']
         if not isinstance(communication, dict) or not isinstance(communication.get('links'), list):
             raise PartitionSpecError('hardware.communication.links must be a list')
+        value_source = communication.get('value_source')
+        if value_source is not None and (not isinstance(value_source, str)
+                                         or value_source not in {'measured', 'estimated'}):
+            raise PartitionSpecError('hardware.communication.value_source is unsupported')
         node_ids = _physical_nodes(communication.get('physical_nodes'))
         devices = _devices(payload['cpu'], 'cpu', node_ids) + _devices(payload['xpu'], 'xpu', node_ids)
         by_id = {device.id: device for device in devices}

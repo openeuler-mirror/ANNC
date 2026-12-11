@@ -20,6 +20,22 @@ class HardwareTests(unittest.TestCase):
             ):
                 Hardware.from_payload({**payload, 'schema_version': invalid})
 
+    def test_communication_value_source_rejects_invalid_values(self):
+        for invalid in (1, 'estimate', []):
+            payload = rich_hardware_payload()
+            payload['communication']['value_source'] = invalid
+            with self.subTest(value_source=invalid), self.assertRaisesRegex(
+                PartitionSpecError, r'hardware\.communication\.value_source is unsupported'
+            ):
+                Hardware.from_payload(payload)
+
+    def test_communication_value_source_roundtrips_supported_values(self):
+        for value_source in ('measured', 'estimated', None):
+            payload = rich_hardware_payload()
+            payload['communication']['value_source'] = value_source
+            with self.subTest(value_source=value_source):
+                self.assertEqual(Hardware.from_payload(payload).to_json_dict(), payload)
+
     def test_real_framework_config_roundtrips_all_rich_facts(self):
         payload = json.loads((ROOT / 'config/hardware/hardware-spec.json').read_text())
         hardware = Hardware.from_payload(payload)
