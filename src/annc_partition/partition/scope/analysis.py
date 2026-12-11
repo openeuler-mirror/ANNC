@@ -39,8 +39,10 @@ class ScopeAnalysis:
     constraints: tuple[Constraint, ...]
 
 
-def analyze_scopes(model, policy: OpAffinity) -> ScopeAnalysis:
-    view = GraphView.from_graph_def(model.graph_def)
+def analyze_scopes(model, policy: OpAffinity, *, custom_ops=None) -> ScopeAnalysis:
+    view = GraphView.from_graph_def(
+        model.graph_def, label=model.path, custom_ops=custom_ops
+    )
     shared = shared_infrastructure_nodes(view, model.meta_graph)
     compute = set(view.nodes) - shared
     children = defaultdict(set)
