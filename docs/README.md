@@ -61,6 +61,7 @@ related:
 | [common](modules/common.md) | `common/` |
 | [reader](modules/reader.md) | `reader/` |
 | [spec](modules/spec.md) | `spec/` |
+| [hardware](modules/hardware.md) | `hardware.py` |
 | [partition](modules/partition/README.md) | `partition/` |
 | [scope](modules/partition/scope.md) | `partition/scope/` |
 | [validate](modules/validate.md) | `validate/` |

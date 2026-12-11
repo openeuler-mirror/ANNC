@@ -24,6 +24,7 @@ related:
 | `reader/` | [reader.md](reader.md) | SavedModel 静态读取、GraphView、接口解析、inspect |
 | `merge/` | [merge.md](merge.md) | 可选的双模型静态合并、显式映射与资源审计 |
 | `spec/` | [spec.md](spec.md) | PartitionSpec v5 契约、严格加载、规范化与哈希、自定义算子契约 |
+| `hardware.py` | [hardware.md](hardware.md) | Hardware v1 rich 机器、设备与通信事实 |
 | `partition/` | [partition/README.md](partition/README.md) | 目标展开、剪枝、候选、边界与启发式入口 |
 | `partition/scope/` | [partition/scope.md](partition/scope.md) | 模拟硬件、scope 分析、放置、合并与自动配置 |
 | `validate/` | [validate.md](validate.md) | 独立重算切分合法性并生成结构化报告 |
