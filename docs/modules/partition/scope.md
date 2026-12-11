@@ -38,6 +38,8 @@ Scope 只做静态规划，不探测机器、不运行 kernel，也不声明设�
 | `scope/flow.py` | `TensorHyperedge`：按原始 tensor 端口记录超边；提供联合割使用的残余流原语。 |
 | `scope/joint_cut.py` | `solve_joint_cut()`：在明确设备/机器/类型/相等约束下最小化 `(N, G)`，返回条件最优或条件不可行。 |
 | `scope/route_objective.py` | `evaluate_route_objective()`：独立按原始 tensor 的有向路由并集重算跨机器与 CPU/GPU 事件。 |
+| `scope/tensor_nets.py` | `build_tensor_nets()`：按原图端口构造 tensor 超边，保留共享状态归属缺失诊断。 |
+| `scope/unit_placement.py`、`scope/ingress.py` | 细单元设备分配独立检查与请求入口约束。 |
 | `scope/op-affinity.json` | 包内默认 CPU/GPU 算子偏好。 |
 
 Hardware 的唯一公共类型来自 `annc_partition.hardware.Hardware`；scope 不保留另一份设备解析器或硬件投影结构。
@@ -85,6 +87,10 @@ CLI 后续通信当前支持两个目标，因此可执行的自动切分需要�
 
 这些 API 可从具体模块独立调用，不依赖后续 planner；默认 Scope 入口保持当前算法。软合并只作可逆建议，不改变原始单元、单元自身偏好或硬设备约束；`forest.expand()` 恢复输入单元。联合割只接受单机 CPU↔GPU，或入口 CPU↔远端 CPU↔同机 GPU 的双向树拓扑。额外直达 GPU 链路仍明确拒绝，公共 Hardware 配置与路由查询保持原样。`N/G` 只覆盖传入 tensor nets 和固定条件，不声明全局规划最优、kernel 支持或可部署性。
 
+`build_tensor_nets(graph, analysis)` 返回 `(nets, unresolved)`，只把有原图状态消费者或共置证据的共享节点计为已知 owner；独立资源的普通数值汇合不会建立归属等式。可直接组合 `analyze_hard_units → build_tensor_nets → coarsen_units/solve_joint_cut → validate_unit_placement`，无需完整 planner。
+
+`validate_unit_placement()` 从原图重新检查硬单元、控制/状态/未知输出边界、资源所有权、入口位置和实际有向路由。它分别报告结构、能力、容量与安全证据；未知 owner 或能力保持 unknown，静态结果保持 `deployable=false`。
+
 ## 5. 测试
 
 | 测试文件 | 覆盖内容 |
@@ -95,6 +101,8 @@ CLI 后续通信当前支持两个目标，因此可执行的自动切分需要�
 | `tests/scope/test_analysis.py` | 真实 scope、硬单元闭包、共享资源约束、自身提示、确定性与输入不可变。 |
 | `tests/scope/test_coarsening.py` | 跨 scope 完整硬单元合并、原始混合偏好、竞争顺序、重新访问与展开恢复。 |
 | `tests/scope/test_joint_cut.py` | 小图独立枚举、端口/共享 fanout、条件不可行、软约束释放、同值 incumbent、原始路由事件及未知投影。 |
+
+| `tests/scope/test_unit_placement.py`、`test_tensor_nets.py` | 原始资源/端口、归属缺失、独立拒绝诊断及分析到分配校验的直接组合。 |
 
 ```bash
 PYTHONPATH=src python -m unittest tests.test_scope_planner tests.test_scope_cli -q
