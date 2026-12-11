@@ -425,7 +425,7 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
             {"name": "cpu/a2", "op": "AddV2", "inputs": ["cpu/a1", "gpu/b2"],
              "attrs": {"T": 1}},
             {"name": "gpu/b1", "op": "Identity", "inputs": ["cpu/a1"],
-             "attrs": {"T": 1}},
+             "attrs": {"T": 1, "_class": [b"loc:@cpu/a1"]}},
             {"name": "gpu/b2", "op": "Identity", "inputs": ["gpu/b1"],
              "attrs": {"T": 1}},
         ]
@@ -455,7 +455,7 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("[annc] error: main:", result.stderr)
-        self.assertIn("quotient_cycle", result.stderr)
+        self.assertIn("colocation_cut", result.stderr)
         self.assertIn("[annc] info: main: {", result.stderr)
 
 

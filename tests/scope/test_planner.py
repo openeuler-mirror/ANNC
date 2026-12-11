@@ -67,18 +67,25 @@ class PlannerTests(ScopeModelTestCase):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 plan_scope(model, topology(), **options)
 
-    def test_generated_spec_preserves_public_validator_rejection(self):
+    def test_generated_spec_replays_static_device_reentry(self):
         model = self.model([node('request', 'Placeholder', dtype=1),
-                            node('front/first', 'GatherV2', 'request'),
+                            node('front/first', 'GatherV2', 'request', Tparams=1),
                             node('g/x', 'MatMul', 'front/first'),
                             node('front/last', 'Add', 'g/x', 'front/first')])
-        result = plan_scope(model, topology(),
-            capability_facts=(('MatMul', 'cpu', False, 'synthetic kernel contract'),))
+        facts = (('MatMul', 'cpu', False, 'synthetic kernel contract'),)
+        result = plan_scope(model, topology(), capability_facts=facts)
         self.assertTrue(result.validation['structural_valid'])
-        self.assertEqual(result.export_status, 'partition_spec_unsupported')
-        with self.assertRaisesRegex(PartitionSpecError, 'partition_spec_unsupported:.*quotient_cycle'):
-            generate_scope_spec(model, topology(),
-                capability_facts=(('MatMul', 'cpu', False, 'synthetic kernel contract'),))
+        spec = generate_scope_spec(model, topology(), capability_facts=facts)
+        resolver = PartitionSpecResolver(model, topology())
+        candidate = resolver.resolve(replace(spec, origin=None))
+        report = PartitionValidator().validate(candidate, resolver.view, model.graph_def,
+                                                model.meta_graph, hardware=topology())
+        self.assertFalse(report.errors, report.to_json_dict())
+        self.assertEqual(dict(candidate.node_devices), {
+            'request': 'ac', 'front/first': 'ac', 'front/last': 'ac', 'g/x': 'bg'})
+        self.assertEqual(
+            {(edge.source, edge.target) for edge in candidate.boundary_edges},
+            {('front/first', 'g/x'), ('g/x', 'front/last')})
 
     def test_unsupported_capability_domain_preserves_search_trace(self):
         model = self.model([node('request', 'Placeholder', dtype=1),

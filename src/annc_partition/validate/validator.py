@@ -112,7 +112,6 @@ class PartitionValidator:
             ),
         )
         self._check_colocation(view, graph_def, side_of, entries, placement)
-        self._check_quotient(view, side_of, compute, entries)
         self._check_boundary_edges(
             candidate, view, side_of, compute, entries
         )
@@ -280,48 +279,6 @@ class PartitionValidator:
                     + (f" and devices {sorted(devices)}" if len(devices) > 1 else "")
                     + f"; members={members[:10]}",
                 )
-
-    def _check_quotient(
-        self,
-        view: GraphView,
-        side_of: dict[str, str],
-        compute: frozenset[str],
-        entries: list,
-    ) -> None:
-        """Contract by invocation region, not by target.
-
-        A legal ``host pre-processing -> device -> host post-processing`` chain
-        becomes three regions and stays acyclic. Only genuine dependencies
-        between regions may form a cycle.
-        """
-        region_of: dict[str, tuple[str, str]] = {}
-        for target in sorted(set(side_of.values())):
-            members = frozenset(
-                name for name in compute if side_of.get(name) == target
-            )
-            for component in _weak_components(view, members):
-                key = (target, component[0])
-                for name in component:
-                    region_of[name] = key
-        adjacency: dict[tuple[str, str], set[tuple[str, str]]] = {}
-        for edge in view.edges:
-            if edge.source not in region_of or edge.target not in region_of:
-                continue
-            source = region_of[edge.source]
-            target = region_of[edge.target]
-            if source == target:
-                continue
-            adjacency.setdefault(source, set()).add(target)
-        cycle = _find_cycle(adjacency)
-        if cycle:
-            self._entry(
-                entries,
-                "error",
-                "quotient_cycle",
-                "partition",
-                "the contracted invocation-region graph has a directed cycle: "
-                + " -> ".join(f"{target}:{anchor}" for target, anchor in cycle),
-            )
 
     def _check_boundary_edges(
         self,
@@ -594,59 +551,3 @@ def _argument_type(consumer: Any, op_def: Any, arg: Any) -> int:
          if item.name == arg.type_attr and item.HasField("default_value")),
         0,
     )
-
-
-def _weak_components(
-    view: GraphView, members: frozenset[str]
-) -> list[tuple[str, ...]]:
-    """Weak components of one target over internal data edges."""
-    parent = {name: name for name in members}
-
-    def find(name: str) -> str:
-        while parent[name] != name:
-            parent[name] = parent[parent[name]]
-            name = parent[name]
-        return name
-
-    for edge in view.edges:
-        if edge.control:
-            continue
-        if edge.source in members and edge.target in members:
-            left, right = find(edge.source), find(edge.target)
-            if left != right:
-                parent[max(left, right)] = min(left, right)
-    groups: dict[str, list[str]] = {}
-    for name in sorted(members):
-        groups.setdefault(find(name), []).append(name)
-    return [tuple(group) for _, group in sorted(groups.items())]
-
-
-def _find_cycle(adjacency: dict[Any, set[Any]]) -> list[Any] | None:
-    """Return one deterministic directed cycle as a closed path."""
-    nodes = sorted(adjacency)
-    state: dict[Any, int] = {node: 0 for node in nodes}
-    stack: list[Any] = []
-    positions: dict[Any, int] = {}
-
-    def visit(node: Any) -> list[Any] | None:
-        state[node] = 1
-        positions[node] = len(stack)
-        stack.append(node)
-        for neighbour in sorted(adjacency.get(node, ())):
-            if state.get(neighbour, 0) == 1:
-                return stack[positions[neighbour]:] + [neighbour]
-            if state.get(neighbour, 0) == 0:
-                found = visit(neighbour)
-                if found:
-                    return found
-        stack.pop()
-        positions.pop(node, None)
-        state[node] = 2
-        return None
-
-    for node in nodes:
-        if state[node] == 0:
-            found = visit(node)
-            if found:
-                return found
-    return None

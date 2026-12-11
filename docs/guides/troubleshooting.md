@@ -4,7 +4,7 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [guide, troubleshooting]
 related:
   - getting-started.md
@@ -83,7 +83,6 @@ annc-partition model/saved_model.pb -c spec.json -o out -v
 | `empty_side` | 为目标补充单元，或移除该目标。 |
 | `unresolved_input` | 核对节点名与端口引用。 |
 | `control_flow_cut` / `colocation_cut` | 把整个原子区域归入同一目标。 |
-| `quotient_cycle` | 调整归属，消除目标间真实有向环；host 前后处理链合法。 |
 | `boundary_edge_mismatch` | 重新生成候选；配置与模型版本需一致。 |
 | `resource_crossing` / `save_restore_crossing` | 把 resource 与 save/restore 结构保留在同一目标。 |
 | `custom_crossing` | 该算子没有契约：在模型同目录的 `customop/`（或 `--custom-ops PATH`）下为它添加一份契约并给出输出 dtype，或把自定义算子区域归入同一目标。有契约但跨界的是控制边、或端口超出契约声明的输出数时，把依赖它的节点归入同一目标，或补充契约的输出。 |

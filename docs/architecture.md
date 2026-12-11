@@ -4,7 +4,7 @@ type: architecture
 status: active
 owner: "@li-yancheng"
 created: 2026-10-16
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [architecture]
 related:
   - README.md
@@ -42,7 +42,7 @@ reader：字节身份、MetaGraph、GraphView
 partition：签名活性剪枝、目标解析、共享基础设施、静态边界
         │
         ▼
-validate：独立重算切分合法性与调用区域 DAG
+validate：独立重算覆盖、归属、约束与边界
         │
         ▼
 communication：自动接口、区域契约、图重写、独立通信复核
@@ -124,7 +124,8 @@ scope 入口由 `affinity`、`analysis`、`placement` 和 `specification` 组成
 - 悬挂引用、控制流和 colocation 原子性；
 - 跨目标数据边、控制边、resource/variant 与自定义算子约束；有契约的自定义算子以契约声明的输出 dtype 作为跨边界证据，并记录 info 条目；
 - 边界 dtype、shape 和端口证据；dtype 由 `reader/tensors.py::observed_dtype()` 统一解析（节点证据 → 已注册 OpDef），切分与通信同源，校验器再按消费端 OpDef 核对；
-- 调用区域 DAG。`host 前处理 → device → host 后处理` 是合法链，只有真实区域依赖成环才拒绝。
+
+静态切分允许数据依赖跨设备后返回原设备，不检查收缩后的区域图是否有环；通信阶段独立检查调用区域是否可调度。
 
 任何 error 都阻止通信和写出，warning 保留为可审计诊断。
 
@@ -211,7 +212,7 @@ manifest 的顶层 `interface` 记录接口来源、签名名和规范化映射�
 `docs/design/` 目录已移除；长期保留的决策依据由本节和模块文档承接。
 
 - 显式接口不注入合成 SignatureDef：caller 由通信转换器按 `CommunicationPlan.interface` 重建 `serving_default`，callee 只保留调用签名，避免签名与真实图接口不一致。
-- resolver 只提出候选：`validate` 从原图和配置独立重算覆盖、互斥、原子性、边界与区域 DAG；任何 error 阻止通信与写出。
+- resolver 只提出候选：`validate` 从原图和配置独立重算覆盖、互斥、原子性与边界；任何 error 阻止通信与写出。
 - 审计身份固定：manifest 绑定模型哈希、计划哈希和接口映射哈希；静态阶段 `runtime_ready` 与 `numerically_validated` 固定为 false，`deployable=false`。
 - Hardware 是公共 rich v1 事实源：保留实际设备类型、资源字段、物理机器和有向链路；Scope 只接受 CPU/GPU 子集，并在 `machine_id + devices[].units` 中记录归属。能力未知时不做设备替换或兼容推断，支持范围见 [scope 模块](modules/partition/scope.md)。
 - 自定义算子用契约文件而不是加载算子库或改写模型：`tf.load_op_library()` 要求与规划进程 ABI 匹配的 `.so` 并在规划期执行客户代码，给节点补 `OutputTypes` 会修改输入模型，把有契约的算子改归类为 `standard` 会丢失外部声明的审计信息。契约只在节点缺少 `OutputTypes` 时生效，矛盾即报错，已注册算子不受影响；来源与所读内容的 SHA256 记入 manifest。独立校验按消费端 OpDef 核对契约类型，数据边、端口范围、类型一致三者同时成立才记为跨边界证据；计划记录所用契约，供通信与写出复用。
