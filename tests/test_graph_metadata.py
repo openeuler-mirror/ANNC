@@ -26,6 +26,8 @@ class TensorReferenceTests(unittest.TestCase):
         self.assertEqual(tensor_node("plain"), "plain")
         self.assertEqual(tensor_port("scope/producer:3"), 3)
         self.assertEqual(tensor_port("plain"), 0)
+        self.assertEqual(tensor_port("2"), 0)
+        self.assertEqual(tensor_port("2:0"), 0)
         self.assertEqual(tensor_port("producer:unknown"), 0)
         present = {"boundary", "original"}
         placeholders = {"boundary"}

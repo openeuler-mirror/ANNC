@@ -108,8 +108,13 @@ def bind_saved_model(data: bytes, plan, target_id: str, bindings, hardware):
     placed = {}
     generated_nodes = []
     graph = meta.graph_def
+    functions = {function.signature.name: function for function in graph.library.function}
     for node in graph.node:
         if node.name in unresolved:
+            if _function_refs(node, functions):
+                node.device = generated_device
+                placed[node.name] = generated_device
+                generated_nodes.append(node.name)
             continue
         if node.name in owned:
             device = mapping[logical[node.name]]
@@ -118,14 +123,30 @@ def bind_saved_model(data: bytes, plan, target_id: str, bindings, hardware):
             generated_nodes.append(node.name)
         node.device = device
         placed[node.name] = device
-    functions = {function.signature.name: function for function in graph.library.function}
+    _check_colocation_devices(graph, placed)
     function_devices = {}
     pending = []
     for node in graph.node:
         refs = _function_refs(node, functions)
-        if refs and node.name not in placed:
-            raise DeviceBindingError('shared snapshot calls a function without a unique activated device')
-        pending.extend((ref, placed[node.name], ()) for ref in refs)
+        pending.extend((ref, placed[node.name], ()) for ref in refs if node.name in placed)
+    while pending:
+        name, device, chain = pending.pop()
+        if name not in functions or name in chain:
+            raise DeviceBindingError(f'unknown or recursive function placement: {name!r}')
+        previous = function_devices.get(name)
+        if previous is not None:
+            if previous != device:
+                raise DeviceBindingError(f'function {name!r} is called from multiple devices')
+            continue
+        function_devices[name] = device
+        for node in functions[name].node_def:
+            node.device = device
+            pending.extend((ref, device, (*chain, name)) for ref in _function_refs(node, functions))
+    # SavedObjectGraph functions are callable trackable methods even when no
+    # retained GraphDef node calls them. Keep their FunctionDefs loadable too.
+    for name in meta.object_graph_def.concrete_functions:
+        if name not in function_devices:
+            pending.append((name, generated_device, ()))
     while pending:
         name, device, chain = pending.pop()
         if name not in functions or name in chain:
@@ -156,6 +177,44 @@ def bind_saved_model(data: bytes, plan, target_id: str, bindings, hardware):
         'generated_nodes': sorted(generated_nodes),
         'node_devices': dict(sorted(placed.items())),
         'function_devices': dict(sorted(function_devices.items())),
-        'unresolved_shared_nodes': sorted(unresolved & {node.name for node in graph.node}),
+        'unresolved_shared_nodes': sorted(
+            (unresolved & {node.name for node in graph.node}) - set(placed)),
     }
     return output, artifact
+
+
+def _check_colocation_devices(graph, placed):
+    """Reject a binding that contradicts a retained loc:@ device group."""
+    nodes = {node.name: node for node in graph.node}
+    checked = set()
+    for node in graph.node:
+        classes = node.attr.get('_class')
+        if classes is None:
+            continue
+        for value in classes.list.s:
+            if not value.startswith(b'loc:@'):
+                continue
+            other_name = value[5:].decode('utf-8', errors='replace')
+            other = nodes.get(other_name)
+            if other is None:
+                raise DeviceBindingError(
+                    f'colocation group references missing node {other_name!r}')
+            pair = tuple(sorted((node.name, other_name)))
+            if pair in checked or not (node.name in placed or other_name in placed):
+                continue
+            checked.add(pair)
+            first = placed.get(node.name, node.device)
+            second = placed.get(other_name, other.device)
+            if not first or not second:
+                raise DeviceBindingError(
+                    f'colocation group {pair!r} includes a node without a concrete device')
+            try:
+                first = local_device(first)
+                second = local_device(second)
+            except DeviceBindingError as exc:
+                raise DeviceBindingError(
+                    f'colocation group {pair!r} includes a node without a concrete device') from exc
+            if first != second:
+                raise DeviceBindingError(
+                    f'colocation group {pair!r} binds nodes to different devices: '
+                    f'{first} and {second}')

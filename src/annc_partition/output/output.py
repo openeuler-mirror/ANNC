@@ -65,11 +65,16 @@ class SideSummary:
 @dataclass(frozen=True)
 class _StaticSideSummary(SideSummary):
     boundary_input_map: tuple[tuple[str, str], ...] = ()
+    boundary_input_shapes: tuple[tuple[str, tuple | None], ...] = ()
 
     def to_json_dict(self) -> dict[str, Any]:
         return {
             **super().to_json_dict(),
             "boundary_input_map": dict(self.boundary_input_map),
+            "boundary_input_shapes": {
+                name: list(shape) if shape is not None else None
+                for name, shape in self.boundary_input_shapes
+            },
         }
 
 
@@ -368,16 +373,19 @@ def _static_side_model(
     boundary_inputs = tuple(sorted({
         _tensor_node(ref) for ref in boundary_input_map.values()
     }))
+    boundary_shapes = _boundary_shapes(plan, side, set(boundary_input_map))
     compute_nodes = plan.candidate.side_nodes(side)
     present = (
         set(compute_nodes)
         | set(plan.candidate.shared_infrastructure_nodes)
         | set(boundary_inputs)
     )
-    removed = _filter_signatures(meta, present)
-    removed_collections = filter_collections(
+    removed = _filter_signatures(meta, present, boundary_input_map)
+    _remove_signature_object_graph_refs(meta, removed)
+    removed_assets = _filter_asset_metadata(meta, present)
+    removed_collections = tuple(sorted(set(removed_assets) | set(filter_collections(
         meta, present, check_placeholder_ports=True
-    )
+    ))))
     data = saved_model.SerializeToString(deterministic=True)
     summary = _StaticSideSummary(
         saved_model_sha256=hashlib.sha256(data).hexdigest(),
@@ -389,6 +397,7 @@ def _static_side_model(
         signatures_removed=tuple(sorted(removed)),
         collections_removed=removed_collections,
         boundary_input_map=tuple(sorted(boundary_input_map.items())),
+        boundary_input_shapes=tuple(sorted(boundary_shapes.items())),
     )
     return data, summary
 
@@ -410,7 +419,7 @@ def _static_side_graph_def(
     if source.HasField("versions"):
         graph_def.versions.CopyFrom(source.versions)
 
-    boundary_dtypes: dict[str, str] = {}
+    boundary_specs: dict[str, tuple[str, tuple | None]] = {}
     for edge in plan.candidate.boundary_edges:
         if edge.target_side != side or edge.source in keep:
             continue
@@ -423,15 +432,20 @@ def _static_side_graph_def(
             raise OutputError(
                 f"{side}: boundary tensor {edge.tensor!r} has no known dtype"
             )
-        boundary_dtypes.setdefault(
-            f"{edge.source}:{_tensor_port(edge.tensor)}", edge.dtype
-        )
+        tensor = f"{edge.source}:{_tensor_port(edge.tensor)}"
+        previous = boundary_specs.get(tensor)
+        signature = (edge.dtype, edge.shape)
+        if previous is not None and previous != signature:
+            raise OutputError(
+                f"{side}: boundary tensor {tensor!r} has conflicting dtype or shape"
+            )
+        boundary_specs[tensor] = signature
 
     # One Placeholder has one output. Preserve port zero's old name and give
     # every other boundary tensor its own collision-free node in the copy.
     reserved = {node.name for node in source.node}
     boundary_input_map = {}
-    for tensor, dtype in sorted(boundary_dtypes.items()):
+    for tensor, (dtype, shape) in sorted(boundary_specs.items()):
         producer, _, port = tensor.rpartition(":")
         name = producer
         if port != "0":
@@ -445,6 +459,12 @@ def _static_side_graph_def(
         node.name = name
         node.op = "Placeholder"
         node.attr["dtype"].type = dtypes.as_dtype(dtype).as_datatype_enum
+        shape_proto = node.attr["shape"].shape
+        if shape is None:
+            shape_proto.unknown_rank = True
+        else:
+            for dimension in shape:
+                shape_proto.dim.add().size = -1 if dimension is None else dimension
         boundary_input_map[tensor] = f"{name}:0"
 
     for node in graph_def.node:
@@ -508,9 +528,23 @@ def _remap_boundary_metadata(meta: Any, mapping: dict[str, str]) -> None:
     for collection in meta.collection_def.values():
         for index, ref in enumerate(collection.node_list.value):
             collection.node_list.value[index] = remap(ref)
+    for asset in meta.asset_file_def:
+        if asset.tensor_info.WhichOneof("encoding") == "name":
+            asset.tensor_info.name = remap(asset.tensor_info.name)
+    collection = meta.collection_def.get("saved_model_assets")
+    if collection is not None:
+        from tensorflow.core.protobuf import meta_graph_pb2
+
+        for packed in collection.any_list.value:
+            asset = meta_graph_pb2.AssetFileDef()
+            if packed.Unpack(asset) and asset.tensor_info.WhichOneof("encoding") == "name":
+                asset.tensor_info.name = remap(asset.tensor_info.name)
+                packed.Pack(asset)
 
 
-def _filter_signatures(meta: Any, present: set[str]) -> list[str]:
+def _filter_signatures(
+    meta: Any, present: set[str], boundary_input_map: dict[str, str] | None = None
+) -> list[str]:
     placeholders = {
         node.name for node in meta.graph_def.node
         if node.op in {"Placeholder", "PlaceholderWithDefault"}
@@ -532,10 +566,143 @@ def _filter_signatures(meta: Any, present: set[str]) -> list[str]:
             else:
                 references.append(info.name)
         if all(_reference_present(ref, present, placeholders) for ref in references):
+            _add_boundary_signature_inputs(signature, meta, boundary_input_map or {})
             continue
         removed.append(key)
         del meta.signature_def[key]
     return removed
+
+
+def _add_boundary_signature_inputs(
+    signature: Any, meta: Any, boundary_input_map: dict[str, str]
+) -> None:
+    """Expose the local Placeholder inputs needed to execute this signature."""
+    nodes = {node.name: node for node in meta.graph_def.node}
+    existing_names = {info.name for info in signature.inputs.values()}
+    required_nodes = _signature_output_dependencies(signature, nodes)
+    for index, (_, ref) in enumerate(sorted(boundary_input_map.items())):
+        if ref in existing_names:
+            continue
+        node_name = _tensor_node(ref)
+        if node_name not in required_nodes:
+            continue
+        node = nodes.get(node_name)
+        if node is None:
+            continue
+        key = f"annc_boundary_{index}"
+        suffix = 0
+        while key in signature.inputs:
+            suffix += 1
+            key = f"annc_boundary_{index}_{suffix}"
+        info = signature.inputs[key]
+        info.name = ref
+        info.dtype = node.attr["dtype"].type
+        if "shape" in node.attr:
+            info.tensor_shape.CopyFrom(node.attr["shape"].shape)
+        existing_names.add(ref)
+
+
+def _signature_output_dependencies(signature: Any, nodes: dict[str, Any]) -> set[str]:
+    """Return graph nodes on data/control paths to this signature's outputs."""
+    pending = []
+    for info in signature.outputs.values():
+        if info.WhichOneof("encoding") == "coo_sparse":
+            pending.extend((
+                info.coo_sparse.values_tensor_name,
+                info.coo_sparse.indices_tensor_name,
+                info.coo_sparse.dense_shape_tensor_name,
+            ))
+        elif info.WhichOneof("encoding") == "name":
+            pending.append(info.name)
+    dependencies = set()
+    while pending:
+        name = _tensor_node(pending.pop())
+        if name in dependencies or name not in nodes:
+            continue
+        dependencies.add(name)
+        pending.extend(nodes[name].input)
+    return dependencies
+
+
+def _remove_signature_object_graph_refs(meta: Any, removed: list[str]) -> None:
+    """Keep the TF2 trackable signature map in sync with retained SignatureDefs."""
+    if not removed or not meta.HasField("object_graph_def"):
+        return
+    removed = set(removed)
+    graph = meta.object_graph_def
+    for node in graph.nodes:
+        if not node.HasField("user_object") or node.user_object.identifier != "signature_map":
+            continue
+        children = [child for child in node.children if child.local_name not in removed]
+        dependencies = [item for item in node.dependencies if item.local_name not in removed]
+        del node.children[:]
+        node.children.extend(children)
+        del node.dependencies[:]
+        node.dependencies.extend(dependencies)
+
+
+def _filter_asset_metadata(meta: Any, present: set[str]) -> tuple[str, ...]:
+    """Drop asset declarations whose filepath tensor is absent from this side."""
+    from tensorflow.core.protobuf import meta_graph_pb2
+
+    placeholders = {
+        node.name for node in meta.graph_def.node
+        if node.op in {"Placeholder", "PlaceholderWithDefault"}
+    }
+    kept_assets = []
+    for asset in meta.asset_file_def:
+        if _reference_present(asset.tensor_info.name, present, placeholders):
+            kept_assets.append(asset)
+    del meta.asset_file_def[:]
+    meta.asset_file_def.extend(kept_assets)
+
+    removed = []
+    collection = meta.collection_def.get("saved_model_assets")
+    if collection is not None:
+        kept = []
+        for packed in collection.any_list.value:
+            asset = meta_graph_pb2.AssetFileDef()
+            if packed.Unpack(asset):
+                if _reference_present(asset.tensor_info.name, present, placeholders):
+                    kept.append(packed)
+            else:
+                kept.append(packed)
+        del collection.any_list.value[:]
+        collection.any_list.value.extend(kept)
+        if not kept:
+            del meta.collection_def["saved_model_assets"]
+            removed.append("saved_model_assets")
+
+    collection = meta.collection_def.get("asset_filepaths")
+    if collection is not None:
+        before = len(collection.node_list.value)
+        kept = [
+            ref for ref in collection.node_list.value
+            if _reference_present(ref, present, placeholders)
+        ]
+        del collection.node_list.value[:]
+        collection.node_list.value.extend(kept)
+        if not kept and before:
+            del meta.collection_def["asset_filepaths"]
+            removed.append("asset_filepaths")
+    return tuple(sorted(removed))
+
+
+def _boundary_shapes(
+    plan: ValidatedPlan, side: str, boundary_tensors: set[str]
+) -> dict[str, tuple | None]:
+    shapes = {}
+    for edge in plan.candidate.boundary_edges:
+        if edge.target_side != side or edge.control:
+            continue
+        tensor = f"{edge.source}:{_tensor_port(edge.tensor)}"
+        if tensor not in boundary_tensors:
+            continue
+        previous = shapes.get(tensor)
+        if previous is not None and previous != edge.shape:
+            raise OutputError(f"{side}: boundary tensor {tensor!r} has conflicting shapes")
+        shapes[tensor] = edge.shape
+    return shapes
 
 
 def _copy_resources(source_dir: Path, side_dir: Path) -> list[dict[str, Any]]:

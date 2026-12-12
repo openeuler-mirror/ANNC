@@ -27,8 +27,8 @@ def tensor_node(tensor: str) -> str:
 
 
 def tensor_port(tensor: str) -> int:
-    _, _, port = tensor.rpartition(":")
-    return int(port) if port.isdigit() else 0
+    _, separator, port = tensor.rpartition(":")
+    return int(port) if separator and port.isdigit() else 0
 
 
 def reference_present(
