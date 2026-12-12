@@ -4,14 +4,14 @@
 
 ## 项目边界
 
-- 本项目面向 TensorFlow 2.20 SavedModel，提供多目标切分、独立校验、默认 `AnncRemoteCall` 通信插入与可审计产物；不保留 Placeholder-only 或 legacy 外置 callee 产物路径。
+- 本项目面向 TensorFlow 2.20 SavedModel，提供多目标切分、独立校验、默认 `AnncRemoteCall` 通信插入与可审计产物；库 API 可显式请求静态 Placeholder 导出，CLI 始终生成通信产物。
 - 当前输入为单个 `saved_model.pb`；通信计划与 caller/callee 图变换已经实现，只有静态证据时必须保持 `deployable=false`。公开接口自动选择 `serving_default` 或唯一 SignatureDef；零签名模型可使用 PartitionSpec v6 的 `model.interface` 内联声明，已有签名时不可覆盖，仍不接受独立接口映射文件。
 - 首版运行时只引入 gRPC 请求/响应、`AnncRemoteCall` C++ 算子与两个容器所需的最小运行时。静态规划提供 `scope`、`sketch` 和 `sketch-v2` 启发式，Sketch 通过可选的预编译 Python 扩展生成候选切分方案。首版不引入运行时 profiling、模型编译后端、通用插件系统或隐式外部服务调用。
 - 仓库提交只包含开源模型相关内容：提交信息、代码、测试、示例与文档统一使用公开开源模型，任何客户相关模型信息均不进入仓库。
 
 ## 核心架构
 
-- 主流程保持 `reader → partition → validate → communication → output`，公共 API 由各模块的 `__init__.py` 导出；CLI 始终执行推理活性剪枝与通信插入，两目标以外的通信留待后续扩展并明确报错。
+- 主流程保持 `reader → partition → validate → communication → output`，公共 API 由各模块的 `__init__.py` 导出；CLI 始终执行推理活性剪枝与通信插入，库输出 API 允许显式省略 `ConnectedPlan` 以写出静态分区，两目标以外的通信留待后续扩展并明确报错。
 - `reader` 以原始字节为事实源，不修改输入；`partition` 只生成切分方案；`validate` 独立重算合法性；`communication` 只生成部署无关的计划与独立模型副本；`output` 只写经过校验的计划。
 - 启发式只提供候选方案，不能替代独立校验；静态 `inspect` 只解析 protobuf，不加载、初始化或执行图。
 - 自定义算子、控制流、变量与资源操作默认不得跨切分边界；共享基础设施按既有闭包规则保留，例外必须有明确证据。

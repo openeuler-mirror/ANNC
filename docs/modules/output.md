@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-07
+updated: 2026-12-11
 tags: [module, output, artifacts]
 related:
   - README.md
@@ -17,17 +17,18 @@ related:
 
 ## 1. 职责与边界
 
-`output/` 把通信复核通过的 `ConnectedPlan` 原子写为两份独立 SavedModel 与完整审计产物，并生成查看器所需的图拓扑 JSON。它负责目录校验、资源复制、哈希记录与发布。
+`output/` 原子写出经独立校验的分区模型与完整审计产物，并生成查看器所需的图拓扑 JSON。库调用方可以显式请求带本地设备绑定的静态 Placeholder 模型，也可以传入 `ConnectedPlan` 写出通信模型；CLI 始终走通信路径。
 
-- 输入：`SavedModelFile`、`ValidatedPlan`、`ConnectedPlan`、输出目录。
-- 输出：`<target>/saved_model.pb`、`variables/`、`assets/`、`assets.extra/` 与五份 JSON。
-- 边界：本模块写文件与计算哈希；合法性已由 validate 与 communication 判定。
+- 输入：`SavedModelFile`、`ValidatedPlan`、可选 `ConnectedPlan`、输出目录；静态路径还需 `device_bindings`。
+- 输出：每个 target 的 `saved_model.pb` 和资源；静态路径另有 `device-binding.json`，通信路径有 `communication-plan.json`。
+- 边界：本模块写文件与计算哈希；分区合法性由 validate 判定，通信合法性由 communication 判定。
 
 ## 2. 目录与关键文件
 
 | 文件 | 角色 |
 |---|---|
-| `output/output.py` | `write_partitioned_model()`、`SideSummary`、`OutputError`；目录校验、资源复制、manifest。 |
+| `output/output.py` | `write_partitioned_model()`、`SideSummary`、`OutputError`；静态裁图、目录校验、资源复制、manifest。 |
+| `output/deployment.py` | 静态路径的显式 Hardware/设备映射检查、NodeDef 与可达函数绑定、`device-binding.json`。 |
 | `output/viewer.py` | `build_model_graph()`、`build_partition_graph()`、`model_graph_bytes()`、`partition_graph_bytes()`。 |
 | `output/__init__.py` | 导出公共函数与类型。 |
 
@@ -39,15 +40,17 @@ related:
 write_partitioned_model(model, plan, output_dir, connected=connected)
 ```
 
-处理顺序：
+`connected` 是仅限关键字的可选参数，默认 `None`。只有 `connected is None` 时使用静态路径；传入 `ConnectedPlan` 时原样写入其模型字节和通信审计产物，不绑定设备或生成 `device-binding.json`。CLI 显式传入 `ConnectedPlan`，通信生成或校验失败时直接报错。
 
-1. 校验输出目录：与输入模型目录不同、存在时为目录、已存在时必须为空。
-2. 在父目录创建 `.<name>.tmp-<pid>` 暂存目录。
-3. 按 `ConnectedPlan.models` 逐个写出 `saved_model.pb`，复制 `variables/`、`assets/`、`assets.extra/` 并记录每个文件的 SHA256。
-4. 写出 `partition-spec.json`、`validation-report.json`、`partition-graph.json`、`communication-plan.json`、`output-manifest.json`。
-5. 通过 `os.replace()` 原子发布；任一步失败时删除暂存目录。
+输出目录须与输入目录不同且不存在或为空。两条路径共用资源复制、哈希、manifest/staging 与原子发布流程；失败时清理暂存目录。
 
-### 3.2 产物
+### 3.2 显式静态导出
+
+静态路径要求 `ValidatedPlan`，使用其绑定的模型和 `hardware`，并要求显式 `device_bindings` 覆盖目标机器与设备组。每个 target 保留自身计算节点和共享基础设施；跨 target 的普通张量输入改成 Placeholder，同机设备组间的边保持本地连接。未知 dtype 与控制边明确报错，shape 未知时不补造信息。
+
+边界端口零沿用生产者名，非零端口使用避开源节点名的 `annc_boundary/<producer>/port_<n>` 名称，并同步改写节点输入、dense/sparse SignatureDef 和 node-list Collection 引用。静态 manifest 记录边界映射和设备绑定摘要，静态输出不生成通信计划，`deployable=false`。
+
+### 3.3 产物
 
 ```text
 out-connected/
@@ -60,7 +63,7 @@ out-connected/
 └── output-manifest.json       # 哈希链、剪枝、通信摘要与 deployable=false
 ```
 
-### 3.3 manifest 结构
+### 3.4 manifest 结构
 
 | 键 | 内容 |
 |---|---|
@@ -72,13 +75,14 @@ out-connected/
 | `sides` | 每侧 `saved_model_sha256`、计算/基础设施节点数、边界输入、删除的签名与 collection。 |
 | `resources` | 每侧资源文件路径、大小与 SHA256。 |
 | `communication` | 计划哈希、call 列表、callee 身份、模型哈希与四态状态。 |
+| `device_bindings` | 仅静态产物记录每侧机器、逻辑到本地设备映射及绑定文件哈希。 |
 | `pruning` | 删除节点数与删除名单哈希；无删除时省略。 |
 | `custom_ops` | 自定义算子契约的来源路径（文件或目录）、所读取内容的 SHA256 与算子名单；默认取计划携带的契约，计划没有契约时省略。 |
 | `notes` | 静态结论边界与部署提示；使用契约时追加一行说明。 |
 
 `communication.states` 固定记录 `partition_validated=true`、`communication_validated=true`、`runtime_ready=false`、`numerically_validated=false`；后两项由真实执行报告独立更新。
 
-### 3.4 查看器 JSON
+### 3.5 查看器 JSON
 
 - `build_model_graph()` / `model_graph_bytes()`：未切分原始图的完整拓扑、`kind: "source"`、图哈希与 tags。
 - `build_partition_graph()` / `partition_graph_bytes()`：切分结果的节点、边、目标归属与 shared 标记，供 `partition-graph.json` 与查看器使用。
@@ -106,12 +110,13 @@ out-connected/
 
 | 测试文件 | 覆盖内容 |
 |---|---|
-| `tests/test_output.py` | 目录校验、双侧写出、manifest、资源复制、原子发布、确定性。 |
+| `tests/test_static_output.py` | 静态设备绑定、边界 Placeholder 与元数据映射、manifest、资源复制及失败路径。 |
+| `tests/test_output.py` | ConnectedPlan 原始字节、双侧写出、通信 manifest、资源与原子发布。 |
 | `tests/test_custom_ops.py` | manifest 的 `custom_ops` 键与 `notes` 说明在有无描述时的差别。 |
 | `tests/test_viewer.py`、`tests/test_viewer_html.py` | 图 JSON 完整性、哈希一致性与查看器契约。 |
 
 ```bash
-python -m unittest tests.test_output tests.test_viewer tests.test_viewer_html -v
+python -m unittest tests.test_graph_metadata tests.test_static_output tests.test_output -v
 ```
 
 ## 7. 关联项

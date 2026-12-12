@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from annc_partition.common.errors import CommunicationTransformError
+from annc_partition.common.graph_metadata import filter_collections as _filter_collections
 from annc_partition.communication.plan import (
     CallOutput,
     CommunicationPlan,
@@ -24,22 +25,6 @@ from annc_partition.partition.partition import ValidatedPlan
 from annc_partition.reader.reader import SavedModelFile
 
 logger = logging.getLogger(__name__)
-
-_VALUE_COLLECTIONS = frozenset(
-    {
-        "variables",
-        "trainable_variables",
-        "local_variables",
-        "model_variables",
-        "global_step",
-        "asset_filepaths",
-        "saved_model_assets",
-        "saved_model_main_op",
-        "legacy_init_op",
-        "serving_init_op",
-        "table_initializer",
-    }
-)
 
 _PREDICT_METHOD = "tensorflow/serving/predict"
 
@@ -409,108 +394,3 @@ def _reject_dangling(graph_def: Any, side: str) -> None:
 
 def _original_signatures(source: SavedModelFile) -> tuple[str, ...]:
     return tuple(sorted(source.meta_graph.signature_def))
-
-
-def _filter_collections(meta: Any, present: set[str]) -> tuple[str, ...]:
-    from tensorflow.core.protobuf import control_flow_pb2
-
-    context_protos = {
-        "cond_context": control_flow_pb2.CondContextDef,
-        "while_context": control_flow_pb2.WhileContextDef,
-    }
-    removed: list[str] = []
-    for key in list(meta.collection_def):
-        if key in _VALUE_COLLECTIONS:
-            continue
-        collection = meta.collection_def[key]
-        if key in context_protos:
-            kept_contexts = []
-            for raw in collection.bytes_list.value:
-                message = context_protos[key]()
-                try:
-                    message.ParseFromString(raw)
-                except Exception:
-                    kept_contexts.append(raw)
-                    continue
-                refs = _control_flow_refs(message)
-                if all(_tensor_node(ref) in present for ref in refs):
-                    kept_contexts.append(raw)
-            del collection.bytes_list.value[:]
-            collection.bytes_list.value.extend(kept_contexts)
-            if _collection_is_empty(collection):
-                removed.append(key)
-                del meta.collection_def[key]
-            continue
-        kept_nodes = [
-            name
-            for name in collection.node_list.value
-            if _tensor_node(name) in present
-        ]
-        if kept_nodes:
-            del collection.node_list.value[:]
-            collection.node_list.value.extend(kept_nodes)
-        elif collection.node_list.value:
-            del collection.node_list.value[:]
-        kept_bytes = [
-            value
-            for value in collection.bytes_list.value
-            if _keep_bytes_entry(value, present)
-        ]
-        if len(kept_bytes) != len(collection.bytes_list.value):
-            del collection.bytes_list.value[:]
-            collection.bytes_list.value.extend(kept_bytes)
-        if _collection_is_empty(collection):
-            removed.append(key)
-            del meta.collection_def[key]
-    return tuple(sorted(removed))
-
-
-def _tensor_node(tensor: str) -> str:
-    return tensor.lstrip("^").rsplit(":", 1)[0]
-
-
-def _control_flow_refs(message: Any) -> set[str]:
-    refs: set[str] = set()
-    for field, value in message.ListFields():
-        if field.name in {"context_name", "branch"}:
-            continue
-        if field.type in (field.TYPE_STRING, field.TYPE_BYTES):
-            if isinstance(value, str) and value:
-                refs.add(value)
-        elif field.type == field.TYPE_MESSAGE:
-            if field.is_repeated:
-                if field.message_type.GetOptions().map_entry:
-                    for key, item in value.items():
-                        if isinstance(key, str) and key:
-                            refs.add(key)
-                        if isinstance(item, str) and item:
-                            refs.add(item)
-                else:
-                    for item in value:
-                        refs.update(_control_flow_refs(item))
-            else:
-                refs.update(_control_flow_refs(value))
-    return refs
-
-
-def _keep_bytes_entry(value: bytes, present: set[str]) -> bool:
-    try:
-        text = value.decode("utf-8")
-    except UnicodeDecodeError:
-        return True
-    base = text.lstrip("^").rsplit(":", 1)[0]
-    if base == text and ":" not in text and "/" not in text:
-        return True
-    return base in present
-
-
-def _collection_is_empty(collection: Any) -> bool:
-    return not any(
-        (
-            collection.node_list.value,
-            collection.bytes_list.value,
-            collection.int64_list.value,
-            collection.float_list.value,
-            collection.any_list.value,
-        )
-    )

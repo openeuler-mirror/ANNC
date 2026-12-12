@@ -41,6 +41,22 @@ def gpu_fixture_hardware():
     })
 
 
+def fixture_bindings(plan, hardware=None):
+    bindings = {}
+    for target in plan.candidate.spec.targets:
+        devices = {}
+        for index, group in enumerate(target.devices):
+            kind = "CPU" if hardware is None else next(
+                item.type for item in hardware.devices if item.id == group.device_id
+            ).upper()
+            devices[group.device_id] = f"/device:{kind}:{index}"
+        bindings[target.machine_id] = {
+            "devices": devices,
+            "generated_device_id": target.devices[0].device_id,
+        }
+    return bindings
+
+
 def complete_spec(model, selections, host="cpu", tags=("serve",)):
     """Construct complete node ownership for a synthetic graph, including host inputs."""
     view = GraphView.from_graph_def(model.graph_def)

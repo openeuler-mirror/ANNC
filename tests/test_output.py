@@ -92,6 +92,25 @@ class OutputTests(unittest.TestCase):
             hashlib.sha256(graph_path.read_bytes()).hexdigest(),
         )
 
+    def test_connected_writer_preserves_model_bytes_without_static_bindings(self):
+        model = SavedModelReader().read(
+            write_inference_model(self.directory, ACYCLIC_PIPELINE)
+        )
+        plan = GraphPartitioner().design(
+            model, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware())
+        )
+        connected = CommunicationInserter().insert(model, plan)
+        output = write_partitioned_model(
+            model, plan, self.directory / "connected-bytes", connected=connected
+        )
+
+        manifest = json.loads((output / "output-manifest.json").read_text())
+        self.assertNotIn("device_bindings", manifest)
+        for item in connected.models:
+            side = output / item.target
+            self.assertEqual((side / "saved_model.pb").read_bytes(), item.saved_model_bytes)
+            self.assertFalse((side / "device-binding.json").exists())
+
     def test_shared_infrastructure_is_kept_on_both_sides(self):
         nodes = [
             {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
