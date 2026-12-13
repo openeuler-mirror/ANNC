@@ -59,6 +59,28 @@ class ScopeLivenessTests(ScopeModelTestCase):
         self.assertEqual(result.inactive, {"dead"})
         self.assertEqual(meta.SerializeToString(deterministic=True), before)
 
+    def test_opaque_payload_matches_complete_tensor_tokens_without_short_substrings(self):
+        model = self.model([node("request", "Placeholder"),
+                            node("result", "Identity", "request"),
+                            node("metadata/value", "Const"), node("value", "Const"),
+                            node("a", "Const"), node("b", "Const"), node("data", "Const"),
+                            node("data_value", "Const")])
+        meta = model.meta_graph
+        meta.signature_def["serving_default"].outputs["result"].name = "result:0"
+        meta.collection_def["opaque"].bytes_list.value.extend([
+            b"serialized metadata/value:0; data_value; random\x00a\xff",
+            b"control reference ^a",
+            b"tensor reference b:0",
+        ])
+
+        result = analyze_live_nodes(self.graph(model), meta)
+
+        self.assertIn("metadata/value", result.live)
+        self.assertIn("data_value", result.live)
+        self.assertIn("a", result.live)
+        self.assertIn("b", result.live)
+        self.assertEqual(result.inactive, {"value", "data"})
+
     def test_without_serving_outputs_active_input_components_remain_live(self):
         model = self.model([node("request", "Placeholder"), node("work", "Identity", "request"),
                             node("potential_feed", "Identity"), node("dead", "Const")])

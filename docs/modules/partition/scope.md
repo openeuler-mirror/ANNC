@@ -69,7 +69,7 @@ annc-partition model/saved_model.pb -c out/partition-spec.json \
 
 CLI 后续通信当前支持两个目标，因此可执行的自动切分需要恰好两台机器形成目标。其他目标数量仍可由库做静态候选分析，但不能通过 CLI 通信阶段。
 
-新增分析 API 可独立调用，现有 `analyze_scopes()`、`place_scopes()` 和默认生成入口继续使用当前算法。`analyze_live_nodes(view, meta_graph)` 保留签名、collection、SaverDef、asset、未知或有副作用算子关联的整个无向连通分量；只把无引用的纯计算分量记为 `inactive`。无签名输出且没有活跃核心时保留全图。
+新增分析 API 可独立调用，现有 `analyze_scopes()`、`place_scopes()` 和默认生成入口继续使用当前算法。`analyze_live_nodes(view, meta_graph)` 保留签名、可解析的 collection 引用、SaverDef、asset、未知或有副作用算子关联的整个无向连通分量；不透明 bytes/Any payload 只按完整节点名或张量引用 token 识别，单字符节点名需带控制前缀或输出端口。只把无引用的纯计算分量记为 `inactive`。无签名输出且没有活跃核心时保留全图。
 
 `analyze_hard_units(model, policy, graph=None)` 构造不可变硬单元：按原图节点的真实直接父 scope 分组，根节点单独成组，再按控制、原始状态与其他 `same_partition` 事实闭合。共置只产生 `same_device` 等式。返回的 `ScopeAnalysis` 增加 `inactive_nodes` 与 `base_scope_count`；每个 `SelectedUnit` 记录 `source_scopes`、自身算子 `hint_evidence`、`hint_reason` 和可选 `explicit_preference`。中性算子不投票，混合或无提示保持 `unknown`，提示不会从邻居借用。已有字段的构造方式保留，新增字段均有默认值。
 

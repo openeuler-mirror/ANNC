@@ -1,10 +1,16 @@
 """Conservative filtering of disconnected, unreferenced graph components."""
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 
 from annc_partition.reader.graph import GraphView, shared_infrastructure_nodes
+
+
+_PAYLOAD_REF_TOKEN = re.compile(
+    rb"(?<![A-Za-z0-9_./:-])(\^)?([A-Za-z0-9_./-]+)(?::([0-9]+))?(?![A-Za-z0-9_./:-])"
+)
 
 
 @dataclass(frozen=True)
@@ -21,6 +27,7 @@ def analyze_live_nodes(view: GraphView, meta_graph) -> LiveNodes:
     graph because the intended fetches are unknown.
     """
     names = set(view.nodes)
+    encoded_node_names = {name.encode("utf-8"): name for name in names}
     signature_roots = set()
     has_signature_output = False
     metadata_roots = set()
@@ -37,7 +44,7 @@ def analyze_live_nodes(view: GraphView, meta_graph) -> LiveNodes:
                               for name in collection.node_list.value)
         payloads = [*collection.bytes_list.value,
                     *(item.value for item in collection.any_list.value)]
-        metadata_roots.update(_payload_node_refs(payloads, names))
+        metadata_roots.update(_payload_node_refs(payloads, encoded_node_names))
     saver = meta_graph.saver_def
     metadata_roots.update(_tensor_or_op_name(name, names) for name in (
         saver.filename_tensor_name, saver.save_tensor_name, saver.restore_op_name
@@ -135,11 +142,20 @@ def _tensor_or_op_name(value: str, names: set[str]) -> str | None:
     return value.lstrip("^").split(":", 1)[0] if value.lstrip("^").split(":", 1)[0] in names else None
 
 
-def _payload_node_refs(payloads, names: set[str]) -> set[str]:
+def _payload_node_refs(payloads, encoded_node_names: dict[bytes, str]) -> set[str]:
+    """Find complete op/tensor-reference tokens in opaque serialized bytes.
+
+    Scan each payload once instead of searching it once per graph node. A
+    one-character node name is accepted only with an explicit control or
+    output-port marker so arbitrary binary bytes do not keep it alive.
+    """
     refs = set()
-    encoded_names = sorted(((name.encode(), name) for name in names), key=lambda item: -len(item[0]))
     for payload in payloads:
-        for encoded, name in encoded_names:
-            if encoded in payload:
+        for match in _PAYLOAD_REF_TOKEN.finditer(payload):
+            control, encoded, port = match.groups()
+            if len(encoded) == 1 and not (control or port):
+                continue
+            name = encoded_node_names.get(encoded)
+            if name is not None:
                 refs.add(name)
     return refs
