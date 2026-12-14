@@ -367,7 +367,6 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
         if recover:
             result = run_recovery(staging, sources, config, live, validation=validation,
                                   op_libraries=op_libraries, blocker=recovery_blocker, verify_load=verify_load)
-            report["recovery"] = {**result, "requested_resources": requested_resources}
             report["states"].update({key: result[key] for key in EVIDENCE})
             report["states"]["runtime_ready"] = result["ok"] and result["bundle_load_verified"] and result["inference_executed"]
             if not result.get("ok") and not result.get("parameter_restore_verified"):
@@ -375,6 +374,12 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
                 variables = staging / "variables"
                 if variables.exists() and variables.resolve().parent == staging.resolve():
                     shutil.rmtree(variables)
+                (staging / "parameter-plan.json").unlink(missing_ok=True)
+                if "parameter_checkpoint_written" in result:
+                    result["parameter_checkpoint_written"] = False
+                    result["parameter_artifacts_rolled_back"] = True
+                    result.pop("startup_pending", None)
+            report["recovery"] = {**result, "requested_resources": requested_resources}
             artifact = SavedModelReader().read(str(staging / "saved_model.pb"))
             report.update(sha256=artifact.sha256, node_count=len(artifact.graph_def.node))
             report["limitations"] = ["Direct tensor bindings do not prove external-call execution semantics",

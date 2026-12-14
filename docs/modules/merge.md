@@ -179,6 +179,8 @@ Tensor 引用保留端口并执行已知 dtype/shape 校验。
 未注册操作、未知有状态操作、请求 Placeholder、资产依赖、循环依赖或覆盖其他变量的初始化会明确失败。
 启动入口依次取 `__saved_model_init_op`、`saved_model_main_op`、`legacy_init_op`，补充两侧 serving 入口。
 已知入口去除遗留变量初始化依赖并重建表初始化主入口，避免加载覆盖 checkpoint；标准主入口写变量时拒绝恢复。
+两侧各自有效的标准启动入口可以同时存在，合并时按节点去重并统一为一个加载入口。
+统一入口写入 `saved_model_main_op` 集合，避免将无输出的启动操作暴露为推理签名。
 生成入口还要检查保留节点的实际数据/控制依赖闭包；表初始化仍能到达变量写入时拒绝，不仅从检查集合中排除写入节点。
 未知私有启动入口保留并记录，不能自动宣称已经验证。
 两侧已知运行元信息合并，资产按来源隔离，复制时核对指纹，最终重建 checkpoint。复杂 Saveable 和未知资源需要适配。
@@ -188,10 +190,13 @@ Tensor 引用保留端口并执行已知 dtype/shape 校验。
 恢复流程分为三个步骤：
 
 1. 静态解析原恢复链，记录来源、参数键、切片、dtype、目标变量和共享/隔离映射。
-2. 使用独立 CPU 小图的 RestoreV2/SaveV2，逐张量写临时 checkpoint，再合并成统一 checkpoint。
+2. 使用独立 CPU 小图的 RestoreV2/SaveV2 读取张量并分批写临时 checkpoint，再合并成统一 checkpoint。
+   每批最多 256 个张量，估算数据量超过 64 MiB 时另开一批，单个超大张量单独写入。输出最多 256 个数据分片，超出时明确报错。
    输出按每个目标变量名保存完整的分片值，输出切片为空；C/G 同名来源不会覆盖，share 只写一次，isolate 分别写入。
    同步清除变量定义中来源 checkpoint 的 SaveSliceInfo，避免以后创建 Saver 时重新使用旧分组键。
-   不向 PB 写入参数 Const，工作内存受单个 checkpoint 张量、初始化依赖图及待保存初始化状态影响，不承诺固定内存上限。
+   不向 PB 写入参数 Const，工作内存受分批缓存、单个大张量及初始化状态影响。
+   标量字符串以原始字节保存和校验，包括尾随 NUL。引用变量使用原赋值节点的形状校验设置。
+   CPU 小图清除原放置和共置约束。若不同原设备上的显式共享资源名会在 CPU 小图内发生冲突，则明确拒绝。
 3. 静态添加新的恢复链、保存链及 SaverDef；在新进程中只导入标准变量与生成链，实际恢复并精确核对所有参数。
 
 默认保留两侧受支持的资产描述和启动信息，但不执行表初始化、私有资源或推理；
@@ -199,9 +204,12 @@ Tensor 引用保留端口并执行已知 dtype/shape 校验。
 `parameter-plan.json` 记录逐变量来源与生成节点；报告的 `parameter_values_verified`、`parameter_restore_verified`
 表示参数与标准恢复小图已验证，不表示完整模型加载或业务数值等价。
 未执行完整加载时，`bundle_load_verified`、`runtime_ready`、`numerically_validated` 和 `deployable` 保持 false。
+从默认完整加载的版本迁移时，依赖加载结果的脚本需显式传入 `--merge-verify-load`。
+`runtime_ready` 还要求实际执行推理。按错误阶段分流的脚本需识别 `parameter_plan`、`startup_plan`、`initialization`、`parameter_migration` 和 `parameter_verification`。
 显式完整加载通过后更新启动和加载证据；样本执行和数值比较另行记录，`deployable` 始终为 false。
 完整加载执行启动后，再逐变量精确比较 checkpoint，参数变化则报错，不将“变量已初始化”当作参数正确的证据。
 完整加载失败时，已经通过参数恢复核对的 PB/checkpoint 仍保留并报错。
+参数验证通过前发生失败时，回退 PB 并清理 checkpoint 和参数清单，报告同步更新写入状态。
 始终保留输入不可变、资源快照和原子发布约束；失败保留诊断候选并停止后续切分。
 
 `--merge-validation samples.json` 按 `serving_default` 或唯一业务签名的键绑定输入，并检查 dtype，避免有损转换。例如：

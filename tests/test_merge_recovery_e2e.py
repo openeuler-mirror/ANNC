@@ -54,7 +54,7 @@ with tf.Graph().as_default(), tf.compat.v1.Session() as session:
 """, bundle, json.dumps(inputs), json.dumps(assigned))
         return json.loads(result)
 
-    def sources(self, *, checkpoint=True, assets=False, count=3, ref_variables=False, local_mode="none", collide=False, alternate=False, partitioned=False, function_initializer=False):
+    def sources(self, *, checkpoint=True, assets=False, count=3, ref_variables=False, local_mode="none", collide=False, alternate=False, partitioned=False, function_initializer=False, review_case=""):
         run_python(self, '''
 import sys,tensorflow as tf
 from pathlib import Path
@@ -64,6 +64,7 @@ root=Path(sys.argv[1]);checkpoint=sys.argv[2]=="True";assets=sys.argv[3]=="True"
 local_mode=sys.argv[6]; collide=sys.argv[7]=="True"; alternate=sys.argv[8]=="True"
 partitioned=sys.argv[9]=="True"
 function_initializer=sys.argv[10]=="True"
+review_case=sys.argv[11]
 for alias,value in [("primary",3.),("secondary",2.)]:
  directory=root/alias;directory.mkdir()
  graph=tf.Graph()
@@ -95,6 +96,20 @@ for alias,value in [("primary",3.),("secondary",2.)]:
    if local is not None:y=y+local
    outputs.append(tf.identity(y,name="stub%d"%i if alias=="primary" else "gpu/out"))
   init=tf.group(tf.compat.v1.global_variables_initializer(),tf.compat.v1.tables_initializer(),name="init")
+  if alias=="primary" and review_case=="batch":
+   for i in range(1100):tf.compat.v1.get_variable("extra_%04d"%i,initializer=float(i))
+   tf.compat.v1.get_variable("text_state",initializer=tf.constant(b"payload"+bytes([0])))
+   init=tf.compat.v1.global_variables_initializer()
+  if alias=="primary":
+   if review_case=="cpu_collision":
+    tf.compat.v1.get_variable("other_weight",initializer=17.)
+   if review_case=="initializer":
+    anchor=tf.no_op(name="placement_anchor")
+    with tf.compat.v1.colocate_with(anchor):
+     start=tf.constant([1.,2.],name="dynamic_value")
+    tf.compat.v1.Variable(start,name="dynamic",validate_shape=False,use_resource=False)
+  if review_case in ("initializer","cpu_collision"):
+   init=tf.compat.v1.global_variables_initializer()
   tf.compat.v1.add_to_collection("serving_init_op",init)
   saver=tf.compat.v1.train.Saver(var_list=[weight] if local_mode=="global" else None) if weight is not None else None
   with tf.compat.v1.Session(graph=graph) as session:
@@ -118,6 +133,15 @@ for alias,value in [("primary",3.),("secondary",2.)]:
   if assets:
    declaration=meta.asset_file_def.add(filename="vocab.txt");declaration.tensor_info.name=asset.name;declaration.tensor_info.dtype=7
   nodes={n.name:n for n in meta.graph_def.node}
+  if review_case=="batch":
+   nodes["main_startup"]=meta.graph_def.node.add(name="main_startup",op="NoOp")
+   meta.collection_def["saved_model_main_op"].node_list.value.append("main_startup")
+  if alias=="primary" and review_case=="cpu_collision":
+   for i,name in enumerate(("weight","other_weight")):
+    nodes[name].attr["shared_name"].s=b"same_resource"
+    nodes[name].device="/CPU:%d"%i
+  if alias=="primary" and review_case=="initializer":
+   nodes["dynamic"].attr["shape"].shape.Clear()
   if alias=="primary":
    signature=tf.compat.v1.saved_model.predict_signature_def(
     {"x%d"%i:x for i,x in enumerate(features)}, {"y%d"%i:y for i,y in enumerate(outputs)})
@@ -131,7 +155,7 @@ for alias,value in [("primary",3.),("secondary",2.)]:
   model=saved_model_pb2.SavedModel(saved_model_schema_version=1);model.meta_graphs.add().CopyFrom(meta)
   model.meta_graphs[0].meta_info_def.tags[:]=["serve"]
   (directory/"saved_model.pb").write_bytes(model.SerializeToString(deterministic=True))
-''', self.root, checkpoint, assets, count, ref_variables, local_mode, collide, alternate, partitioned, function_initializer)
+''', self.root, checkpoint, assets, count, ref_variables, local_mode, collide, alternate, partitioned, function_initializer, review_case)
         self.config["calls"] = self.config["calls"][:count]
 
     def merge(self, validation=None, *, failure=None, split=False, name="merged", verify_load=True):
@@ -176,6 +200,42 @@ with tf.Graph().as_default(), tf.compat.v1.Session() as session:
  tf.compat.v1.train.Saver().save(session,prefix)
  assert set(tf.train.load_checkpoint(prefix).get_variable_to_shape_map())=={v.op.name for v in variables}
 ''', bundle)
+
+    def test_two_main_ops_and_thousand_parameters_with_scalar_string(self):
+        self.sources(count=1, review_case="batch")
+        bundle, report = self.numeric({"x0": [1.]}, {"y0": [18.]})
+        self.assertEqual(report["recovery"]["parameter_count"], 1103)
+        self.assertTrue(report["recovery"]["loaded_parameter_values_verified"])
+        self.assertEqual(len(list((bundle / "variables").glob("variables.data-*"))), 5)
+        model = saved_model_pb2.SavedModel.FromString((bundle / "saved_model.pb").read_bytes())
+        self.assertEqual(list(model.meta_graphs[0].collection_def["saved_model_main_op"].node_list.value), ["annc_startup"])
+        self.assertEqual(set(model.meta_graphs[0].signature_def), {"serving_default"})
+        run_python(self, """
+import sys, tensorflow as tf
+assert tf.train.load_checkpoint(sys.argv[1]).get_tensor("text_state") == b"payload\\x00"
+""", bundle / "variables/variables")
+
+    def test_cpu_alias_rejection_rolls_back_checkpoint_and_manifest(self):
+        self.sources(count=1, review_case="cpu_collision")
+        bundle, report = self.merge(verify_load=False, failure=("parameter_verification", "CPU recovery would alias variables"))
+        self.assertFalse((bundle / "variables").exists())
+        self.assertFalse((bundle / "parameter-plan.json").exists())
+        self.assertFalse(report["recovery"]["parameter_checkpoint_written"])
+        self.assertTrue(report["recovery"]["parameter_artifacts_rolled_back"])
+        model = saved_model_pb2.SavedModel.FromString((bundle / "saved_model.pb").read_bytes())
+        self.assertFalse(any(n.name.startswith("annc_parameters/") for n in model.meta_graphs[0].graph_def.node))
+
+    def test_dynamic_ref_initializer_with_colocation_anchor(self):
+        self.sources(count=1, checkpoint=False, review_case="initializer")
+        for side in ("primary", "secondary"):
+            model = self.model(side)
+            model.meta_graphs[0].ClearField("saver_def")
+            self.pb(side).write_bytes(model.SerializeToString())
+        bundle, report = self.merge(verify_load=False)
+        self.assertTrue(report["recovery"]["parameter_restore_verified"])
+        record = next(r for r in report["recovery"]["variable_sources"] if r["target"] == "dynamic")
+        self.assertFalse(record["validate_shape"])
+        self.assertEqual(record["shape"], [2])
 
     def test_recovery_does_not_import_private_inference_nodes(self):
         self.sources(count=1, partitioned=True)

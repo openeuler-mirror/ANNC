@@ -51,7 +51,10 @@ def checkpoint_records(meta, tf):
         port = int(parts[1]) if len(parts) == 2 else 0
         if by[base(variable)].op not in VARIABLE_OPS or base(value) not in restored or port >= len(restored[base(value)]):
             raise ValueError(f"unsupported checkpoint restore assignment {name}")
-        key = restored[base(value)][port]
+        key = dict(restored[base(value)][port])
+        if op.op == "Assign":
+            validate_shape = op.attr.get("validate_shape")
+            key["validate_shape"] = validate_shape is None or validate_shape.b
         variable = base(variable)
         if variable in result and result[variable] != key:
             raise ValueError(f"ambiguous checkpoint keys for {variable}")

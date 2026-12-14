@@ -8,12 +8,22 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from annc_partition.merge.contract import base
-from annc_partition.merge.namespace import VARIABLE_COLLECTIONS, VARIABLE_OPS, startup_refs
+from annc_partition.merge.namespace import VARIABLE_COLLECTIONS, VARIABLE_OPS
+
+_BATCH_BYTES = 64 * 1024 * 1024
+_BATCH_TENSORS = 256
+_MAX_SHARDS = 256
+
+
+def parameter_array(value):
+    import numpy as np
+    return np.asarray(value, dtype=object) if isinstance(value, bytes) else np.asarray(value)
 
 
 def equal_values(actual, expected):
     """Compare parameter values exactly, including floating bit patterns."""
     import numpy as np
+    actual, expected = parameter_array(actual), parameter_array(expected)
     if actual.shape != expected.shape or actual.dtype != expected.dtype:
         return False
     return np.array_equal(actual, expected) if actual.dtype.hasobject else actual.tobytes() == expected.tobytes()
@@ -52,7 +62,7 @@ def checkpoint_prefix(directory, tf):
 
 
 class TensorIO:
-    """Reuse one small CPU graph per dtype, keeping one tensor in memory at a time."""
+    """Reuse one small CPU reader graph per dtype."""
 
     def __init__(self, tf):
         self.tf, self.sessions = tf, {}
@@ -67,19 +77,24 @@ class TensorIO:
                 s = tf.compat.v1.placeholder(tf.string, [1])
                 value = tf.raw_ops.RestoreV2(prefix=p, tensor_names=k, shape_and_slices=s,
                                             dtypes=[tf.as_dtype(dtype)])[0]
-                save = tf.raw_ops.SaveV2(prefix=p, tensor_names=k, shape_and_slices=[""], tensors=[value])
             session = tf.compat.v1.Session(graph=graph, config=tf.compat.v1.ConfigProto(device_count={"GPU": 0}))
-            self.sessions[dtype] = (session, p, k, s, value, save)
+            self.sessions[dtype] = (session, p, k, s, value)
         return self.sessions[dtype]
 
     def read(self, prefix, key, spec, dtype):
-        session, p, k, s, value, _ = self._session(dtype)
-        return session.run(value, {p: prefix, k: [key], s: [spec]})
+        session, p, k, s, value = self._session(dtype)
+        return parameter_array(session.run(value, {p: prefix, k: [key], s: [spec]}))
 
-    def save(self, prefix, key, value, dtype):
-        # Feeding the RestoreV2 output avoids reading the source again.
-        session, p, k, _, tensor, save = self._session(dtype)
-        session.run(save, {p: prefix, k: [key], tensor: value})
+    def save(self, prefix, batch):
+        tf = self.tf
+        graph = tf.Graph()
+        with graph.as_default(), tf.device("/CPU:0"):
+            tensors = [tf.compat.v1.placeholder(tf.as_dtype(record["dtype"]), value.shape)
+                       for record, value in batch]
+            save = tf.raw_ops.SaveV2(prefix=prefix, tensor_names=[record["target"] for record, _ in batch],
+                                    shape_and_slices=[""] * len(batch), tensors=tensors)
+        with tf.compat.v1.Session(graph=graph, config=tf.compat.v1.ConfigProto(device_count={"GPU": 0})) as session:
+            session.run(save, dict(zip(tensors, (value for _, value in batch))))
 
     def close(self):
         for session, *_ in self.sessions.values():
@@ -93,7 +108,8 @@ def _records(plan, tf, saved_model_pb2, meta):
 
     by = {n.name: n for n in meta.graph_def.node}
     variables = {name for name, n in by.items() if n.op in VARIABLE_OPS}
-    defined = definitions(meta).keys()
+    defs = definitions(meta)
+    defined = defs.keys()
     if variables != defined:
         raise ValueError(f"variable definitions missing or stale: {sorted(variables ^ defined)}")
     records = {}
@@ -126,12 +142,17 @@ def _records(plan, tf, saved_model_pb2, meta):
             for target in destinations:
                 node = by[target]
                 if mapping is None:
-                    if target not in definitions(meta) or not definitions(meta)[target].initializer_name:
+                    initializer = defs[target].initializer_name
+                    if not initializer:
                         raise ValueError(f"variable initializer missing for {target}")
                     record = dict(source=alias, variable=old, target=target, key=None, slice_spec="",
                                   dtype=node.attr["dtype"].type, shape=None, origin="declared_initializer")
+                    assignment = by.get(base(initializer))
+                    if node.op != "VarHandleOp" and assignment is not None and assignment.op == "Assign":
+                        validate = assignment.attr.get("validate_shape")
+                        record["validate_shape"] = validate is None or validate.b
                 else:
-                    if node.attr["dtype"].type != dtype or not tf.TensorShape(node.attr["shape"].shape).is_compatible_with(shape):
+                    if node.attr["dtype"].type != dtype or not _compatible_shape(node, mapping, shape, tf):
                         raise ValueError(f"checkpoint dtype/shape differs for {target}")
                     record = dict(source=alias, variable=old, target=target, **mapping, shape=shape, origin="checkpoint")
                 if target in records and records[target] != record:
@@ -140,6 +161,12 @@ def _records(plan, tf, saved_model_pb2, meta):
     if records.keys() != variables:
         raise ValueError(f"checkpoint coverage differs: {sorted(records.keys() ^ variables)}")
     return [records[name] for name in sorted(records)]
+
+
+def _compatible_shape(node, record, shape, tf):
+    if node.op != "VarHandleOp" and not record.get("validate_shape", True):
+        return True
+    return tf.TensorShape(node.attr["shape"].shape).is_compatible_with(shape)
 
 
 def _restore_graph(meta, records, tf):
@@ -166,7 +193,7 @@ def _restore_graph(meta, records, tf):
                                      input=[record["target"], value.name])
         assign.attr["dtype" if resource else "T"].type = record["dtype"]
         if not resource:
-            assign.attr["validate_shape"].b = True
+            assign.attr["validate_shape"].b = record.get("validate_shape", True)
             assign.attr["use_locking"].b = True
         added.append(assign)
         assignments.append("^" + assign.name)
@@ -204,35 +231,57 @@ def migrate(plan, tf, saved_model_pb2, result):
     meta = saved.meta_graphs[0]
     result["stage"] = "parameter_plan"
     records = _records(plan, tf, saved_model_pb2, meta)
-    from annc_partition.merge.initialization import initializer_values, normalize_startup
+    from annc_partition.merge.initialization import initializer_values, plan_startup
     result["stage"] = "startup_plan"
-    startup = normalize_startup(meta, tf)
+    startup = plan_startup(meta, tf)
     io = TensorIO(tf)
     try:
         result["stage"] = "initialization"
         initialized = initializer_values(meta, records, plan, io, tf)
         with TemporaryDirectory(prefix=".checkpoint-", dir=bundle) as scratch:
-            prefixes = []
+            prefixes, batch = [], []
+            batch_bytes = 0
+            by = {node.name: node for node in meta.graph_def.node}
+            source_prefixes = {}
+
+            def flush():
+                if len(prefixes) == _MAX_SHARDS:
+                    raise ValueError(f"checkpoint exceeds the recovery limit of {_MAX_SHARDS} data shards")
+                prefix = str(Path(scratch) / f"part_{len(prefixes):06d}")
+                io.save(prefix, batch)
+                prefixes.append(prefix)
+                batch.clear()
+
             result["stage"] = "parameter_migration"
-            for i, record in enumerate(records):
+            for record in records:
                 if record["origin"] == "checkpoint":
-                    source = checkpoint_prefix(Path(plan["sources"][record["source"]]).parent / "variables", tf)
-                    value = io.read(source, record["key"], record["slice_spec"], record["dtype"])
+                    alias = record["source"]
+                    if alias not in source_prefixes:
+                        source_prefixes[alias] = checkpoint_prefix(Path(plan["sources"][alias]).parent / "variables", tf)
+                    value = io.read(source_prefixes[alias], record["key"], record["slice_spec"], record["dtype"])
                 else:
                     value = initialized.pop(record["target"])
-                    node = next(n for n in meta.graph_def.node if n.name == record["target"])
-                    if not tf.TensorShape(node.attr["shape"].shape).is_compatible_with(value.shape):
+                    if not _compatible_shape(by[record["target"]], record, value.shape, tf):
                         raise ValueError(f"initializer shape differs for {record['target']}")
                     record["shape"] = list(value.shape)
                 if list(value.shape) != record["shape"]:
                     raise ValueError(f"restored slice shape differs for {record['target']}")
-                prefix = str(Path(scratch) / f"part_{i:06d}")
-                io.save(prefix, record["target"], value, record["dtype"])
-                prefixes.append(prefix)
-                del value
+                size = value.nbytes
+                if value.dtype.hasobject:
+                    size += sum(len(item) for item in value.flat)
+                if batch and (len(batch) >= _BATCH_TENSORS or batch_bytes + size > _BATCH_BYTES):
+                    flush()
+                    batch_bytes = 0
+                batch.append((record, value))
+                batch_bytes += size
+            if batch:
+                flush()
             if prefixes:
-                (bundle / "variables").mkdir()
-                with tf.Graph().as_default(), tf.compat.v1.Session() as session:
+                destination = bundle / "variables"
+                destination.mkdir(exist_ok=True)
+                if any(destination.iterdir()):
+                    raise ValueError("recovery staging variables directory must be empty")
+                with tf.Graph().as_default(), tf.compat.v1.Session(config=tf.compat.v1.ConfigProto(device_count={"GPU": 0})) as session:
                     session.run(tf.raw_ops.MergeV2Checkpoints(checkpoint_prefixes=prefixes,
                                 destination_prefix=str(bundle / "variables/variables"), delete_old_dirs=False))
     finally:
@@ -255,23 +304,21 @@ def migrate(plan, tf, saved_model_pb2, result):
 
 
 def verify_parameters(plan, tf, saved_model_pb2, result):
+    from annc_partition.merge.initialization import check_cpu_variable_placement, copy_cpu_node, initializer_values
+
     bundle = Path(plan["bundle"])
     manifest = json.loads((bundle / "parameter-plan.json").read_text(encoding="utf8"))
     meta = saved_model_pb2.SavedModel.FromString((bundle / "saved_model.pb").read_bytes()).meta_graphs[0]
     graph_def = type(meta.graph_def)()
+    graph_def.versions.CopyFrom(meta.graph_def.versions)
     generated = set(manifest["generated_nodes"])
+    result["stage"] = "parameter_verification"
+    check_cpu_variable_placement(meta.graph_def.node, tf)
     for node in meta.graph_def.node:
         if node.name in generated or node.op in VARIABLE_OPS:
-            copy = graph_def.node.add()
-            copy.CopyFrom(node)
-            copy.device = "/CPU:0"
-            if node.op in VARIABLE_OPS:
-                copy.ClearField("input")
-                copy.attr.pop("_class", None)
+            copy_cpu_node(graph_def.node.add(), node)
     io = TensorIO(tf)
-    result["stage"] = "parameter_verification"
     try:
-        from annc_partition.merge.initialization import initializer_values
         initialized = initializer_values(meta, manifest["records"], plan, io, tf)
         with tf.Graph().as_default() as graph:
             tf.import_graph_def(graph_def, name="")

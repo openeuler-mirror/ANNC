@@ -3,7 +3,9 @@
 from pathlib import Path
 
 from annc_partition.merge.contract import base
-from annc_partition.merge.namespace import VARIABLE_COLLECTIONS, VARIABLE_OPS, INIT_SIGNATURE, startup_refs
+from annc_partition.merge.namespace import (
+    INIT_COLLECTIONS, INIT_SIGNATURE, SAVED_MODEL_INIT_COLLECTIONS, VARIABLE_COLLECTIONS, VARIABLE_OPS, startup_refs,
+)
 
 
 def definitions(meta):
@@ -39,6 +41,30 @@ def dependencies(by, roots, *, stop_variables=True):
     return seen
 
 
+def check_cpu_variable_placement(nodes, tf):
+    """Reject distinct resource identities that would alias in the CPU-only graph."""
+    devices = {}
+    for node in nodes:
+        shared = node.attr.get("shared_name")
+        if node.op not in VARIABLE_OPS or shared is None or not shared.s:
+            continue
+        container = node.attr.get("container")
+        key = (container.s if container else b"", shared.s)
+        device = tf.DeviceSpec.from_string(node.device).to_string()
+        previous = devices.setdefault(key, (device, node.name))
+        if previous[0] != device:
+            raise ValueError(f"CPU recovery would alias variables {previous[1]} and {node.name} with shared_name {shared.s!r}")
+
+
+def copy_cpu_node(target, node):
+    """Project a node into the CPU-only graph without original placement constraints."""
+    target.CopyFrom(node)
+    target.device = "/CPU:0"
+    target.attr.pop("_class", None)
+    if node.op in VARIABLE_OPS:
+        target.ClearField("input")
+
+
 def initializer_functions(nodes, library):
     """Copy the transitive pure function closure; reject state and resource captures."""
     from tensorflow.python.framework import op_def_registry
@@ -71,12 +97,16 @@ def initializer_functions(nodes, library):
             pending.extend(references(node))
     result = type(library)()
     result.function.extend(by[name] for name in sorted(needed))
+    for function in result.function:
+        for node in function.node_def:
+            node.device = ""
+            node.attr.pop("_class", None)
     return result
 
 
 def initializer_values(meta, records, plan, io, tf):
     from tensorflow.python.framework import op_def_registry
-    from annc_partition.merge.parameter_recovery import checkpoint_prefix
+    from annc_partition.merge.parameter_recovery import checkpoint_prefix, parameter_array
     pending = {r["target"]: r for r in records if r["origin"] == "declared_initializer"}
     if not pending:
         return {}
@@ -88,6 +118,7 @@ def initializer_values(meta, records, plan, io, tf):
     if assets & needed:
         raise ValueError("asset-backed variable state requires a relocation-aware implementation")
     variables = {name for name in needed if by[name].op in VARIABLE_OPS}
+    check_cpu_variable_placement((by[name] for name in sorted(variables)), tf)
     graph_def = type(meta.graph_def)()
     graph_def.versions.CopyFrom(meta.graph_def.versions)
     graph_def.library.CopyFrom(initializer_functions([by[name] for name in needed], meta.graph_def.library))
@@ -98,12 +129,7 @@ def initializer_values(meta, records, plan, io, tf):
         definition = op_def_registry.get(node.op)
         if (definition is None and node.op not in functions) or node.op == "Placeholder" or (definition is not None and definition.is_stateful and node.op not in allowed):
             raise ValueError(f"initializer requires unsupported state {name} ({node.op})")
-        copy = graph_def.node.add()
-        copy.CopyFrom(node)
-        copy.device = "/CPU:0"
-        if node.op in VARIABLE_OPS:
-            copy.ClearField("input")
-            copy.attr.pop("_class", None)
+        copy_cpu_node(graph_def.node.add(), node)
     restored = set()
     values = {}
     with tf.Graph().as_default() as graph:
@@ -117,7 +143,8 @@ def initializer_values(meta, records, plan, io, tf):
                 value = io.read(prefix, record["key"], record["slice_spec"], record["dtype"])
                 tensor = graph.get_tensor_by_name(name + ":0")
                 feed = tf.compat.v1.placeholder(tf.as_dtype(record["dtype"]), value.shape)
-                assign = tf.raw_ops.AssignVariableOp(resource=tensor, value=feed) if by[name].op == "VarHandleOp" else tf.compat.v1.assign(tensor, feed)
+                assign = (tf.raw_ops.AssignVariableOp(resource=tensor, value=feed) if by[name].op == "VarHandleOp"
+                          else tf.compat.v1.assign(tensor, feed, validate_shape=record.get("validate_shape", True)))
                 session.run(assign, {feed: value})
                 restored.add(name)
             while pending:
@@ -132,23 +159,24 @@ def initializer_values(meta, records, plan, io, tf):
                     session.run(defs[name].initializer_name)
                     tensor = graph.get_tensor_by_name(name + ":0")
                     read = tf.raw_ops.ReadVariableOp(resource=tensor, dtype=tf.as_dtype(pending[name]["dtype"])) if by[name].op == "VarHandleOp" else tf.identity(tensor)
-                    values[name] = session.run(read)
+                    values[name] = parameter_array(session.run(read))
                     restored.add(name)
                     del pending[name]
     return values
 
 
-def normalize_startup(meta, tf):
+def plan_startup(meta, tf):
     """Remove legacy variable initialization without executing table/resource startup."""
     from tensorflow.python.framework import op_def_registry
-    roots = list(startup_refs(meta))
     by = {n.name: n for n in meta.graph_def.node}
-    standard = INIT_SIGNATURE in meta.signature_def or "saved_model_main_op" in meta.collection_def
-    if "saved_model_main_op" in meta.collection_def:
-        roots = sorted(set(roots) | set(meta.collection_def["saved_model_main_op"].node_list.value))
-    standard_needed = dependencies(by, roots) if standard else set()
-    if "serving_init_op" in meta.collection_def:
-        roots = sorted(set(roots) | set(meta.collection_def["serving_init_op"].node_list.value))
+    # Individual source entries are validated before collection merging.
+    standard = {ref for key in SAVED_MODEL_INIT_COLLECTIONS if key in meta.collection_def
+                for ref in meta.collection_def[key].node_list.value}
+    if INIT_SIGNATURE in meta.signature_def:
+        standard.update(startup_refs(meta))
+    standard_needed = dependencies(by, sorted(standard))
+    roots = sorted(standard | {ref for key in INIT_COLLECTIONS[2:] if key in meta.collection_def
+                               for ref in meta.collection_def[key].node_list.value})
     needed = dependencies(by, roots)
     assets = {base(a.tensor_info.name) for a in meta.asset_file_def}
     if any(assets.intersection(map(base, by[name].input)) for name in by.keys() - needed):
@@ -169,17 +197,15 @@ def normalize_startup(meta, tf):
     actual = dependencies(by, targets, stop_variables=False)
     if any(by[n].op in {"Assign", "AssignVariableOp", "AssignAdd", "AssignAddVariableOp", "AssignSub", "AssignSubVariableOp"} for n in actual):
         raise ValueError("startup may overwrite restored variable state through retained dependencies")
-    if unknown:
-        return roots  # Preserve custom startup; only an explicit full load can verify it.
     from tensorflow.core.framework import node_def_pb2
     name = "annc_startup"
     while name in by:
         name += "_"
-    meta.graph_def.node.append(node_def_pb2.NodeDef(name=name, op="NoOp", input=["^" + n for n in targets]))
-    for key in ("serving_init_op", "legacy_init_op", "saved_model_main_op", "table_initializer"):
+    meta.graph_def.node.append(node_def_pb2.NodeDef(name=name, op="NoOp", input=["^" + base(n) for n in targets]))
+    for key in INIT_COLLECTIONS:
         meta.collection_def.pop(key, None)
     meta.collection_def["saved_model_main_op"].node_list.value.append(name)
-    signature = meta.signature_def[INIT_SIGNATURE]
-    signature.Clear()
-    signature.outputs[INIT_SIGNATURE].name = name
+    # The startup op has no tensor output. Publish it through the V1 loader
+    # collection so serving runtimes that enumerate signatures only see APIs.
+    meta.signature_def.pop(INIT_SIGNATURE, None)
     return [name]
