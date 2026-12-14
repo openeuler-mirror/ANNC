@@ -14,6 +14,7 @@ from pathlib import Path
 from annc_partition.common.errors import (
     CommunicationCapabilityError,
     CommunicationContractError,
+    CommunicationValidationError,
 )
 from annc_partition.communication import (
     CommunicationGraphTransformer,
@@ -101,6 +102,25 @@ class CommunicationPipelineTests(unittest.TestCase):
 
     def _inserter(self):
         return CommunicationInserter()
+
+    def test_static_device_reentry_still_requires_schedulable_communication(self):
+        model = _model(self.directory, [
+            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
+            {"name": "cpu/prep", "op": "Identity", "inputs": ["input"],
+             "attrs": {"T": 1}},
+            {"name": "gpu/out", "op": "Identity", "inputs": ["cpu/prep"],
+             "attrs": {"T": 1}},
+            {"name": "cpu/post", "op": "AddV2", "inputs": ["cpu/prep", "gpu/out"],
+             "attrs": {"T": 1}},
+        ])
+        validated = _validated(model, [("cpu", ()), ("gpu", ("gpu",))])
+        self.assertFalse(validated.report.errors)
+        with self.assertRaises(CommunicationValidationError) as raised:
+            self._inserter().insert(model, validated)
+        self.assertEqual([entry.code for entry in raised.exception.report.errors],
+                         ["communication_region_cycle"])
+        self.assertEqual(raised.exception.report.errors[0].subject, "regions")
+        self.assertIn("directed cycle", raised.exception.report.errors[0].message)
 
     def test_two_target_host_device_host_rewrite(self):
         nodes = [

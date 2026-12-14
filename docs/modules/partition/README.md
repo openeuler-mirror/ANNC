@@ -31,7 +31,7 @@ related:
 | `partition/placement.py` | v6 设备组展开、完整互斥归属及机器/设备引用校验；由唯一解析器调用。 |
 | `partition/prune.py` | `prune_dead_nodes()`：按公开接口活性删除不可达节点，保留变量与元数据闭包。 |
 | `partition/spec.py` | 重导出 `spec/` 的 PartitionSpec 契约。 |
-| `partition/scope/` | Hardware 输入适配、scope 分析与自动配置生成，见 [scope.md](scope.md)。 |
+| `partition/scope/` | 完整硬单元与四阶段自动规划、显式 scope selector，见 [scope.md](scope.md)。 |
 | `partition/__init__.py` | 导出公共类型、`BUILTIN_HEURISTICS` 与加载函数。 |
 
 ## 3. 公共接口

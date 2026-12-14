@@ -1,51 +1,19 @@
-"""Scope planner contracts: configuration, whole-scope inference and placement."""
+"""Standard Scope entry: four-stage planning, current v6 replay and interfaces."""
 from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
 
-from annc_partition.common.errors import PartitionSpecError, PartitionValidationError
-from annc_partition.partition import GraphPartitioner, ScopeHeuristic
+from annc_partition.common.errors import PartitionSpecError
 from annc_partition.hardware import Hardware
-from annc_partition.partition.scope import (
-    Constraint, OpAffinity, ScopeAnalysis, SelectedUnit,
-    analyze_scopes, generate_scope_spec, place_scopes,
-)
+from annc_partition.partition import GraphPartitioner, PartitionSpecResolver, ScopeHeuristic
+from annc_partition.partition.scope import OpAffinity
 from annc_partition.reader import SavedModelReader
-from annc_partition.reader.graph import GraphEdge
-from annc_partition.spec import load_partition_spec
-try:
-    from tests.helpers import write_model
-except ImportError:  # unittest discovery
-    from helpers import write_model
-
-
-#: Attributes that type each fixture operator the way its OpDef declares it.
-OP_ATTRS = {
-    'GatherV2': {'Tparams': 1, 'Tindices': 3},
-    'HashTableV2': {'key_dtype': 1, 'value_dtype': 1},
-    'LookupTableFindV2': {'Tin': 1, 'Tout': 1},
-}
-
-
-def node(name, op, *inputs, **attrs):
-    return {'name': name, 'op': op, 'inputs': inputs,
-            'attrs': {**OP_ATTRS.get(op, {'T': 1}), **attrs}}
-
-
-def hardware(links=(('cpu0', 'gpu0'),)):
-    return Hardware.from_payload({
-        'schema_version': 1,
-        'cpu': {'value_source': 'measured', 'devices': [{'id': 'cpu0', 'physical_node_id': 'machine-a'}]},
-        'xpu': {'value_source': 'estimated', 'devices': [{'id': 'gpu0', 'physical_node_id': 'machine-b', 'kind': 'gpu'}]},
-        'communication': {
-            'value_source': 'estimated',
-            'links': [
-                {'id': f'link{index}', 'endpoint_device_ids': list(pair), 'directed': False}
-                for index, pair in enumerate(links)
-            ],
-        },
-    })
+from annc_partition.reader.interface import interface_from_fetches, resolve_explicit_interface
+from annc_partition.spec import CustomOpCatalog, load_partition_spec
+from tests.helpers import write_model
+from tests.scope.support import node
+from tests.scope.topology_support import topology
 
 
 class ScopePlannerTests(unittest.TestCase):
@@ -54,9 +22,13 @@ class ScopePlannerTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name)
 
-    def model(self, nodes):
-        return SavedModelReader().read(write_model(self.path, nodes))
+    def model(self, nodes, **options):
+        return SavedModelReader().read(write_model(self.path, nodes, **options))
 
+    def request_model(self):
+        return self.model([node('request', 'Placeholder', dtype=1),
+            node('front/x', 'GatherV2', 'request', Tparams=1, Tindices=3),
+            node('g/x', 'MatMul', 'front/x'), node('tail/x', 'Identity', 'g/x')])
 
     def test_affinity_configuration(self):
         policy = OpAffinity.load()
@@ -70,244 +42,111 @@ class ScopePlannerTests(unittest.TestCase):
         path.write_text('{"cpu": ["Identity", "Identity"], "gpu": []}')
         self.assertEqual(OpAffinity.load(path), OpAffinity(('Identity',), ()))
 
+    def test_package_api_uses_one_canonical_placement_type(self):
+        from annc_partition.partition import scope
+        from annc_partition.partition.scope import planner, placement
+        self.assertTrue(hasattr(scope, 'plan_scope'))
+        self.assertIs(scope.plan_scope, planner.plan_scope)
+        self.assertIs(scope.generate_scope_spec, planner.generate_scope_spec)
+        self.assertIs(scope.PlacementPlan, placement.PlacementPlan)
+        self.assertIs(scope.PlannedPartition, placement.PlannedPartition)
+        self.assertIs(scope.ScopePlanningResult, planner.ScopePlanningResult)
+        self.assertIs(scope.ScopePlanningError, planner.ScopePlanningError)
+        self.assertFalse(hasattr(scope, 'analyze_scopes'))
+        self.assertFalse(hasattr(scope, 'place_scopes'))
 
-    def test_rich_hardware_uses_explicit_host_and_directed_links(self):
-        payload = hardware().to_json_dict()
-        payload['cpu']['devices'].append({'id': 'cpu9', 'physical_node_id': 'machine-a'})
-        payload['host_device_id'] = 'cpu9'
-        payload['communication']['links'] = [
-            {'id': 'outbound', 'endpoint_device_ids': ['cpu9', 'gpu0'], 'directed': True}]
-        rich = Hardware.from_payload(payload)
-        units = tuple(SelectedUnit('scope', name, (name + '/x',), preference)
-                      for name, preference in zip('abc', ('cpu', 'gpu', 'cpu')))
-        edges = tuple(GraphEdge(a + '/x', a + '/x', b + '/x', 0, False)
-                      for a, b in (('a', 'b'), ('b', 'c')))
-        analysis = ScopeAnalysis(units, (), edges,
-            (Constraint('host_required', ('scope:a',), 'public input'),))
-        plan = place_scopes(analysis, rich)
-        self.assertEqual([(part.device_id, part.members) for part in plan.partitions],
-                         [('cpu9', ('a/x',)), ('gpu0', ('b/x', 'c/x'))])
-        self.assertEqual(plan.host, 'part_000')
-
-
-    def test_scope_rejects_real_npu_kind(self):
-        model = self.model([node('input/x', 'GatherV2'), node('hidden/x', 'MatMul', 'input/x')])
-        for include_gpu in (False, True):
-            payload = hardware().to_json_dict()
-            payload['xpu']['devices'] = (
-                payload['xpu']['devices'] if include_gpu else []
-            ) + [{'id': 'npu0', 'kind': 'npu', 'physical_node_id': 'machine-b'}]
-            payload['communication']['links'] = []
-            rich = Hardware.from_payload(payload)
-            with self.subTest(include_gpu=include_gpu), self.assertRaisesRegex(
-                PartitionSpecError, 'Scope.*requires CPU and GPU devices'
-            ):
-                ScopeHeuristic(hardware=rich).propose(model)
-            with self.subTest(entry='placement', include_gpu=include_gpu), self.assertRaisesRegex(
-                PartitionSpecError, 'Scope supports only CPU and GPU devices'
-            ):
-                place_scopes(ScopeAnalysis((), (), (), ()), rich)
-
-
-    def test_whole_scope_affinity_and_neutral_children(self):
-        cases = [
-            ('cpu', [node('features/lookup', 'GatherV2'), node('features/shape/value', 'Const'),
-                     node('features/reshape', 'Reshape', 'features/lookup', 'features/shape/value'),
-                     node('dense/x', 'MatMul', 'features/reshape')], 'features', 'cpu'),
-            ('gpu', [node('input/x', 'GatherV2'), node('dense/shape/value', 'Const'),
-                     node('dense/x', 'MatMul', 'input/x'), node('output/x', 'GatherV2', 'dense/x')], 'dense', 'gpu'),
-            ('mixed', [node('before/x', 'GatherV2'), node('region/cpu/x', 'GatherV2', 'before/x'),
-                       node('region/gpu/x', 'MatMul', 'region/cpu/x'),
-                       node('after/x', 'MatMul', 'region/gpu/x')], 'region', 'cpu'),
-            ('wrapper', [node('wrap/deep/left/x', 'GatherV2'), node('wrap/deep/right/x', 'GatherV2'),
-                         node('out/x', 'MatMul', 'wrap/deep/right/x')], 'wrap/deep', 'cpu'),
-            ('shared sibling', [node('features/state/v', 'VariableV2'), node('features/data/x', 'GatherV2'),
-                                node('dense/x', 'MatMul', 'features/data/x')], 'features', 'cpu'),
-            ('shared evidence', [node('wrap/v', 'VariableV2'), node('wrap/mm', 'MatMul'),
-                                 node('wrap/update', 'Assign', 'wrap/v', 'wrap/mm'),
-                                 node('wrap/inner/x', 'Identity', 'wrap/mm')], 'wrap', 'gpu'),
-            ('shared conflict', [node('before/x', 'MatMul'), node('wrap/v', 'VariableV2'), node('wrap/mm', 'MatMul'),
-                                 node('wrap/update', 'Assign', 'wrap/v', 'wrap/mm'),
-                                 node('wrap/inner/x', 'GatherV2', 'before/x', 'wrap/mm')], 'wrap', 'gpu'),
-        ]
-        for label, nodes, scope, preference in cases:
-            with self.subTest(case=label):
-                result = analyze_scopes(self.model(nodes), OpAffinity.load())
-                unit = next(u for u in result.units if u.id == scope)
-                self.assertEqual((unit.kind, unit.preference), ('scope', preference))
-                self.assertEqual(set(unit.members), {n['name'] for n in nodes
-                    if n['name'].startswith(scope + '/') and n['name'] not in result.shared})
-                owned = [n for u in result.units for n in u.members]
-                self.assertEqual(len(owned), len(set(owned)))
-                self.assertEqual(set(owned) | set(result.shared), {n['name'] for n in nodes})
-
-    def test_topology_uses_fixed_data_anchors(self):
-        cases = [
-            ([node('a/x', 'GatherV2'), node('b/x', 'Identity', 'a/x'), node('c/x', 'Identity', 'b/x'),
-              node('d/x', 'MatMul', 'c/x')], {'a': 'cpu', 'b': 'cpu', 'c': 'cpu', 'd': 'gpu'}),
-            ([node('prefix/x', 'Identity'), node('compute/x', 'MatMul', 'prefix/x')], {'prefix': 'gpu', 'compute': 'gpu'}),
-            ([node('a/x', 'GatherV2'), node('b/x', 'MatMul'), node('z/x', 'AddV2', 'b/x', 'a/x')],
-             {'a': 'cpu', 'b': 'gpu', 'z': 'cpu'}),
-            ([node('features/x', 'GatherV2'), node('bottom/x', 'MatMul'), node('join/axis', 'Const'),
-              node('join', 'ConcatV2', 'features/x', 'bottom/x', 'join/axis'), node('top/x', 'MatMul', 'join')],
-             {'features': 'cpu', 'bottom': 'gpu', 'join': 'gpu', 'top': 'gpu'}),
-            ([node('source/x', 'Identity'), node('left/x', 'Identity', 'source/x'), node('right/x', 'MatMul', 'source/x')],
-             {'source': 'gpu', 'left': 'gpu', 'right': 'gpu'}),
-            ([node('source/x', 'GatherV2'), node('state/v', 'VariableV2'),
-              node('state/update', 'Assign', 'state/v', 'source/x'), node('sink/x', 'Identity', 'source/x'),
-              node('compute/x', 'MatMul', 'sink/x')], {'sink': 'gpu', 'compute': 'gpu'}),
-        ]
-        for nodes, expected in cases:
-            with self.subTest(expected=expected):
-                result = analyze_scopes(self.model(nodes), OpAffinity.load())
-                self.assertEqual({u.id: u.preference for u in result.units}, expected)
-                self.assertEqual(result, analyze_scopes(self.model(list(reversed(nodes))), OpAffinity.load()))
-        for nodes in ([node('a/x', 'Identity')], [node('a/x', 'GatherV2'), node('b/x', 'Identity', '^a/x')]):
-            with self.subTest(nodes=nodes), self.assertRaisesRegex(PartitionSpecError, 'unresolved.*Identity'):
-                analyze_scopes(self.model(nodes), OpAffinity.load())
-
-    def test_placement_merging_and_constraints(self):
-        # Tuples describe a -> b -> c -> d, with optional indivisible/physical groups.
-        cases = [
-            ('ccgg', (), [('cpu0', ('a', 'b')), ('gpu0', ('c', 'd'))]),
-            ('cgc', (), [('cpu0', ('a',)), ('gpu0', ('b',)), ('cpu0', ('c',))]),
-            ('cgg', (Constraint('same_partition', ('scope:a', 'scope:b'), 'atomic'),),
-             [('cpu0', ('a', 'b')), ('gpu0', ('c',))]),
-            ('ggg', (Constraint('host_required', ('scope:a', 'scope:b'), 'host'),),
-             [('cpu0', ('a', 'b')), ('gpu0', ('c',))]),
-            ('cgc', (Constraint('same_device', ('scope:a', 'scope:c'), 'colocation'),),
-             [('cpu0', ('a',)), ('gpu0', ('b',)), ('cpu0', ('c',))]),
-        ]
-        for preferences, constraints, expected in cases:
-            units = tuple(SelectedUnit('scope', c, (c + '/x',), {'c': 'cpu', 'g': 'gpu'}[p])
-                          for c, p in zip('abcd', preferences))
-            edges = tuple(GraphEdge(a.members[0], a.members[0], b.members[0], 0, False)
-                          for a, b in zip(units, units[1:]))
-            analysis = ScopeAnalysis(units, (), edges, constraints)
-            with self.subTest(preferences=preferences, constraints=constraints):
-                plan = place_scopes(analysis, hardware())
-                self.assertEqual([(p.device_id, tuple(k.split(':')[1] for k in p.source_unit_ids))
-                                  for p in plan.partitions], expected)
-                self.assertEqual(plan, place_scopes(replace(analysis, units=units[::-1]), hardware()))
-                self.assertEqual(plan.host, 'part_000')
-        units = tuple(SelectedUnit('scope', c, (c + '/x',), p) for c, p in zip('abc', ('cpu', 'gpu', 'cpu')))
-        edges = tuple(GraphEdge(a + '/x', a + '/x', b + '/x', 0, False) for a, b in (('a', 'b'), ('b', 'c'), ('a', 'c')))
-        analysis = ScopeAnalysis(units, (), edges, ())
-        self.assertEqual(len(place_scopes(analysis, hardware()).partitions), 3)  # merging a/c would create a cycle
-        fallback = place_scopes(replace(analysis, dependencies=edges[:1]), hardware(links=()))
-        self.assertTrue(all(p.device_id == 'cpu0' for p in fallback.partitions))
-        multi = Hardware.from_payload({
-            'schema_version': 1,
-            'cpu': {'value_source': 'measured', 'devices': [{'id': 'cpu0'}]},
-            'xpu': {'value_source': 'estimated', 'devices': [
-                {'id': 'gpu9', 'kind': 'gpu'}, {'id': 'gpu1', 'kind': 'gpu'}]},
-            'communication': {'value_source': 'estimated', 'links': [
-                {'id': 'l1', 'endpoint_device_ids': ['cpu0', 'gpu9'], 'directed': False},
-                {'id': 'l2', 'endpoint_device_ids': ['cpu0', 'gpu1'], 'directed': False}]},
-        })
-        self.assertEqual(place_scopes(analysis, multi).partitions[1].device_id, 'gpu1')
-        for patch, hw, error in (
-            ({'units': units[:1], 'dependencies': ()}, hardware(), 'no_split_candidate'),
-            ({'units': (replace(units[0], preference='unresolved'),), 'dependencies': ()}, hardware(), 'unresolved'),
-            ({'constraints': (Constraint('same_partition', ('scope:a', 'scope:c'), 'atomic'),)}, hardware(), 'quotient_cycle'),
-            ({'constraints': (Constraint('unsupported', ('scope:a',), 'unknown'),)}, hardware(), 'unsupported constraint'),
-            ({'units': tuple(replace(u, preference='gpu') for u in units), 'dependencies': ()}, hardware(), 'host.*non-empty'),
-            ({'units': (replace(units[0], preference='gpu'), units[1], units[2]),
-              'constraints': (Constraint('host_required', ('scope:c',), 'host'),)}, hardware(links=()), 'no_compatible_candidate'),
-            ({}, Hardware.cpu_only(), 'CPU-only'),
-        ):
-            with self.subTest(error=error), self.assertRaisesRegex(PartitionSpecError, error):
-                place_scopes(replace(analysis, **patch), hw)
-
-    def test_public_spec_roundtrip_and_compact_result(self):
-        model = self.model([node('input/x', 'GatherV2'), node('hidden/x', 'MatMul', 'input/x'),
-                            node('result/x', 'GatherV2', 'hidden/x')])
-        heuristic = ScopeHeuristic(hardware=hardware())
-        spec = heuristic.propose(model)
+    def test_automatic_entry_uses_four_stage_planner_and_replays_current_v6(self):
+        model = self.request_model()
+        before = model.graph_def.SerializeToString(deterministic=True)
+        partitioner = GraphPartitioner(hardware=topology())
+        for heuristic in ('scope', ScopeHeuristic()):
+            with self.subTest(heuristic=heuristic):
+                plan = partitioner.design(model, heuristic=heuristic)
+                self.assertEqual(dict(plan.candidate.spec.origin)['id'], 'scope-four-stage')
+                self.assertEqual(plan.candidate.spec.schema_version, 6)
+                self.assertEqual(dict(plan.candidate.node_devices), {'request': 'cpu0',
+                    'front/x': 'cpu0', 'g/x': 'gpu1', 'tail/x': 'gpu1'})
+                replay = PartitionSpecResolver(model, topology()).resolve(
+                    replace(plan.candidate.spec, origin=None))
+                self.assertEqual(replay.node_devices, plan.candidate.node_devices)
+                self.assertEqual(replay.target_machines, plan.candidate.target_machines)
+                result, = partitioner.evaluate(model, heuristics=[ScopeHeuristic()])
+                self.assertIsNone(result.error)
+                self.assertEqual(result.candidate.node_devices, replay.node_devices)
+        spec = ScopeHeuristic(hardware=topology()).propose(model)
         path = self.path / 'spec.json'
         path.write_bytes(spec.serialize())
-        plan = GraphPartitioner(hardware=hardware()).design(model, config_path=path)
         self.assertEqual(spec.serialize(), load_partition_spec(path).serialize())
-        self.assertFalse(plan.report.errors)
-        self.assertEqual((spec.graph_sha256, spec.tags, spec.schema_version), (model.sha256, ('serve',), 6))
-        metadata = dict(spec.origin)['planning']
-        self.assertEqual(set(metadata), {'hardware_source', 'deployable', 'kernel_support', 'communication'})
-        self.assertEqual((metadata['hardware_source'], metadata['deployable'], metadata['kernel_support']),
-                         ('framework_hardware', False, 'unknown'))
-        self.assertEqual(metadata['communication'], 'annc_remote_call')
-        self.assertEqual(dict(plan.candidate.node_devices),
-                         {'input/x': 'cpu0', 'hidden/x': 'gpu0', 'result/x': 'cpu0'})
+        self.assertEqual(model.graph_def.SerializeToString(deterministic=True), before)
         with self.assertRaisesRegex(PartitionSpecError, 'explicit rich Hardware v1'):
             ScopeHeuristic().propose(model)
 
-    def test_public_placeholders_stay_on_host(self):
-        model = self.model([
-            {'name': 'input', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
-            node('features/lookup', 'GatherV2', 'input'),
-            node('layers/project', 'MatMul', 'features/lookup'),
-        ])
-        policy = OpAffinity.from_payload({'cpu': ['MatMul'], 'gpu': ['GatherV2']})
+    def test_fetch_declaration_reaches_planner_before_request_selection(self):
+        model = self.model([node('x', 'Placeholder', dtype=1), node('unused', 'Placeholder', dtype=1),
+            node('front/x', 'GatherV2', 'x', Tparams=1),
+            node('g/x', 'MatMul', 'front/x'), node('out', 'Identity', 'g/x')])
+        before = model.graph_def.SerializeToString(deterministic=True)
+        partitioner = GraphPartitioner(hardware=topology())
+        plan = partitioner.plan(model, heuristic='scope', fetches=('score=out:0',))
+        declaration = interface_from_fetches(model, ('score=out:0',))
+        self.assertEqual(plan.candidate.spec.interface, declaration)
+        self.assertEqual(plan.resolved_interface.outputs[0].tensor, 'out:0')
+        self.assertEqual(dict(plan.candidate.spec.origin)['id'], 'scope-four-stage')
+        self.assertIn('unused', dict(plan.candidate.node_devices))
+        spec = ScopeHeuristic(hardware=topology()).propose(model, interface=declaration)
+        self.assertEqual(spec.interface, declaration)
+        with self.assertRaisesRegex(PartitionSpecError, 'ExplicitInterfaceSpec'):
+            ScopeHeuristic(hardware=topology()).propose(model,
+                interface=resolve_explicit_interface(model, declaration))
+        self.assertEqual(model.graph_def.SerializeToString(deterministic=True), before)
 
-        plan = GraphPartitioner().design(
-            model,
-            heuristic=ScopeHeuristic(hardware=hardware(), op_affinity=policy),
-        )
+    def test_automatic_entry_passes_custom_output_facts(self):
+        model = self.model([node('request', 'Placeholder', dtype=1),
+            node('front/x', 'GatherV2', 'request', Tparams=1),
+            node('g/x', 'SyntheticValue', 'front/x'), node('out', 'Relu', 'g/x')])
+        catalog = CustomOpCatalog.from_payloads([{'schema_version': 1, 'spec_kind': 'custom_op',
+            'op_type': 'SyntheticValue', 'io': {'output_dtypes': ['float32']}}])
+        interface = interface_from_fetches(model, ('y=out:0',), custom_ops=catalog)
+        spec = ScopeHeuristic(hardware=topology()).propose(model, custom_ops=catalog,
+                                                         interface=interface)
+        replay = PartitionSpecResolver(model, topology(), custom_ops=catalog).resolve(spec)
+        self.assertEqual(dict(spec.origin)['id'], 'scope-four-stage')
+        self.assertEqual(spec.interface, interface)
+        self.assertEqual(set(dict(replay.node_devices)), {'request', 'front/x', 'g/x', 'out'})
 
-        self.assertIn('input', plan.candidate.side_nodes(plan.candidate.host))
-        self.assertIn('layers/project', plan.candidate.side_nodes(plan.candidate.host))
-        self.assertEqual(len(plan.candidate.sides), 2)
+    def test_public_topology_probe_records_solver_route_limit_and_keeps_config(self):
+        model = self.request_model()
+        config = Path(__file__).resolve().parents[1] / 'config/hardware/cpu-entry-two-machine.json'
+        before = config.read_bytes()
+        from annc_partition.partition.scope import ScopePlanningError
+        with self.assertRaises(ScopePlanningError) as caught:
+            GraphPartitioner(hardware=Hardware.load(config)).design(model, heuristic='scope')
+        self.assertTrue(any(row.get('status') == 'unsupported_route_topology' and
+                            'unsupported_joint_topology' in row.get('reason', '')
+                            for row in caught.exception.trace))
+        for payload in (Hardware.cpu_only().to_json_dict(), topology().to_json_dict()):
+            if payload['xpu']['devices']:
+                payload['xpu']['devices'][0]['kind'] = 'npu'
+            with self.subTest(payload=payload), self.assertRaisesRegex(PartitionSpecError, 'unsupported_topology'):
+                ScopeHeuristic(hardware=Hardware.from_payload(payload)).propose(model)
+        self.assertEqual(config.read_bytes(), before)
 
     def test_pruning_precedes_automatic_partitioning(self):
-        model = SavedModelReader().read(write_model(self.path, [
-            {'name': 'input', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
-            {'name': 'category', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
-            node('features/numeric', 'Identity', 'input'),
-            node('features/lookup', 'GatherV2', 'category'),
+        model = self.model([node('input', 'Placeholder', dtype=1),
+            node('category', 'Placeholder', dtype=1), node('features/numeric', 'GatherV2', 'input', Tparams=1),
+            node('features/lookup', 'GatherV2', 'category', Tparams=1),
             node('layers/project', 'MatMul', 'features/numeric'),
             node('layers/out', 'MatMul', 'layers/project', 'features/lookup'),
-            {'name': 'state/mean', 'op': 'VariableV2', 'attrs': {'dtype': 1}},
-            node('training/update', 'AssignSub', 'state/mean', 'layers/project'),
-        ], signature={'inputs': {'x': ('input:0', 1)},
-                      'outputs': {'y': ('layers/out:0', 1)}}))
-        original = Path(model.path).read_bytes()
-        partitioner = GraphPartitioner()
-        heuristic = ScopeHeuristic(hardware=hardware())
-        plan = partitioner.plan(model, heuristic=heuristic, prune_dead=True)
-        result, = partitioner.evaluate(model, heuristics=[heuristic], prune_dead=True)
+            node('state/mean', 'VariableV2', dtype=1),
+            node('training/update', 'AssignSub', 'state/mean', 'layers/project')],
+            signature={'inputs': {'x': ('input:0', 1)}, 'outputs': {'y': ('layers/out:0', 1)}})
+        before = Path(model.path).read_bytes()
+        partitioner = GraphPartitioner(hardware=topology())
+        plan = partitioner.plan(model, heuristic='scope', prune_dead=True)
+        result, = partitioner.evaluate(model, heuristics=[ScopeHeuristic()], prune_dead=True)
         self.assertIsNone(result.error)
         for candidate_plan in (plan, result.plan):
             self.assertEqual(candidate_plan.pruned_nodes, ('training/update',))
-            self.assertIn('input', candidate_plan.candidate.side_nodes(
-                candidate_plan.candidate.host))
-            self.assertEqual(candidate_plan.candidate.shared_infrastructure_nodes,
-                             ('state/mean',))
-        self.assertEqual(Path(model.path).read_bytes(), original)
-
-    def test_atomic_boundaries_and_selector_collision(self):
-        # A lookup reads a table handle and a default besides its keys.
-        table = [node('a/table', 'HashTableV2'), node('a/default', 'Const')]
-        for op, edge, inputs, extra in (
-            ('Identity', '^a/y', ['a/x'], []),
-            ('LookupTableFindV2', 'a/y', ['a/table', 'a/x', 'a/default'], table),
-            ('UserDefinedKernel', 'a/y', ['a/x'], []),
-            ('Switch', 'a/y', ['a/x'], []),
-        ):
-            with self.subTest(op=op):
-                model = self.model(extra + [node('a/x', 'GatherV2'), node('a/y', op, *inputs),
-                    node('b/x', 'MatMul', edge), node('c/x', 'MatMul', 'b/x')])
-                plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic(hardware=hardware()))
-                owner = {n: s.id for s in plan.candidate.sides for n in s.nodes}
-                self.assertEqual(owner['a/y'], owner['b/x'])
-        model = self.model([node('a/x', 'GatherV2'), node('b/x', 'MatMul', 'a/x', _class=[b'loc:@a/x']),
-                            node('c/x', 'MatMul', 'b/x')])
-        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic(hardware=hardware()))
-        owner = {n: s.id for s in plan.candidate.sides for n in s.nodes}
-        self.assertEqual(owner['a/x'], owner['b/x'])
-        model = self.model([node('input/x', 'GatherV2'), node('branch', 'MatMul', 'input/x'),
-                            node('branch/leaf/x', 'GatherV2', 'branch'), node('out/x', 'MatMul', 'branch/leaf/x')])
-        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic(hardware=hardware()))
-        self.assertTrue(any({'branch', 'branch/leaf/x'} <= set(s.nodes) for s in plan.candidate.sides))
-        model = self.model([{'name': 'left/a', 'op': 'GatherV2'}, node('right/b', 'MatMul', 'left/a')])
-        with self.assertRaises(PartitionValidationError) as caught:
-            GraphPartitioner().design(model, heuristic=ScopeHeuristic(hardware=hardware()))
-        self.assertIn('boundary_dtype_unknown', {e.code for e in caught.exception.report.errors})
+            self.assertIn('input', candidate_plan.candidate.side_nodes(candidate_plan.candidate.host))
+            self.assertEqual(candidate_plan.candidate.shared_infrastructure_nodes, ('state/mean',))
+        self.assertEqual(Path(model.path).read_bytes(), before)

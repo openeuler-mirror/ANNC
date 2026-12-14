@@ -421,7 +421,7 @@ class ValidatorTests(unittest.TestCase):
         plan = self.part.design(model, config_path=str(spec_path))
         self.assertEqual(len(plan.candidate.sides), 3)
 
-    def test_region_cycle_is_rejected(self):
+    def test_region_cycle_preserves_static_placement_and_boundaries(self):
         nodes = [
             {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
             {"name": "cpu/a1", "op": "Identity", "inputs": ["input"],
@@ -453,8 +453,16 @@ class ValidatorTests(unittest.TestCase):
                 }
             )
         )
-        with self.assertRaisesRegex(PartitionValidationError, "quotient_cycle"):
-            self.part.design(model, config_path=str(spec_path))
+        plan = self.part.design(model, config_path=str(spec_path))
+        self.assertFalse(plan.report.errors, plan.report.to_json_dict())
+        self.assertEqual(
+            {side.id: tuple(sorted(side.nodes)) for side in plan.candidate.sides},
+            {"cpu": ("cpu/a1", "cpu/a2", "input"), "gpu": ("gpu/b1", "gpu/b2")},
+        )
+        self.assertEqual(
+            {(edge.source, edge.target) for edge in plan.candidate.boundary_edges},
+            {("cpu/a1", "gpu/b1"), ("gpu/b2", "cpu/a2")},
+        )
 
     def test_colocation_cut_is_rejected(self):
         nodes = [

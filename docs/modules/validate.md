@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-10
+updated: 2026-12-11
 tags: [module, validate]
 related:
   - README.md
@@ -66,7 +66,6 @@ if report.errors:
 | `unresolved_input` | 节点引用了图中不存在的生产者。 |
 | `control_flow_cut` | 控制流区域被拆分到多个目标。 |
 | `colocation_cut` | colocation 组被拆分到多个目标。 |
-| `quotient_cycle` | 目标商图存在真实有向环。 |
 | `boundary_edge_mismatch` | 候选边界边与重算边集合不一致。 |
 | `control_flow_crossing` | 控制边跨越目标边界。 |
 | `resource_crossing` | resource/variant 句柄跨越目标边界。 |
@@ -81,7 +80,7 @@ if report.errors:
 |---|---|
 | `boundary_signature_unknown` | 边界 shape 或端口证据不足，保留 unknown。 |
 
-`host 前处理 → device → host 后处理` 是合法链，只有形成真实区域环时产生 `quotient_cycle`。
+静态切分允许数据依赖从 CPU 经 GPU 返回 CPU，不要求按目标内连通分量收缩后的区域图无环。通信阶段仍独立检查调用区域是否可调度。
 
 ### 4.3 info
 
@@ -92,7 +91,7 @@ if report.errors:
 
 ## 5. 不变量与跨模块约束
 
-- 校验器重新计算共享基础设施、覆盖集合与商图，不使用 resolver 的中间结论。
+- 校验器重新计算共享基础设施、覆盖集合与边界事实，不使用 resolver 的中间结论。
 - error 阻断通信与写出；warning 与 info 原样写入报告，供审计与查看器消费。
 - 报告条目全序排序，保证同一输入跨运行字节一致。
 - 诊断码是稳定契约：新增码同步本表、`tests/AGENTS.md` 矩阵与消费端测试。
@@ -109,7 +108,7 @@ if report.errors:
 
 | 测试文件 | 覆盖内容 |
 |---|---|
-| `tests/test_partition.py` | 诊断码矩阵、合法链与区域环、报告排序与序列化、`PartitionValidationError` 摘要。 |
+| `tests/test_partition.py` | 诊断码矩阵、静态设备重入与边界保留、报告排序与序列化、`PartitionValidationError` 摘要。 |
 | `tests/test_communication.py`、`tests/test_communication_contracts.py` | 通信阶段对 `ValidationReport` 的复用与错误传递。 |
 | `tests/test_custom_ops.py` | `custom_crossing` 的提示语、控制边与越界端口、`boundary_dtype_conflict`、`custom_op_described` 证据与 `boundary_signature_unknown`；独立校验入口拒绝未携带或违背契约 dtype 的候选边。 |
 | `tests/test_dtype_resolution.py` | 已注册算子的 `boundary_dtype_conflict`：控制输入不占数据输入位置，控制槽位被声称为数据边时不算冲突；消费端无法判定时不误报。 |
