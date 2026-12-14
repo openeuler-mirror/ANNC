@@ -105,7 +105,7 @@ CLI 后续通信当前支持两个目标，因此可执行的自动切分需要�
 | `tests/scope/test_unit_placement.py`、`test_tensor_nets.py` | 原始资源/端口、归属缺失、独立拒绝诊断及分析到分配校验的直接组合。 |
 
 ```bash
-PYTHONPATH=src python -m unittest tests.test_scope_planner tests.test_scope_cli -q
+PYTHONPATH=src python -m unittest discover -s tests -q
 ```
 
 ## 6. 关联项

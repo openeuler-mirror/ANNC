@@ -13,9 +13,17 @@ class UnitPlacementTests(ScopeModelTestCase):
         model = self.model(nodes)
         graph = self.graph(model)
         analysis = analyze_hard_units(model, OpAffinity.load(), graph)
-        assignment = {unit.key: locations[unit.members[0]] for unit in analysis.units}
+        assignment = {
+            unit.key: next(locations[name] for name in unit.members if name in locations)
+            for unit in analysis.units
+        }
         return validate_unit_placement(model, graph, analysis, hardware or topology(),
                                        assignment, **kwargs)
+
+    def test_partial_member_locations_cover_grouped_hard_unit(self):
+        result = self.check([node('group/a', 'Const'), node('group/b', 'Const')],
+                            {'group/b': 'cpu0'})
+        self.assertTrue(result['structural_valid'])
 
     def test_resource_read_owner_is_reconstructed_from_original_graph(self):
         result = self.check([node('variable', 'VarHandleOp', dtype=1),
@@ -56,3 +64,29 @@ class UnitPlacementTests(ScopeModelTestCase):
         self.assertEqual(result['capability_status'], 'unknown')
         self.assertFalse(result['deployable'])
         self.assertEqual(hardware.to_json_dict(), before)
+
+    def test_multihop_machine_route_is_not_a_structural_mismatch(self):
+        hardware = Hardware.from_payload({
+            'schema_version': 1, 'host_device_id': 'cpu0',
+            'cpu': {'devices': [
+                {'id': 'cpu0', 'physical_node_id': 'm0'},
+                {'id': 'cpu1', 'physical_node_id': 'm1'},
+                {'id': 'cpu2', 'physical_node_id': 'm2'}]},
+            'xpu': {'devices': []},
+            'communication': {
+                'physical_nodes': [{'id': 'm0'}, {'id': 'm1'}, {'id': 'm2'}],
+                'links': [
+                    {'id': 'm0-m1', 'endpoint_device_ids': ['cpu0', 'cpu1'], 'directed': True},
+                    {'id': 'm1-m0', 'endpoint_device_ids': ['cpu1', 'cpu0'], 'directed': True},
+                    {'id': 'm1-m2', 'endpoint_device_ids': ['cpu1', 'cpu2'], 'directed': True},
+                    {'id': 'm2-m1', 'endpoint_device_ids': ['cpu2', 'cpu1'], 'directed': True},
+                ]},
+        })
+        result = self.check([node('source', 'Placeholder'),
+                             node('target', 'Identity', 'source')],
+                            {'source': 'cpu0', 'target': 'cpu2'}, hardware=hardware)
+        self.assertTrue(result['structural_valid'], result['errors'])
+        self.assertEqual(result['events'], [('source:0', 'm2')])
+        self.assertEqual(result['n'], 2)
+        self.assertEqual(result['route_objective']['network_events'], [
+            ('source:0', 'cpu0', 'cpu1'), ('source:0', 'cpu1', 'cpu2')])

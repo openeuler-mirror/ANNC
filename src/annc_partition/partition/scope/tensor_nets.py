@@ -71,4 +71,6 @@ def build_tensor_nets(graph, analysis):
             unresolved.add(tensor)
             continue
         nets.setdefault(tensor, set()).update((*owner[edge.source], *owner[edge.target]))
+    for tensor in unresolved:
+        nets.pop(tensor, None)
     return tuple(TensorHyperedge(t, tuple(sorted(pins))) for t, pins in sorted(nets.items())), tuple(sorted(unresolved))

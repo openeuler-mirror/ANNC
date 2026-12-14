@@ -49,6 +49,20 @@ class TensorNetPlacementTests(ScopeModelTestCase):
         self.assertEqual(checked['safety_status'], 'unknown')
         self.assertFalse(checked['route_objective']['complete'])
 
+    def test_one_unresolved_fanout_excludes_the_entire_tensor_net(self):
+        model, graph, analysis = self.facts([
+            node('producer', 'Placeholder', dtype=1),
+            node('known', 'Identity', 'producer'),
+            node('unknown', 'Identity', 'producer')])
+        missing = next(unit for unit in analysis.units if 'unknown' in unit.members)
+        partial = replace(analysis, units=tuple(unit for unit in analysis.units
+                                                if unit.key != missing.key))
+
+        nets, unresolved = build_tensor_nets(graph, partial)
+
+        self.assertEqual(nets, ())
+        self.assertEqual(unresolved, ('producer:0',))
+
     def test_registered_state_root_uses_read_only_output_facts(self):
         model = self.model([node('handle', 'Placeholder', dtype=20),
                             node('alias', 'Identity', 'handle', T=20),

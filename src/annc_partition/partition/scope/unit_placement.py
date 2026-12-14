@@ -259,13 +259,12 @@ def validate_unit_placement(model, graph, analysis, hardware, assignment, *,
     if not n_complete:
         route_objective.update(n=None, g=None, complete=False,
                                scope='resolved_tensor_projection_only')
-    if route_objective['complete'] and route_objective['n'] != len(events):
-        errors.append('route_objective_mismatch')
+    n_complete = n_complete and route_objective['complete']
     unresolved_safety.update(resource['node'] + ':0' for resource in unknown_resources)
     return {'structural_valid': not errors, 'errors': sorted(set(errors)),
-            'n_complete': n_complete, 'n': len(events) if n_complete else None,
+            'n_complete': n_complete, 'n': route_objective['n'] if n_complete else None,
             'route_objective': route_objective,
-            'known_event_lower_bound': len(events), 'events': sorted(events),
+            'known_event_lower_bound': route_objective['known_n'], 'events': sorted(events),
             'unresolved_owners': sorted(unresolved),
             'resource_owner_unknown_count': len(unknown_resources),
             'unresolved_safety': sorted(unresolved_safety),
