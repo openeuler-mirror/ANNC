@@ -88,7 +88,8 @@ class Cli(argparse.ArgumentParser):
             "is one contract or a directory of them, default is the customop "
             "directory next to SAVED_MODEL when present",
         )
-        self.add_argument("--merge-recover", action="store_true", help="explicitly restore both model states, export and verify in fresh processes")
+        self.add_argument("--merge-recover", action="store_true", help="migrate both checkpoints and verify parameters without importing the inference graph")
+        self.add_argument("--merge-verify-load", action="store_true", help="also load the complete merged model (requires --merge-recover)")
         self.add_argument("--merge-validation", metavar="JSON", help="signature inputs and optional expected outputs (requires --merge-recover)")
         self.add_argument("--merge-op-library", action="append", default=[], metavar="PATH", help="explicit custom kernel library for recovery workers (requires --merge-recover)")
         self.add_argument(
@@ -181,6 +182,8 @@ class Cli(argparse.ArgumentParser):
             self.error("--merge-recover requires --merge")
         if (args.merge_validation or args.merge_op_library) and not args.merge_recover:
             self.error("--merge-validation/--merge-op-library require --merge-recover")
+        if args.merge_verify_load and not args.merge_recover:
+            self.error("--merge-verify-load requires --merge-recover")
         if args.op_affinity is not None and args.heuristic != "scope":
             self.error("--op-affinity requires --heuristic scope")
         self._options = {
@@ -199,4 +202,6 @@ class Cli(argparse.ArgumentParser):
         if args.merge_recover:
             self._options["merge_options"].update(recover=True, validation=args.merge_validation,
                                                   op_libraries=tuple(args.merge_op_library))
+            if args.merge_verify_load:
+                self._options["merge_options"]["verify_load"] = True
         return self

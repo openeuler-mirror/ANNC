@@ -184,15 +184,16 @@ def _destination(output: str, paths: list[str], partition_output: str | None) ->
 
 
 def merge_models(primary: str, secondary: str, contract: str, output: str, *, partition_output: str | None = None,
-                 recover: bool = False, validation: str | None = None, op_libraries=()) -> str:
+                 recover: bool = False, validation: str | None = None, op_libraries=(), verify_load: bool = False) -> str:
     """Publish merged/saved_model.pb and merge-report.json before partitioning.
 
-    With recover=True, restore state and verify the exported bundle in fresh processes.
+    With recover=True, migrate parameters and verify a standard restore graph.
+    verify_load or validation additionally loads the complete model in a fresh process.
     A completed merge remains available if a later partition stage fails.
     """
     config = load_contract(contract)
-    if not recover and (validation or op_libraries):
-        fail("merge_recovery", "options", "validation and op libraries require recover=True")
+    if not recover and (validation or op_libraries or verify_load):
+        fail("merge_recovery", "options", "validation, op libraries and verify_load require recover=True")
     requested_resources = config["resources"]
     if recover:
         config = {**config, "resources": "graph_only", "_recover": True}
@@ -365,15 +366,20 @@ def merge_models(primary: str, secondary: str, contract: str, output: str, *, pa
         (staging / "saved_model.pb").write_bytes(data)
         if recover:
             result = run_recovery(staging, sources, config, live, validation=validation,
-                                  op_libraries=op_libraries, blocker=recovery_blocker)
-            report["recovery"] = {**result, "requested_resources": requested_resources}
+                                  op_libraries=op_libraries, blocker=recovery_blocker, verify_load=verify_load)
             report["states"].update({key: result[key] for key in EVIDENCE})
             report["states"]["runtime_ready"] = result["ok"] and result["bundle_load_verified"] and result["inference_executed"]
-            if not result.get("ok") and not result["bundle_load_verified"]:
+            if not result.get("ok") and not result.get("parameter_restore_verified"):
                 (staging / "saved_model.pb").write_bytes(data)
                 variables = staging / "variables"
                 if variables.exists() and variables.resolve().parent == staging.resolve():
                     shutil.rmtree(variables)
+                (staging / "parameter-plan.json").unlink(missing_ok=True)
+                if "parameter_checkpoint_written" in result:
+                    result["parameter_checkpoint_written"] = False
+                    result["parameter_artifacts_rolled_back"] = True
+                    result.pop("startup_pending", None)
+            report["recovery"] = {**result, "requested_resources": requested_resources}
             artifact = SavedModelReader().read(str(staging / "saved_model.pb"))
             report.update(sha256=artifact.sha256, node_count=len(artifact.graph_def.node))
             report["limitations"] = ["Direct tensor bindings do not prove external-call execution semantics",

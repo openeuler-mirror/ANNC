@@ -42,6 +42,9 @@ related:
 | `--merge-model PATH` | 合并时 | 第二个模型 PB。 |
 | `--merge-config PATH` | 合并时 | [merge 契约](merge.md)，与切分规则独立；合并后自动绑定并写回 `--config` 中的真实 PB 哈希。 |
 | `--merge-output DIR` | 合并时 | 新目录，保存合并 PB 和报告；与输入、切分输出分离。 |
+| `--merge-recover` | 否 | 统一恢复两侧参数及受支持的初始化状态，验证标准恢复小图，不导入完整推理图。 |
+| `--merge-verify-load` | 否 | 配合恢复开关，额外完整加载模型并执行启动检查，见 [merge](merge.md)。 |
+| `--merge-validation JSON` / `--merge-op-library PATH` | 否 | 恢复时的样本和可重复算子库参数，也会启用完整加载验证。 |
 | `-c`、`--config PATH` | 二选一 | PartitionSpec v6 JSON 文件。 |
 | `-g`、`--heuristic ID` | 二选一 | `scope`、`sketch` 或 `sketch-v2`。 |
 | `--hardware PATH` | 否 | rich Hardware v1 JSON，仅与 `-g scope` 搭配；描述设备、物理机器、入口设备与有向链路。 |
