@@ -41,3 +41,15 @@ class OpAffinity:
 
     def preference(self, op: str) -> str | None:
         return "cpu" if op in self.cpu else "gpu" if op in self.gpu else None
+
+
+def unit_affinity(view, members, policy):
+    """Reduce only this complete unit's exact op hints; neutral never votes."""
+    evidence = tuple((name, view.nodes[name].op,
+                      policy.preference(view.nodes[name].op) or "neutral")
+                     for name in sorted(members))
+    directions = {hint for _, _, hint in evidence if hint != "neutral"}
+    if len(directions) == 1:
+        preference = next(iter(directions))
+        return preference, f"{preference}_hints_only", evidence
+    return "unknown", "mixed_hints" if directions else "no_hint", evidence
