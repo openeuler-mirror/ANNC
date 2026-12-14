@@ -61,7 +61,7 @@ annc-partition model/saved_model.pb -c out/partition-spec.json \
   --hardware hardware-tree.json -o replay
 ```
 
-`hardware-tree.json` 应声明入口 CPU-A 与远端 CPU-B 双向连接，CPU-B 再与同机 GPU-B 双向连接。随仓库 `config/hardware/cpu-entry-two-machine.json` 还包含 CPU-A↔GPU-B 直达连接；联合割不支持这类连接，具体规划结果取决于候选，该配置需另行实测并记录 trace，不能视为通用成功样例。
+`hardware-tree.json` 应声明入口 CPU-A 与远端 CPU-B 双向连接，CPU-B 再与同机 GPU-B 双向连接。随仓库 `config/hardware/cpu-entry-two-machine.json` 还包含 CPU-A↔GPU-B 直达连接；联合割不支持这类连接，使用该文件运行自动 Scope 会报告 `unsupported_route_topology`。该配置仍可用于手动 PartitionSpec 重放，自动 Scope 请改用树形拓扑。
 
 `-g scope` 可配合 `--op-affinity PATH` 覆盖算子偏好；零签名模型使用 `--fetch` 声明公开输出。包根 `annc_partition.partition.scope` 导出 `plan_scope/generate_scope_spec/ScopePlanningResult/ScopePlanningError`；`ScopeHeuristic(hardware=..., op_affinity=...).propose(model, interface=..., custom_ops=...)` 使用同一个生成器。通过 `GraphPartitioner(hardware=...)` 使用启发式字符串或 `ScopeHeuristic` 实例时，统一向规划、解析与校验传递这份 Hardware。
 
@@ -87,7 +87,7 @@ CLI 后续通信当前支持两个目标，因此可执行的自动切分需要�
 
 `GraphNode.input_dtypes` 按注册 OpDef 展开输入列表、数量与默认值并保留 `_ref`；`colocated_with` 保存 `_class` 的只读 `loc:@` 引用。`GraphView.output_dtype(name, port)` 和 `output_dtype_facts(name)` 复用 reader 的精确输出解析，提供不可变原图快照，不把未知类型补成已知类型。`graph_facts` 的纯函数据此区分原始 resource/ref/variant 传递与普通数值读取；`resource_owners()` 从实际原始状态消费者推导唯一设备、机器或 unresolved 所有权，不修改图及归属输入。
 
-这些 API 仍可从具体模块独立调用。软合并只作可逆建议，不改变原始单元、单元自身偏好或硬设备约束；`forest.expand()` 恢复输入单元。联合割只接受单机 CPU↔GPU，或入口 CPU↔远端 CPU↔同机 GPU 的双向树拓扑。额外直达 GPU 链路会令联合割回合记录 `unsupported_joint_topology`；独立检查仍可能接受已有 CPU 候选，公共 Hardware 配置与路由查询保持原样。`N/G` 只覆盖传入 tensor nets 和固定条件，不声明全局规划最优、kernel 支持或可部署性。
+这些 API 仍可从具体模块独立调用。软合并只作可逆建议，不改变原始单元、单元自身偏好或硬设备约束；`forest.expand()` 恢复输入单元。联合割只接受单机 CPU↔GPU，或入口 CPU↔远端 CPU↔同机 GPU 的双向树拓扑。额外直达 GPU 链路会令联合割回合记录 `unsupported_joint_topology`，自动 Scope 汇总为 `unsupported_route_topology`；公共 Hardware 配置与路由查询保持原样。`N/G` 只覆盖传入 tensor nets 和固定条件，不声明全局规划最优、kernel 支持或可部署性。
 
 `build_tensor_nets(graph, analysis)` 返回 `(nets, unresolved)`，只把有原图状态消费者或共置证据的共享节点计为已知 owner；独立资源的普通数值汇合不会建立归属等式。可直接组合 `analyze_hard_units → build_tensor_nets → coarsen_units/solve_joint_cut → validate_unit_placement`，无需完整 planner。
 

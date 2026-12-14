@@ -216,9 +216,29 @@ class ScopeCliTests(unittest.TestCase):
                     {'id': 'gc', 'endpoint_device_ids': ['gpu0', 'cpu0'], 'directed': True}]},
         }))
         self.public_two_machine_hw = Path(__file__).resolve().parents[1] / "config/hardware/cpu-entry-two-machine.json"
-        payload = json.loads(self.public_two_machine_hw.read_text())
-        payload['communication']['links'] = [link for link in payload['communication']['links']
-            if set(link['endpoint_device_ids']) != {'cpu-a', 'gpu-b'}]
+        # Keep the public fixture intact.  Successful Scope CLI cases use an
+        # explicitly supported CPU-A <-> CPU-B <-> GPU-B tree instead of
+        # mutating the published configuration in place.
+        payload = {
+            'schema_version': 1,
+            'host_device_id': 'cpu-a',
+            'cpu': {'devices': [
+                {'id': 'cpu-a', 'physical_node_id': 'machine-a'},
+                {'id': 'cpu-b', 'physical_node_id': 'machine-b'},
+            ]},
+            'xpu': {'devices': [
+                {'id': 'gpu-b', 'physical_node_id': 'machine-b', 'kind': 'gpu'},
+            ]},
+            'communication': {
+                'physical_nodes': [{'id': 'machine-a'}, {'id': 'machine-b'}],
+                'links': [
+                    {'id': 'a-to-b', 'endpoint_device_ids': ['cpu-a', 'cpu-b'], 'directed': True},
+                    {'id': 'b-to-a', 'endpoint_device_ids': ['cpu-b', 'cpu-a'], 'directed': True},
+                    {'id': 'cpu-to-gpu', 'endpoint_device_ids': ['cpu-b', 'gpu-b'], 'directed': True},
+                    {'id': 'gpu-to-cpu', 'endpoint_device_ids': ['gpu-b', 'cpu-b'], 'directed': True},
+                ],
+            },
+        }
         self.two_machine_hw = self.path / 'tree-hardware.json'
         self.two_machine_hw.write_text(json.dumps(payload))
 
@@ -300,6 +320,13 @@ class ScopeCliTests(unittest.TestCase):
         self.assertIn('exactly two targets', result.stderr)
         self.assertFalse(out.exists())
         self.assertEqual(Path(self.model).read_bytes(), before)
+
+    def test_public_two_machine_config_reports_unsupported_scope_topology(self):
+        out = self.path / 'public-config'
+        result = self.cli('-g', 'scope', '--hardware', self.public_two_machine_hw, '-o', out)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('unsupported_route_topology', result.stderr)
+        self.assertFalse(out.exists())
 
     def test_affinity_option_requires_scope_source(self):
         policy = self.path / 'ops.json'

@@ -37,14 +37,16 @@ ANNC 在选择 Sketch 策略时按需加载扩展。运行参数见 [CLI 文档]
 
 ## 最短示例
 
+准备一个支持自动 Scope 的 CPU-A↔CPU-B↔GPU-B 双向树形 Hardware 文件（见[快速上手](docs/guides/getting-started.md)）：
+
 ```bash
 annc-partition /path/to/dlrm/saved_model.pb \
-  -g scope --hardware config/hardware/cpu-entry-two-machine.json \
+  -g scope --hardware /path/to/hardware-tree.json \
   --output out-connected \
   --verbose
 ```
 
-Hardware 使用 rich v1 描述两台机器上的 CPU、GPU 与有向链路。完整步骤、PartitionSpec v6 字段、自动 scope 规划与产物判读见 [快速上手](docs/guides/getting-started.md)。
+Hardware 使用 rich v1 描述两台机器上的 CPU、GPU 与有向链路。仓库中的 `config/hardware/cpu-entry-two-machine.json` 含额外 CPU-A↔GPU-B 直达链路，不能作为自动 Scope 的拓扑输入，但可用于手动规范重放。完整步骤、PartitionSpec v6 字段、自动 scope 规划与产物判读见 [快速上手](docs/guides/getting-started.md)。
 
 可选先合并两个手工拆分的图式 SavedModel，再执行同一切分流程：
 

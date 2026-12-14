@@ -225,21 +225,28 @@ def plan_scope(model, hardware, policy=None, *, use_coarsening=True,
         raise PartitionSpecError('no_compatible_candidate: no active compute units')
     regions = _regions(analysis)
     required = {k for c in analysis.constraints if c.kind == 'host_required' for k in c.units}
+    from .request import request_inputs, entry_prefix
+    # Request anchoring is required for a distributed plan.  Library callers
+    # may also use a single-machine graph as a static placement probe without
+    # a public Placeholder; such graphs have no ingress prefix to constrain.
+    has_request_declaration = interface is not None or any(
+        node.op == 'Placeholder' for node in graph.nodes.values())
+    inputs = request_inputs(graph, analysis.shared, model.meta_graph, interface) \
+        if two_machine or has_request_declaration else ()
+    request_prefix, _ = entry_prefix(graph, inputs, analysis.shared) if inputs else (set(), set())
+    owner = {n: k for k, u in units.items() for n in u.members}
+    if not request_prefix <= owner.keys():
+        raise PartitionSpecError('request processing frontier is not owned by compute units')
+    # Keep the complete equality region containing the request prefix on the
+    # host for both single-machine and distributed plans.  Ingress is a
+    # communication-side object only when there is a second machine.
+    selected_units = {owner[n] for n in request_prefix}
+    for members in regions:
+        if selected_units & set(members):
+            required.update(members)
     ingress = None
     if two_machine:
         from .ingress import RequestIngress
-        from .request import request_inputs, entry_prefix
-        inputs = request_inputs(graph, analysis.shared, model.meta_graph, interface)
-        selected, _ = entry_prefix(graph, inputs, analysis.shared)
-        owner = {n: k for k, u in units.items() for n in u.members}
-        if not selected <= owner.keys():
-            raise PartitionSpecError('request processing frontier is not owned by compute units')
-        # Only complete original units and persistent device equalities expand
-        # the frontier. Ordinary side-input ancestors stay free variables.
-        selected_units = {owner[n] for n in selected}
-        for members in regions:
-            if selected_units & set(members):
-                required.update(members)
         ingress = RequestIngress(tuple(inputs),
             tuple(sorted(n for k in required for n in units[k].members)), hardware.host)
     nets, unresolved_nets = build_tensor_nets(graph, analysis)
@@ -260,7 +267,7 @@ def plan_scope(model, hardware, policy=None, *, use_coarsening=True,
     coarse_eq = tuple(g.units for g in forest.groups if len(g.units) > 1)
     device_for = {(d.machine_id, d.type): d.id for d in devices.values()}
     fixed = {k: hardware.host for k in required}
-    actual = _request_work(graph, ingress.inputs) if ingress else set()
+    actual = _request_work(graph, inputs)
     work_regions = tuple(m for m in regions if not set(m) & required
                          and any(set(units[k].members) & actual for k in m))
     candidates = []
@@ -281,7 +288,7 @@ def plan_scope(model, hardware, policy=None, *, use_coarsening=True,
             trace.append(record)
             return None
         check = validate_unit_placement(model, graph, analysis, hardware, assignment,
-            ingress_nodes=ingress.prefix_nodes if ingress else (),
+            ingress_nodes=tuple(sorted(request_prefix)),
             capability_facts=capability_facts, memory_bytes=memory_bytes)
         routed = check['route_objective']
         independent = tuple(sum(event[0] in supplied_tensors for event in routed[field])
@@ -406,6 +413,13 @@ def plan_scope(model, hardware, policy=None, *, use_coarsening=True,
         if incumbent is not None:
             break
     if not candidates:
+        solver_attempts = [row for row in trace
+                           if row.get('phase') in {'coarse_solve', 'fine_solve'}]
+        if solver_attempts and all(row.get('status') == 'unsupported_route_topology'
+                                   for row in solver_attempts):
+            raise ScopePlanningError(
+                'unsupported_route_topology: Scope joint cut requires a bidirectional CPU-A/CPU-B/GPU-B tree; remove extra direct links or use a supported tree',
+                status='unsupported_route_topology', trace=trace)
         status = 'unsupported_capability_domain' if not conditions else 'unknown_budget_exhausted'
         raise ScopePlanningError(
             'no_compatible_candidate: bounded region conditions found no structurally valid mapping; global infeasibility unproven',

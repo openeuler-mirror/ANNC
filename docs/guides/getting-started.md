@@ -50,7 +50,7 @@ annc-partition /path/to/model/saved_model.pb \
   --output out-connected --verbose
 ```
 
-Scope 自动入口使用四阶段 planner。联合割支持双向 CPU 树拓扑；随仓库示例的额外 CPU-A↔GPU-B 直达连接不属于联合割支持域，规划结果需按候选与 trace 单独记录，示例文件保持原样。规划结果按机器生成 PartitionSpec v6 target，并在每个 target 中列出 `devices[].units`。CLI 会继续执行独立校验和通信阶段，整个过程只解析 protobuf，不加载或执行模型。零签名模型需用 `--fetch` 声明公开输出。
+Scope 自动入口使用四阶段 planner。联合割支持双向 CPU 树拓扑；随仓库示例的额外 CPU-A↔GPU-B 直达连接不属于联合割支持域，使用该文件运行自动 Scope 会明确报告 `unsupported_route_topology`；该文件保持原样，可用于手动 PartitionSpec 重放。规划结果按机器生成 PartitionSpec v6 target，并在每个 target 中列出 `devices[].units`。CLI 会继续执行独立校验和通信阶段，整个过程只解析 protobuf，不加载或执行模型。零签名模型需用 `--fetch` 声明公开输出。
 
 ### 模型含 TensorFlow 未注册的算子
 

@@ -7,6 +7,7 @@ from annc_partition.hardware import Hardware
 from annc_partition.partition import GraphPartitioner
 from annc_partition.partition import PartitionSpecResolver
 from annc_partition.partition.scope.planner import ScopePlanningError, generate_scope_spec, plan_scope
+from annc_partition.partition.scope.affinity import OpAffinity
 from annc_partition.reader import SavedModelReader
 from annc_partition.reader.interface import interface_from_fetches, resolve_explicit_interface
 from annc_partition.spec import CustomOpCatalog
@@ -225,6 +226,17 @@ class PlannerTests(ScopeModelTestCase):
         result = plan_scope(model, hardware(),
             capability_facts=(('MatMul', 'gpu', False, 'synthetic kernel contract'),))
         self.assertEqual(set(result.assignment.values()), {'bc'})
+
+    def test_single_machine_keeps_request_prefix_on_host_with_gpu_hints(self):
+        model = self.model([node('request', 'Placeholder', dtype=1),
+                            node('front/x', 'GatherV2', 'request'),
+                            node('work/x', 'MatMul', 'front/x')])
+        policy = OpAffinity((), ('GatherV2', 'MatMul'))
+        result = plan_scope(model, hardware(), policy=policy, use_coarsening=False)
+        devices = {name: result.assignment[unit.key]
+                   for unit in result.analysis.units for name in unit.members}
+        self.assertEqual(devices['request'], 'bc')
+        self.assertEqual(devices['front/x'], 'bc')
 
     def test_original_framework_npu_config_is_not_relabelled_for_scope(self):
         path = Path(__file__).resolve().parents[2] / 'config/hardware/hardware-spec.json'

@@ -95,7 +95,7 @@ DLRM 的 BatchNorm 训练更新若不剪除，会把在线激活链错误拉入�
 
 scope 入口由 `affinity`、`analysis`、`placement` 和 `specification` 组成：读取 rich Hardware v1 与算子偏好，选择完整 scope，按数据拓扑补全亲和性，再执行约束闭包、稳定放置与合法合并。它生成 PartitionSpec v6，由 resolver 与 validator 独立核对归属和合法性。
 
-公开 Placeholder 通过 `host_required` 固定在入口设备；配置适配层按物理机器生成 target，并将该机器上的设备分组写入 `devices[].units`。Scope 当前支持有物理归属的 CPU/GPU 和满足依赖方向的直接链路。CLI 通信阶段支持两个目标；目标数不符合要求时明确失败，不生成静态替代模型。
+公开 Placeholder 及其首个处理 frontier 固定在入口设备；配置适配层按物理机器生成 target，并将该机器上的设备分组写入 `devices[].units`。Scope 当前支持有物理归属的 CPU/GPU 和双向 CPU-A↔CPU-B↔GPU-B 树链路；包含额外直达链路的 rich Hardware 仍可用于手动规范重放，但不属于自动联合割支持域。CLI 通信阶段支持两个目标；目标数不符合要求时明确失败，不生成静态替代模型。
 
 ### 4.3 切分前模型合并
 
