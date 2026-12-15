@@ -27,6 +27,7 @@ from annc_partition.reader.interface import (
 )
 from annc_partition.reader.reader import SavedModelFile
 from annc_partition.reader.tensors import node_defs, observed_dtype, observed_shape, tensor_port
+from annc_partition.partition.finerank import PlanningGraphs, extract_finerank
 from annc_partition.partition.prune import prune_dead_nodes
 from annc_partition.partition.placement import resolve_device_placement
 from annc_partition.partition.sketch import SketchHeuristic
@@ -547,6 +548,7 @@ class GraphPartitioner:
         heuristic: Heuristic | str | None = None,
         prune_dead: bool = False,
         custom_ops: Any = None,
+        skip_finerank_filter: bool = False,
     ) -> ResolvedCandidate:
         """Resolve one candidate source; validity is never claimed here."""
         return self.plan(
@@ -555,6 +557,7 @@ class GraphPartitioner:
             heuristic=heuristic,
             prune_dead=prune_dead,
             custom_ops=custom_ops,
+            skip_finerank_filter=skip_finerank_filter,
         )
 
     def validate(
@@ -592,6 +595,7 @@ class GraphPartitioner:
         prune_dead: bool = False,
         custom_ops: Any = None,
         fetches: tuple[str, ...] = (),
+        skip_finerank_filter: bool = False,
     ) -> PartitionPlan:
         """Resolve exactly one candidate source without independent validation.
 
@@ -601,6 +605,7 @@ class GraphPartitioner:
         ``config_path`` also accepts an already validated in-memory PartitionSpec;
         its model identity is checked by the same resolver as a file-based spec.
         ``custom_ops`` describes ops TensorFlow does not register.
+        ``skip_finerank_filter`` bypasses branch selection without disabling pruning.
         """
         if (config_path is None) == (heuristic is None):
             raise PartitionSpecError(
@@ -641,32 +646,31 @@ class GraphPartitioner:
             pruned_model, pruned_nodes = prune_dead_nodes(
                 model, declaration, resolved_interface=resolved_interface
             )
+        if skip_finerank_filter:
+            planning = PlanningGraphs.unfiltered(pruned_model, interface)
+        else:
+            planning = extract_finerank(pruned_model, manual, interface=interface, custom_ops=custom_ops)
         if manual is not None:
             spec = manual
         else:
-            if isinstance(strategy, SketchHeuristic):
+            if isinstance(strategy, (SketchHeuristic, ScopeHeuristic)):
                 spec = strategy.propose(
-                    pruned_model,
-                    interface=interface,
+                    planning.snapshot,
+                    interface=planning.planning_interface,
                     hardware=hardware,
                     custom_ops=custom_ops,
                 )
-            elif isinstance(strategy, ScopeHeuristic):
-                spec = strategy.propose(
-                    pruned_model, hardware=hardware, custom_ops=custom_ops, interface=interface
-                )
             else:
-                spec = strategy.propose(pruned_model)
-            if interface is not None:
-                spec = replace(spec, interface=interface)
-            elif spec.interface is not None:
+                spec = strategy.propose(planning.snapshot)
+            spec = planning.restore_interface(spec)
+            if interface is None and spec.interface is not None:
                 resolved_interface = resolve_explicit_interface(
                     pruned_model, spec.interface, custom_ops=custom_ops
                 )
         resolver = PartitionSpecResolver(
             pruned_model, hardware, custom_ops=custom_ops
         )
-        candidate = resolver.resolve(spec)
+        candidate = planning.resolve(resolver, spec, custom_ops=custom_ops)
         side_summary = ",".join(
             f"{side.id}:{len(side.nodes)}" for side in candidate.sides
         )
@@ -697,6 +701,7 @@ class GraphPartitioner:
         heuristic: Heuristic | str | None = None,
         prune_dead: bool = False,
         custom_ops: Any = None,
+        skip_finerank_filter: bool = False,
     ) -> ValidatedPlan:
         """Resolve one candidate source and run independent validation."""
         plan = self.plan(
@@ -705,6 +710,7 @@ class GraphPartitioner:
             heuristic=heuristic,
             prune_dead=prune_dead,
             custom_ops=custom_ops,
+            skip_finerank_filter=skip_finerank_filter,
         )
         report = PartitionValidator().validate(
             plan.candidate,
@@ -724,30 +730,35 @@ class GraphPartitioner:
         heuristics: list[Heuristic],
         prune_dead: bool = False,
         custom_ops: Any = None,
+        skip_finerank_filter: bool = False,
     ) -> tuple[HeuristicResult, ...]:
         """Run several sources through the same resolve+validate path."""
         validator = PartitionValidator()
         results: list[HeuristicResult] = []
+        planning = None
         for heuristic in heuristics:
             try:
-                pruned_model, pruned_nodes = (
-                    prune_dead_nodes(model) if prune_dead else (model, ())
-                )
+                if planning is None:
+                    pruned_model, pruned_nodes = (
+                        prune_dead_nodes(model) if prune_dead else (model, ())
+                    )
+                    if skip_finerank_filter:
+                        planning = PlanningGraphs.unfiltered(pruned_model)
+                    else:
+                        planning = extract_finerank(pruned_model, custom_ops=custom_ops)
                 strategy_hardware = self.hardware or _normalise_hardware(
                     getattr(heuristic, "hardware", None)
                 )
-                if isinstance(heuristic, SketchHeuristic):
+                if isinstance(heuristic, (SketchHeuristic, ScopeHeuristic)):
                     spec = heuristic.propose(
-                        pruned_model,
+                        planning.snapshot,
+                        interface=planning.planning_interface,
                         hardware=strategy_hardware,
                         custom_ops=custom_ops,
                     )
-                elif isinstance(heuristic, ScopeHeuristic):
-                    spec = heuristic.propose(
-                        pruned_model, hardware=strategy_hardware, custom_ops=custom_ops
-                    )
                 else:
-                    spec = heuristic.propose(pruned_model)
+                    spec = heuristic.propose(planning.snapshot)
+                spec = planning.restore_interface(spec)
             except (PartitionSpecError, PartitionResolveError) as exc:
                 results.append(
                     HeuristicResult(
@@ -776,7 +787,8 @@ class GraphPartitioner:
                 resolver = PartitionSpecResolver(
                     pruned_model, hardware, custom_ops=custom_ops
                 )
-                candidate = resolver.resolve(spec)
+                candidate = planning.resolve(resolver, spec, custom_ops=custom_ops)
+                spec = candidate.spec
             except (PartitionSpecError, PartitionResolveError) as exc:
                 results.append(
                     HeuristicResult(

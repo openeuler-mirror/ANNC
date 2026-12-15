@@ -29,6 +29,7 @@ related:
 |---|---|
 | `partition/partition.py` | 解析器、候选结构、`GraphPartitioner`、`Heuristic` 协议与 `ScopeHeuristic` 入口。 |
 | `partition/placement.py` | v6 设备组展开、完整互斥归属及机器/设备引用校验。 |
+| `partition/finerank.py` | `extract_finerank()` 提取精排分支的规划副本，`PlanningGraphs.resolve()` 将归属映射回活跃图。 |
 | `partition/prune.py` | `prune_dead_nodes()`：按公开接口活性删除不可达节点，保留变量与元数据闭包。 |
 | `partition/spec.py` | 重导出 `spec/` 的 PartitionSpec 契约。 |
 | `partition/scope/` | 完整硬单元与四阶段自动规划、显式 scope selector，见 [scope.md](scope.md)。 |
@@ -52,15 +53,23 @@ related:
 
 | 方法 | 行为 |
 |---|---|
-| `plan(model, config_path=..., heuristic=..., prune_dead=False, custom_ops=None)` | 解析唯一候选来源，可选剪枝，返回 `PartitionPlan`；本方法不做独立校验。 |
-| `resolve(...)` | `plan()` 的别名，语义保持“只解析、不断言合法”。 |
+| `plan(model, config_path=..., heuristic=..., prune_dead=False, custom_ops=None, fetches=(), skip_finerank_filter=False)` | 解析唯一候选来源，可选剪枝，返回待独立校验的 `PartitionPlan`。 |
+| `resolve(...)` | 调用 `plan()`，不接受 `fetches`，不做独立校验。 |
 | `design(...)` | `plan()` 后执行 `PartitionValidator`，存在 error 时抛 `PartitionValidationError`。 |
 | `validate(model, resolved)` | 校验已有候选并返回 `ValidatedPlan`。 |
-| `evaluate(model, heuristics=[...], prune_dead=False, custom_ops=None)` | 按同一路径批量评估多个启发式，失败以 `HeuristicResult.error` 返回。 |
+| `evaluate(model, heuristics=[...], prune_dead=False, custom_ops=None, skip_finerank_filter=False)` | 按同一路径批量评估多个启发式，失败以 `HeuristicResult.error` 返回。 |
 
 `config_path` 与 `heuristic` 恰好提供一个。`config_path` 可为 JSON 路径或已经解析的内存 `PartitionSpec`；两者均经过同一模型身份校验。合并 CLI 使用后者，避免绑定并写回配置后再次读取文件。CLI 固定使用 `prune_dead=True`；库调用方可以解析未剪枝候选用于静态分析。`custom_ops` 是 `CustomOpCatalog`，为 TensorFlow 未注册的算子提供输出 dtype；省略时这类算子的边界 dtype 保持 unknown。`PartitionPlan` 与 `ValidatedPlan` 记录所用的 `custom_ops`，供通信与写出复用。
 
-启用剪枝时，自动入口先剪枝，再在同一副本上生成 spec 与解析归属；配置入口先读取 spec 与显式接口，再剪枝并解析归属。
+自动切分与配置回放遵循同一顺序。
+
+1. 在源图上确定公开接口。启用 `prune_dead` 时按公开接口剪枝，得到活跃图，否则直接使用源图。只有这一步删除的节点计入 `pruned_nodes`。
+2. 在活跃图上只查找固定出口 `model_2/main_2/finerank_out:0`，沿上游依赖提取规划副本。出口不存在或模型含对象图时直接使用活跃图。签名和输出别名不参与分支选择。
+3. 在规划副本上运行启发式或展开分支 SPEC 的 scope，按节点名将归属映射回活跃图。只属于其他活跃分支的计算留在入口设备。边界重算、独立校验、通信和导出均使用活跃图，已剪掉的节点不会恢复。
+
+零签名模型可通过 `--fetch` 或 `model.interface` 声明公开接口。两者均未指定时，全局剪枝保留原图。
+
+规划副本优先复用包含固定出口的 `serving_default`，其次复用唯一匹配的签名。无法确定唯一签名时，Scope 和 Sketch 使用从规划副本推导的临时接口。该接口不会替换活跃图的公开接口，也不会写入导出 SPEC。
 
 ### 3.3 推理活性剪枝
 
@@ -97,6 +106,7 @@ related:
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `tests/test_partition.py` | v6 设备组归属与重叠拒绝、原子区域、边界重算、指标、空侧、分层接口。 |
+| `tests/test_branch.py` | 公开接口剪枝、分支选择、活跃图归属和回放。 |
 | `tests/test_prune.py` | 签名/显式接口剪枝、元数据闭包、对象图分支。 |
 | `tests/test_custom_ops.py` | 自定义算子契约进入边界边 dtype，以及 `resolve()`、`evaluate()` 对契约的透传。 |
 | `tests/test_dtype_resolution.py` | 边界边的 dtype 与 shape 同通信计划、OpDef 一致：比较、`Cast`、`Shape` 与非零端口。 |

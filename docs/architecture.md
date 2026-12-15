@@ -84,7 +84,7 @@ PartitionSpec v6 通过 `targets[].machine_id` 与 `devices[].units` 声明机�
 
 CLI 在分区前始终执行推理活性剪枝：
 
-- 有签名时从公开签名输入/输出计算活性闭包；零签名时从 `model.interface` 解析后的显式输入/输出计算；
+- 有签名时对所有签名的输入和输出求活性闭包。零签名时只按 `model.interface` 或 `--fetch` 指定的公开接口剪枝。两者均未提供时保留完整输入图。
 - 显式接口在剪枝前完成图绑定，未知张量、非法端口、非 Placeholder 输入、dtype 冲突和已知 shape 冲突提前报错；
 - 删除不可达训练更新、失效初始化与空 collection；
 - 保留变量读取、SaverDef、初始化根和序列化 VariableDef 的生产者闭包；
