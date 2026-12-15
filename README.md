@@ -27,13 +27,16 @@ annc-partition --help
 
 ### 可选安装 Sketch
 
-使用 `-g sketch` 或 `-g sketch-v2` 时，在已安装 ANNC 的 Python 环境中用 `pip` 安装与系统、CPU 架构和 Python 版本匹配的 Sketch wheel。将 Linux ARM64 和 CPython 3.11 的 wheel 放在 `artifacts/sketch/` 后，可以在仓库根目录运行以下命令。
+使用 `-g sketch` 或 `-g sketch-v2` 时，在已安装 ANNC 的 Linux CPython 3.11 环境中运行 `uname -m` 查看架构，然后在仓库根目录执行对应的安装命令。
 
-```bash
-python -m pip install artifacts/sketch/annc_sketch-1.0.0-cp311-cp311-linux_aarch64.whl
-```
+| 架构 | 安装命令 |
+|---|---|
+| `aarch64` | `python -m pip install artifacts/sketch/annc_sketch-1.0.0-cp311-cp311-linux_aarch64.whl` |
+| `x86_64` | `python -m pip install artifacts/sketch/annc_sketch-1.0.0-cp311-cp311-linux_x86_64.whl` |
 
 ANNC 在选择 Sketch 策略时按需加载扩展。运行参数见 [CLI 文档](docs/modules/cli.md#可选-sketch-二进制)。
+
+`artifacts/sketch/` 只保留当前版本。升级 Sketch 时，从同一源码版本构建两种架构的 wheel，在同一提交中替换旧包并更新上表。
 
 ## 最短示例
 

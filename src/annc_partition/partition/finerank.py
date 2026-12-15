@@ -109,8 +109,11 @@ def extract_finerank(
         planning_interface = interface_from_fetches(
             snapshot, (f"finerank={_FINERANK_ROOT}:0",), custom_ops=custom_ops,
         )
-    logger.info("selected %d of %d active nodes for planning, output=%s",
-                len(retain), len(view.nodes), _FINERANK_ROOT)
+    logger.warning(
+        "finerank filter selected %d of %d active nodes for planning, output=%s. "
+        "Use --skip-finerank-filter to plan on all active nodes.",
+        len(retain), len(view.nodes), _FINERANK_ROOT,
+    )
     return PlanningGraphs(active, snapshot, interface, planning_interface, excluded)
 
 

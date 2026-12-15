@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [module, cli]
 related:
   - README.md
@@ -49,13 +49,15 @@ related:
 | `-g`、`--heuristic ID` | 二选一 | `scope`、`sketch` 或 `sketch-v2`。 |
 | `--hardware PATH` | 否 | rich Hardware v1 JSON，仅与 `-g scope` 搭配；描述设备、物理机器、入口设备与有向链路。 |
 | `--fetch [NAME=]NODE[:PORT]` | 否 | 运行切分时为零签名模型声明输出，可重复使用。省略端口时取 0。可配合自动切分或未声明接口的手动 SPEC。 |
-| `--skip-finerank-filter` | 否 | 跳过[精排分支提取](partition/README.md#32-graphpartitioner)，保留全局剪枝。默认按精排副本解析手写 SPEC，回放映射后的完整图 SPEC 时加此选项。 |
+| `--skip-finerank-filter` | 否 | 跳过[精排分支提取](partition/README.md#32-graphpartitioner)，保留全局剪枝。回放映射后的完整图 SPEC 时加此选项。 |
 | `--op-affinity PATH` | 否 | 覆盖包内算子亲和策略的 JSON，仅与 `-g scope` 搭配。 |
 | `--custom-ops PATH` | 否 | TensorFlow 未注册算子的 customop 契约：`PATH` 为单个契约文件或契约目录；缺省读取被切分模型同目录的 `customop/`（未给 `--merge` 时即 `SAVED_MODEL` 同目录），两种来源都可缺省。 |
 | `--granularity {region,target}` | 否 | 默认 `region` 导出连接模型，`target` 导出[通信计划](communication/target-plan.md)和审计文件。 |
 | `-o`、`--output DIR` | 是 | 产物目录；每次运行原子发布一份完整结果。 |
 | `-v`、`--verbose` | 否 | 可重复；`-v` 输出 INFO，`-vv` 输出 DEBUG。 |
 | `-V`、`--version` | 否 | 输出版本号并退出。 |
+
+默认情况下，CLI 在全局剪枝后查找完整节点名 `model_2/main_2/finerank_out`。仅后缀相同的节点不会触发过滤。找到该节点且模型不含 `object_graph_def` 时，CLI 在精排副本上运行启发式或解析手写 SPEC，并向 stderr 输出警告，列出出口、规划节点数和活跃节点总数。使用 `--skip-finerank-filter` 可在整个活跃图上规划。
 
 例如，`--fetch scores=head/scores:0 --fetch head/classes:1` 会导出名为 `scores` 和 `head/classes:1` 的输出。省略别名时，端口 0 使用节点名，其他端口使用完整张量名。工具沿所选输出向上查找依赖，遇到 `Placeholder` 或 `PlaceholderWithDefault` 即将其作为公开输入。输出类型和形状取自原图，未注册算子的输出类型也可由 customop 契约提供，未知维度保留为 unknown。生成的接口写入 `partition-spec.json` 和 caller 的 `serving_default`。已有签名或接口声明时会报告冲突。
 

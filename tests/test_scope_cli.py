@@ -331,6 +331,7 @@ class ScopeCliTests(unittest.TestCase):
         args = ('-g', 'scope', '--hardware', hardware_path, '--op-affinity', policy)
         run = self.cli(*args, '--fetch', 'copied=dense/copy:0', '--fetch', 'dense/mm', '-o', out)
         self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn('warning: partition.finerank:', run.stderr)
         spec = json.loads((out / 'partition-spec.json').read_bytes())
         interface = spec['model']['interface']
         self.assertEqual([i['name'] for i in interface['inputs']], ['x'])
@@ -363,6 +364,11 @@ class ScopeCliTests(unittest.TestCase):
         out = self.path / 'one'
         result = self.cli('-g', 'scope', '--hardware', self.two_machine_hw, '-o', out)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('[annc] warning: partition.finerank:', result.stderr)
+        self.assertIn('4 of 7 active nodes', result.stderr)
+        self.assertIn(FINERANK_ROOT, result.stderr)
+        self.assertIn('--skip-finerank-filter', result.stderr)
+        self.assertNotIn('--skip-finerank-filter', result.stdout)
         self.assertFalse(json.loads((out / 'output-manifest.json').read_bytes())['deployable'])
         spec = json.loads((out / 'partition-spec.json').read_text())
         self.assertNotIn('interface', spec['model'])
@@ -430,6 +436,7 @@ class ScopeCliTests(unittest.TestCase):
         result = self.cli('-c', out / 'partition-spec.json', '--skip-finerank-filter',
                           '--hardware', self.two_machine_hw, '-o', replay)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('warning: partition.finerank:', result.stderr)
         for file in out.rglob('*'):
             if file.is_file():
                 self.assertEqual((replay / file.relative_to(out)).read_bytes(), file.read_bytes())
