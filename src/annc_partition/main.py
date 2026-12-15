@@ -25,8 +25,17 @@ from annc_partition.common.errors import (
     PartitionValidationError,
 )
 from annc_partition.communication import CommunicationInserter
-from annc_partition.output import OutputError, write_partitioned_model
-from annc_partition.partition import GraphPartitioner, ScopeHeuristic, SketchHeuristic
+from annc_partition.granularity import SplitGranularity
+from annc_partition.output import (
+    OutputError,
+    write_communication_plan,
+    write_partitioned_model,
+)
+from annc_partition.partition import (
+    GraphPartitioner,
+    ScopeHeuristic,
+    SketchHeuristic,
+)
 from annc_partition.reader import ModelReadError, SavedModelReader
 from annc_partition.merge import MergeError, bind_partition_config, merge_models
 from annc_partition.spec import CustomOpCatalog
@@ -48,6 +57,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Step 1: parse CLI options (model path, --config/--heuristic, required -o).
     cli = Cli().parse(argv)
     log.configure(cli.verbosity)
+    # Resolve the call granularity once for communication planning and output.
+    granularity = SplitGranularity(cli.get_granularity())
+    logger.info("split granularity: %s", granularity.value)
 
     # Step 2: read the SavedModel protobuf statically; no graph execution.
     try:
@@ -123,12 +135,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan = draft.validated(report)
     model = draft.model
 
-    # Step 5: lower the plan into remote calls, rewrite independent caller/callee
-    # copies and validate the result independently.
+    # Step 5: target planning stops at the operator-independent contract.
     try:
-        connected = CommunicationInserter().insert(
-            model, plan, custom_ops=custom_ops
-        )
+        inserter = CommunicationInserter(granularity)
+        if granularity is SplitGranularity.TARGET:
+            communication = inserter.plan(model, plan, custom_ops=custom_ops)
+        else:
+            connected = inserter.insert(model, plan, custom_ops=custom_ops)
     except (
         CommunicationContractError,
         CommunicationCapabilityError,
@@ -141,13 +154,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             verbosity=cli.verbosity,
         )
 
-    # Step 6: write each connected target plus spec, reports, communication plan
-    # and manifest; the directory is built atomically.
+    # Step 6: publish the validated artifacts atomically.
     output = cli.get_output()
     try:
-        write_partitioned_model(
-            model, plan, output, connected=connected, custom_ops=custom_ops
-        )
+        if granularity is SplitGranularity.TARGET:
+            write_communication_plan(model, plan, output, communication=communication)
+        else:
+            write_partitioned_model(
+                model, plan, output, connected=connected, custom_ops=custom_ops
+            )
     except (OutputError, OSError) as exc:
         return _fail(str(exc), verbosity=cli.verbosity)
     log.emit_result(NOTICE)

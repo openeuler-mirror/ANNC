@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-11
+updated: 2026-12-14
 tags: [module, cli]
 related:
   - README.md
@@ -51,6 +51,7 @@ related:
 | `--fetch [NAME=]NODE[:PORT]` | 否 | 运行切分时为零签名模型声明输出，可重复使用。省略端口时取 0。可配合自动切分或未声明接口的手动 SPEC。 |
 | `--op-affinity PATH` | 否 | 覆盖包内算子亲和策略的 JSON，仅与 `-g scope` 搭配。 |
 | `--custom-ops PATH` | 否 | TensorFlow 未注册算子的 customop 契约：`PATH` 为单个契约文件或契约目录；缺省读取被切分模型同目录的 `customop/`（未给 `--merge` 时即 `SAVED_MODEL` 同目录），两种来源都可缺省。 |
+| `--granularity {region,target}` | 否 | 默认 `region` 导出连接模型，`target` 导出[通信计划](communication/target-plan.md)和审计文件。 |
 | `-o`、`--output DIR` | 是 | 产物目录；每次运行原子发布一份完整结果。 |
 | `-v`、`--verbose` | 否 | 可重复；`-v` 输出 INFO，`-vv` 输出 DEBUG。 |
 | `-V`、`--version` | 否 | 输出版本号并退出。 |
@@ -69,8 +70,8 @@ related:
 2. `SavedModelReader().read()` 静态读取模型；`CustomOpCatalog.discover()` 加载自定义算子契约，契约不合法时以 `PartitionSpecError` 退出。
 3. `GraphPartitioner().plan(..., prune_dead=True)` 解析配置或启发式，并在分区前剪枝。
 4. `PartitionValidator().validate()` 独立重算；存在 error 时在通信前终止。
-5. `CommunicationInserter().insert()` 生成计划、重写双侧模型并独立复核。
-6. `write_partitioned_model()` 原子写出产物，成功后 `emit_result()`。
+5. `region` 调用 `insert()` 生成和复核连接模型。`target` 调用 `plan()` 生成和复核计划。
+6. 分别通过 `write_partitioned_model()` 或 `write_communication_plan()` 原子发布，成功后调用 `emit_result()`。
 
 ### 可选 Sketch 二进制
 

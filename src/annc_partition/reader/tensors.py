@@ -229,26 +229,52 @@ def tensor_signature(
     view: GraphView,
     defs: Mapping[str, Any],
     tensor: str,
+    *,
+    fallback_dtype: str | None = None,
+    fallback_evidence: str = "observed",
 ) -> tuple[str, tuple[int | None, ...] | None, str]:
-    """Resolve dtype and shape without loading the graph.
-
-    The dtype must be determined by the node or its registered OpDef. Shape
-    may stay ``None`` for an unknown rank and may contain ``None`` dimensions.
-    """
+    """Read tensor facts, checking existence and any known port bound first."""
     name, port = parse_tensor(tensor)
     node = view.node(name)
     if node is None:
         raise CommunicationContractError(
             f"{tensor!r} references unknown node {name!r}"
         )
-    dtype = observed_dtype(node, defs.get(name), port)
-    if dtype is None:
+    node_def = defs.get(name)
+    arity = output_arity(node_def)
+    if arity is None and node.output_dtypes:
+        arity = len(node.output_dtypes)
+    if arity is not None and port >= arity:
         raise CommunicationContractError(
-            f"{tensor!r} has no observable dtype; the communication contract "
-            "must not invent one"
+            f"{tensor!r} requests port {port}, but {node.op!r} exposes {arity} output(s)"
         )
-    shape = observed_shape(node, defs.get(name), port)
-    return dtype, shape, "observed"
+    dtype = observed_dtype(node, node_def, port)
+    shape = observed_shape(node, node_def, port)
+    if dtype is not None:
+        return dtype, shape, "observed"
+    if fallback_dtype is not None:
+        return fallback_dtype, shape, fallback_evidence
+    raise CommunicationContractError(
+        f"{tensor!r} has no observable dtype; the communication contract "
+        "must not invent one"
+    )
+
+
+def merge_tensor_shapes(
+    left: tuple[int | None, ...] | None,
+    right: tuple[int | None, ...] | None,
+    tensor: str,
+) -> tuple[int | None, ...] | None:
+    """Combine independent shape facts while retaining all known dimensions."""
+    if left is None:
+        return right
+    if right is None:
+        return left
+    if len(left) != len(right) or any(
+        a is not None and b is not None and a != b for a, b in zip(left, right)
+    ):
+        raise CommunicationContractError(f"tensor {tensor!r} has conflicting shape evidence")
+    return tuple(a if a is not None else b for a, b in zip(left, right))
 
 
 def dtype_supported(dtype: str) -> bool:
@@ -259,4 +285,4 @@ def dtype_supported(dtype: str) -> bool:
 
 def serialisable_dtype(dtype: str) -> bool:
     """Reject handles that must not be interpreted as tensors on the wire."""
-    return dtype not in {"resource", "variant", "ref"}
+    return dtype not in {"resource", "variant", "ref"} and not dtype.endswith("_ref")

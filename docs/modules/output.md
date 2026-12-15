@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-11
+updated: 2026-12-14
 tags: [module, output, artifacts]
 related:
   - README.md
@@ -40,7 +40,7 @@ related:
 write_partitioned_model(model, plan, output_dir, connected=connected)
 ```
 
-`connected` 是仅限关键字的可选参数，默认 `None`。只有 `connected is None` 时使用静态路径；传入 `ConnectedPlan` 时原样写入其模型字节和通信审计产物，不绑定设备或生成 `device-binding.json`。CLI 显式传入 `ConnectedPlan`，通信生成或校验失败时直接报错。
+`connected` 是仅限关键字的可选参数，默认 `None`。只有 `connected is None` 时使用静态路径；传入 `ConnectedPlan` 时原样写入其模型字节和通信审计产物，不绑定设备或生成 `device-binding.json`。默认 CLI 路径显式传入 `ConnectedPlan`，通信生成或校验失败时直接报错。
 
 输出目录须与输入目录不同且不存在或为空。两条路径共用资源复制、哈希、manifest/staging 与原子发布流程；失败时清理暂存目录。
 
@@ -51,6 +51,8 @@ write_partitioned_model(model, plan, output_dir, connected=connected)
 边界端口零沿用生产者名，非零端口使用避开源节点名的 `annc_boundary/<producer>/port_<n>` 名称，并同步改写节点输入、dense/sparse SignatureDef 和 node-list Collection 引用。静态 manifest 记录边界映射和设备绑定摘要，静态输出不生成通信计划，`deployable=false`。
 
 ### 3.3 产物
+
+`--granularity target` 通过 `write_communication_plan(model, validated, output_dir, communication=plan)` 复核并写出 [v3 计划和审计文件](communication/target-plan.md)，清单固定记录 `split_granularity="target"` 和 `states.models_generated=false`。写出器复用切分绑定的源图自定义算子契约，也接受显式的 `custom_ops`。两者同时提供时摘要须一致。实际用于复核的契约记录在清单中。两条写出路径均使用独立创建的随机暂存目录，并在同一文件系统内原子发布。下图展示默认 `region` 路径。
 
 ```text
 out-connected/

@@ -4,7 +4,7 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-02
-updated: 2026-12-10
+updated: 2026-12-14
 tags: [docs, index]
 related:
   - architecture.md
@@ -65,6 +65,7 @@ related:
 | [scope](modules/partition/scope.md) | `partition/scope/` |
 | [validate](modules/validate.md) | `validate/` |
 | [communication](modules/communication/README.md) | `communication/` |
+| [Target 通信计划详细设计](modules/communication/target-plan.md) | `communication/target/` |
 | [runtime](modules/communication/runtime.md) | `communication/runtime/` |
 | [cc](modules/communication/cc.md) | `communication/cc/` |
 | [protocol](modules/communication/protocol.md) | `communication/proto/` |

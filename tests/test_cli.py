@@ -10,7 +10,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.partition_fixtures import hardware_payload
+try:
+    from tests.partition_fixtures import hardware_payload
+except ImportError:  # discovered as top-level modules
+    from partition_fixtures import hardware_payload
 import annc_partition
 from annc_partition.cli import Cli
 from annc_partition.main import main
@@ -114,6 +117,28 @@ class CliTests(CliRunnerMixin, unittest.TestCase):
     def test_unknown_heuristic_id_fails_at_parse(self):
         result = self.run_cli(
             "/definitely/missing/model.pb", "--heuristic", "magic", "-o", "out"
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("invalid choice", result.stderr)
+
+    def test_granularity_defaults_to_region(self):
+        cli = Cli().parse(["model.pb", "-g", "scope", "-o", "out"])
+        self.assertEqual(cli.get_granularity(), "region")
+
+        cli = Cli().parse(
+            ["model.pb", "-g", "scope", "-o", "out", "--granularity", "target"]
+        )
+        self.assertEqual(cli.get_granularity(), "target")
+
+    def test_unknown_granularity_fails_at_parse(self):
+        result = self.run_cli(
+            "/definitely/missing/model.pb",
+            "--heuristic",
+            "scope",
+            "-o",
+            "out",
+            "--granularity",
+            "device",
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("invalid choice", result.stderr)
@@ -315,6 +340,39 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("non-empty", result.stderr)
+
+    def test_target_granularity_writes_only_the_plan_and_audit_files(self):
+        spec = self._write_default_spec()
+        first = self.directory / "out-target"
+        second = self.directory / "out-target-repeat"
+        for output in (first, second):
+            result = self.run_cli(
+                self.model_path, "--config", str(spec), "--granularity", "target",
+                "--output", str(output),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("deployable=false", result.stdout)
+            self.assertEqual({path.name for path in output.iterdir()}, {
+                "communication-plan.json", "output-manifest.json", "partition-graph.json",
+                "partition-spec.json", "validation-report.json",
+            })
+        raw = (first / "communication-plan.json").read_bytes()
+        self.assertEqual(raw, (second / "communication-plan.json").read_bytes())
+        plan = json.loads(raw)
+        self.assertEqual(plan["schema_version"], 3)
+        self.assertEqual(plan["granularity"], "target")
+        self.assertFalse(plan["deployable"])
+        call, = plan["calls"]
+        self.assertEqual(set(call), {
+            "id", "caller", "callee", "nodes", "inputs", "outputs",
+            "control_inputs", "control_outputs",
+        })
+        manifest = json.loads((first / "output-manifest.json").read_bytes())
+        self.assertEqual(manifest["split_granularity"], "target")
+        self.assertNotIn("custom_ops", manifest)
+        self.assertEqual(manifest["communication"]["call_ids"], [call["id"]])
+        self.assertNotIn("op_names", manifest["communication"])
+        self.assertFalse(manifest["states"]["models_generated"])
 
     def test_missing_signature_fails_before_output(self):
         model_path = write_model(

@@ -7,11 +7,24 @@ import json
 import logging
 import os
 import shutil
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from annc_partition.common.errors import PlannerError, stable_json_bytes
+from annc_partition.common.errors import (
+    CommunicationCapabilityError,
+    CommunicationContractError,
+    PlannerError,
+    stable_json_bytes,
+)
+from annc_partition.communication.contracts import plan_contracts
+from annc_partition.communication.target import (
+    TargetCommunicationPlan,
+    TargetCommunicationPlanValidator,
+)
+from annc_partition.granularity import SplitGranularity
 from annc_partition.common.graph_metadata import (
     filter_collections,
     reference_present as _reference_present,
@@ -110,12 +123,7 @@ def write_partitioned_model(
             raise OutputError(str(exc)) from exc
     target = Path(output_dir)
     _ensure_available(target, source_model.path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = target.parent / f".{target.name}.tmp-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
-    try:
-        staging.mkdir()
+    with _stage_output(target) as staging:
         sides = _write_sides(source_model, plan, staging, connected, bindings, hardware)
         (staging / "partition-spec.json").write_bytes(
             plan.candidate.spec.serialize()
@@ -212,17 +220,137 @@ def write_partitioned_model(
         (staging / "output-manifest.json").write_bytes(
             stable_json_bytes(manifest)
         )
-        if target.exists():
-            target.rmdir()
-        os.replace(staging, target)
-    except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
     if connected is None:
         logger.info("wrote static SavedModels to %s (deployable=false)", target)
     else:
         logger.info("wrote connected SavedModels to %s", target)
     return target
+
+
+def write_communication_plan(
+    model: SavedModelFile,
+    plan: ValidatedPlan,
+    output_dir: str | Path,
+    *,
+    communication: TargetCommunicationPlan,
+    granularity: SplitGranularity = SplitGranularity.TARGET,
+    custom_ops: Any = None,
+) -> Path:
+    """Publish a validated target plan with its cut and audit evidence."""
+    if granularity is not SplitGranularity.TARGET or not isinstance(
+        communication, TargetCommunicationPlan
+    ):
+        raise OutputError("expected a target communication plan")
+    source_model = plan.model if plan.model is not None else model
+    _check_static_binding(source_model, plan)
+    try:
+        custom_ops = plan_contracts(plan, custom_ops)
+        TargetCommunicationPlanValidator().validate(
+            source_model, plan, communication, custom_ops=custom_ops
+        )
+    except (CommunicationContractError, CommunicationCapabilityError) as exc:
+        raise OutputError(str(exc)) from exc
+    target = Path(output_dir)
+    _ensure_available(target, source_model.path)
+    with _stage_output(target) as staging:
+        (staging / "partition-spec.json").write_bytes(
+            plan.candidate.spec.serialize()
+        )
+        report_bytes = plan.serialize()
+        (staging / "validation-report.json").write_bytes(report_bytes)
+        graph_bytes = partition_graph_bytes(source_model, plan)
+        (staging / "partition-graph.json").write_bytes(graph_bytes)
+        plan_bytes = communication.serialize()
+        (staging / "communication-plan.json").write_bytes(plan_bytes)
+        notes = [
+            "communication-plan.json is deployment-free; endpoints are supplied "
+            "by each container at startup",
+            "no target SavedModel was generated: this stage stops at the cut and "
+            "the call contract",
+            "deployable stays false until a downstream adapter materializes both "
+            "sides and a two-container run reports numerically validated outputs",
+        ]
+        if plan.pruned_nodes:
+            roots = (
+                "the resolved public interface"
+                if plan.resolved_interface is not None
+                else "SignatureDef outputs"
+            )
+            notes.append(
+                f"{len(plan.pruned_nodes)} dead node(s) unreachable from "
+                f"{roots} were pruned before partitioning"
+            )
+        manifest: dict[str, Any] = {
+            "source": {
+                "path": source_model.path,
+                "sha256": source_model.sha256,
+                "size_bytes": source_model.size_bytes,
+            },
+            "graph_sha256": plan.graph_sha256,
+            "tags": list(plan.tags),
+            "host": plan.candidate.host,
+            "split_granularity": granularity.value,
+            "interface": {
+                "source": communication.interface.source,
+                "signature_name": communication.interface.signature_name,
+                "mapping_sha256": interface_mapping_sha256(
+                    communication.interface
+                ),
+            },
+            "partition_spec_sha256": spec_sha256(plan.candidate.spec),
+            "validation_report_sha256": hashlib.sha256(report_bytes).hexdigest(),
+            "partition_graph_sha256": hashlib.sha256(graph_bytes).hexdigest(),
+            "deployable": False,
+            "communication": {
+                "kind": "target",
+                "schema_version": communication.schema_version,
+                "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
+                "partition_spec_sha256": communication.partition_spec_sha256,
+                "call_count": len(communication.calls),
+                "call_ids": [call.id for call in communication.calls],
+                "validated": True,
+            },
+            "notes": notes,
+            "states": {
+                "partition_validated": True,
+                "communication_validated": True,
+                "models_generated": False,
+                "runtime_ready": False,
+                "numerically_validated": False,
+            },
+        }
+        if plan.pruned_nodes:
+            manifest["pruning"] = {
+                "dead_node_count": len(plan.pruned_nodes),
+                "dead_node_sha256": hashlib.sha256(
+                    stable_json_bytes(list(plan.pruned_nodes))
+                ).hexdigest(),
+            }
+        if custom_ops is not None:
+            manifest["custom_ops"] = custom_ops.to_json_dict()
+        (staging / "output-manifest.json").write_bytes(
+            stable_json_bytes(manifest)
+        )
+    logger.info("wrote communication plan artifacts to %s", target)
+    logger.warning(
+        "communication plan written without target models (deployable=false); "
+        "downstream materialization and runtime execution are not verified"
+    )
+    return target
+
+
+@contextmanager
+def _stage_output(target: Path):
+    """Publish beside the destination and clean up only our own staging directory."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
+    try:
+        yield staging
+        # Replacing an empty directory is atomic and never removes a nonempty one.
+        os.replace(staging, target)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 
 def _check_static_binding(model: SavedModelFile, plan: ValidatedPlan) -> None:

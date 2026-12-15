@@ -4,13 +4,14 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-10
+updated: 2026-12-14
 tags: [module, communication]
 related:
   - ../README.md
   - runtime.md
   - cc.md
   - protocol.md
+  - target-plan.md
   - ../validate.md
 ---
 
@@ -18,18 +19,17 @@ related:
 
 ## 1. 职责与边界
 
-`communication/` 把已校验的切分计划降低为部署无关的调用契约，重写独立的 caller/callee 模型副本，并对计划与两张图执行独立复核。子目录分别承载运行时、C++ 算子与线协议。
-
-- 输入：`SavedModelFile`、`ValidatedPlan`。
-- 输出：`CommunicationPlan`、`ConnectedPlan`、`CommunicationValidator` 报告。
-- 边界：本模块生成模型对与契约；endpoint、凭证与超时由部署配置承担，进程间执行由运行时承担。
+`communication/` 消费 `SavedModelFile` 和 `ValidatedPlan`。默认 `region` 路径生成 v2 契约，重写双侧模型并独立复核。`target` 路径只生成与具体通信算子无关的 [Target 通信计划](target-plan.md)，供 Binder 和 Connect 共用。
 
 ## 2. 目录与关键文件
 
 | 文件 | 角色 |
 |---|---|
 | `communication/plan.py` | 不可变契约：`CommunicationPlan`、`RemoteCallSpec`、`InvocationRegion`、`CallInput`、`CallOutput`、`CalleeIdentity`。 |
-| `communication/lower.py` | `CommunicationPlanner`、`resolve_interface()`：接口选择、区域发现、契约生成与能力检查。 |
+| `communication/target/` | [Target 通信计划 v3](target-plan.md)、规划器和独立校验器。 |
+| `communication/backend.py` | 按 `SplitGranularity` 选择规划器。 |
+| `communication/contracts.py` | 解析源模型的公开接口和自定义算子契约。 |
+| `communication/lower.py` | `CommunicationPlanner` 的区域发现、契约生成与能力检查。 |
 | `communication/transform.py` | `CommunicationGraphTransformer`、`ConnectedModel`、`ConnectedPlan`：双侧图重写。 |
 | `communication/validate.py` | `CommunicationValidator`：计划、签名与两张图的独立复核。 |
 | `communication/tensors.py` | 读取阶段张量工具的重导出与 `TensorInfo` 构造。 |
@@ -48,6 +48,8 @@ related:
 2. `CommunicationGraphTransformer().connect()` 重写双侧独立副本。
 3. `CommunicationValidator().validate()` 独立复核。
 4. 存在 error 时抛 `CommunicationValidationError`；通过后返回绑定报告的 `ConnectedPlan`。
+
+`CommunicationInserter(SplitGranularity.TARGET).plan(model, validated)` 返回 `TargetCommunicationPlan`。类图、边界推演和交互时序见 [Target 通信计划详细设计](target-plan.md)。以下章节说明默认 `region` 路径。
 
 ### 3.2 契约结构
 

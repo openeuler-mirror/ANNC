@@ -370,7 +370,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.settrace(tracer)
             try:
                 suite = unittest.TestLoader().discover(
-                    str(tests), pattern=args.pattern
+                    str(tests), pattern=args.pattern,
+                    top_level_dir=str(tests.parent),
                 )
                 runner = unittest.TextTestRunner(
                     verbosity=2 if args.verbose else 1

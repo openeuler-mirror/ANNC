@@ -144,6 +144,23 @@ class TensorHelperTests(unittest.TestCase):
         ):
             tensor_signature(view, node_defs(model.graph_def), "custom:0")
 
+    def test_signature_fallback_preserves_port_validation(self):
+        from annc_partition.communication import resolve_interface
+
+        nodes = [
+            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1}},
+            {"name": "out", "op": "ExampleCustom", "inputs": ["input"]},
+        ]
+        model = _model(self.directory, nodes)
+        view = GraphView.from_graph_def(model.graph_def)
+        defs = node_defs(model.graph_def)
+        signature = model.meta_graph.signature_def["serving_default"]
+        signature.outputs["y"].dtype = 1
+        self.assertEqual(resolve_interface(model, view, defs).outputs[0].dtype, "float32")
+        signature.outputs["y"].name = "input:1"
+        with self.assertRaisesRegex(CommunicationContractError, "requests port 1"):
+            resolve_interface(model, view, defs)
+
     def test_opdef_default_dtype_is_observable(self):
         model = _model(
             self.directory,

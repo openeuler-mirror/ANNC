@@ -11,7 +11,7 @@
 
 ## 核心架构
 
-- 主流程保持 `reader → partition → validate → communication → output`，公共 API 由各模块的 `__init__.py` 导出；CLI 始终执行推理活性剪枝与通信插入，库输出 API 允许显式省略 `ConnectedPlan` 以写出静态分区，两目标以外的通信留待后续扩展并明确报错。
+- 主流程保持 `reader → partition → validate → communication → output`，公共 API 由各模块的 `__init__.py` 导出；CLI 始终执行推理活性剪枝，默认生成通信模型，选择 `--granularity target` 时独立校验并导出通信计划，库输出 API 允许显式省略 `ConnectedPlan` 以写出静态分区，两目标以外的通信留待后续扩展并明确报错。
 - `reader` 以原始字节为事实源，不修改输入；`partition` 只生成切分方案；`validate` 独立重算合法性；`communication` 只生成部署无关的计划与独立模型副本；`output` 只写经过校验的计划。
 - 启发式只提供候选方案，不能替代独立校验；静态 `inspect` 只解析 protobuf，不加载、初始化或执行图。
 - 自定义算子、控制流、变量与资源操作默认不得跨切分边界；共享基础设施按既有闭包规则保留，例外必须有明确证据。

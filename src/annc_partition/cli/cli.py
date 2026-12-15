@@ -8,11 +8,12 @@ from collections.abc import Sequence
 from typing import Any, NoReturn
 
 from annc_partition import __version__
+from annc_partition.granularity import DEFAULT_GRANULARITY, SplitGranularity
 from annc_partition.partition import BUILTIN_HEURISTICS
 
 EPILOG = (
     "The spike validates split designs: one model, one candidate source, "
-    "independent validation and AnncRemoteCall insertion. Execution and numeric "
+    "independent validation and communication planning. Execution and numeric "
     "validation run later, so every artifact stays deployable=false."
 )
 
@@ -93,6 +94,13 @@ class Cli(argparse.ArgumentParser):
         self.add_argument("--merge-validation", metavar="JSON", help="signature inputs and optional expected outputs (requires --merge-recover)")
         self.add_argument("--merge-op-library", action="append", default=[], metavar="PATH", help="explicit custom kernel library for recovery workers (requires --merge-recover)")
         self.add_argument(
+            "--granularity",
+            choices=[item.value for item in SplitGranularity],
+            default=DEFAULT_GRANULARITY.value,
+            help="region exports connected models (default), target exports "
+            "a static communication plan with one call per non-host target",
+        )
+        self.add_argument(
             "-o",
             "--output",
             metavar="DIR",
@@ -150,6 +158,9 @@ class Cli(argparse.ArgumentParser):
         """Optional path to the custom operator descriptions."""
         return self._options["custom_ops"]
 
+    def get_granularity(self) -> str:
+        return self._options["granularity"]
+
     def get_output(self) -> str | None:
         """Return the artifact output directory, or None when unset."""
         return self._options["output"]
@@ -198,6 +209,7 @@ class Cli(argparse.ArgumentParser):
             "op_affinity": args.op_affinity,
             "merge_options": {"secondary": args.merge_model, "contract": args.merge_config, "output": args.merge_output} if args.merge else None,
             "custom_ops": args.custom_ops,
+            "granularity": args.granularity,
         }
         if args.merge_recover:
             self._options["merge_options"].update(recover=True, validation=args.merge_validation,
