@@ -16,7 +16,8 @@ from pathlib import Path
 from annc_partition.cli import Cli
 from annc_partition.common import errors
 from annc_partition.communication import CommunicationInserter
-from annc_partition.output import write_partitioned_model
+from annc_partition.granularity import SplitGranularity
+from annc_partition.output import OutputError, write_communication_plan, write_partitioned_model
 from annc_partition.partition import (
     ExplicitInterfaceSpec,
     ExplicitTensorSpec,
@@ -622,6 +623,69 @@ class DescribedCustomOpTests(unittest.TestCase):
         ):
             CommunicationInserter().insert(model, plan, custom_ops=_catalog(DECODE))
 
+    def test_target_plan_and_validator_receive_custom_op_contracts(self):
+        nodes = GRAPH[:1] + [
+            _node("cpu/decode", "ToyDecodeSparse", ["input"]),
+            _node("gpu/scale", "Mul", ["cpu/decode", "cpu/decode"], T=1),
+        ]
+        path = write_inference_model(self.directory, nodes, name="target_custom.pb")
+        model = SavedModelReader().read(path)
+        config = _spec(
+            self.directory / "target_custom.json",
+            model.sha256,
+            ("cpu/decode",),
+            "gpu/scale",
+        )
+        validated = self.partitioner.design(
+            model, config_path=config, prune_dead=True, custom_ops=self.catalog
+        )
+        # Exercise the explicit argument path, as well as contracts retained
+        # on a normal ValidatedPlan by the partition pipeline.
+        without_attached_catalog = replace(validated, custom_ops=None)
+        plan = CommunicationInserter(SplitGranularity.TARGET).plan(
+            model,
+            without_attached_catalog,
+            custom_ops=self.catalog,
+        )
+        self.assertEqual(
+            [(item.tensor, item.dtype) for item in plan.calls[0].inputs],
+            [("cpu/decode:0", "float32")],
+        )
+        # The planner invokes this independently too; call it directly to
+        # verify the validator can resolve dtype only from its passed catalog.
+        from annc_partition.communication import TargetCommunicationPlanValidator
+
+        TargetCommunicationPlanValidator().validate(
+            model, without_attached_catalog, plan, custom_ops=self.catalog
+        )
+        with self.assertRaisesRegex(
+            errors.CommunicationContractError, "no observable dtype"
+        ):
+            TargetCommunicationPlanValidator().validate(
+                model, without_attached_catalog, plan
+            )
+
+        signature = model.meta_graph.signature_def["serving_default"]
+        signature.outputs["invalid"].name = "cpu/decode:1"
+        signature.outputs["invalid"].dtype = 1
+        with self.assertRaisesRegex(errors.CommunicationContractError, "requests port 1"):
+            CommunicationInserter("target").plan(
+                model, without_attached_catalog, custom_ops=self.catalog
+            )
+        del signature.outputs["invalid"]
+
+        out = self.directory / "target-explicit-catalog"
+        write_communication_plan(
+            model, without_attached_catalog, out, communication=plan, custom_ops=self.catalog
+        )
+        manifest = json.loads((out / "output-manifest.json").read_bytes())
+        self.assertEqual(manifest["custom_ops"], self.catalog.to_json_dict())
+        with self.assertRaisesRegex(OutputError, "differs from the contracts"):
+            write_communication_plan(
+                model, validated, self.directory / "mismatched-catalog",
+                communication=plan, custom_ops=_catalog(DECODE, CONVERT),
+            )
+
     def test_contract_reaches_the_call_contract_and_the_manifest(self):
         plan = self.partitioner.resolve(
             self.model, config_path=self.spec_path, custom_ops=self.catalog
@@ -799,6 +863,31 @@ class CustomOpsCliTests(unittest.TestCase):
         self.assertIn("--custom-ops PATH", self.cli("--help").stdout)
         options = ["model.pb", "-c", "s.json", "-o", "out", "--custom-ops", "customop"]
         self.assertEqual(Cli().parse(options).get_custom_ops(), "customop")
+
+    def test_custom_op_contract_reaches_target_cli_planning(self):
+        _write(self.sidecar, DECODE)
+        out = self.directory / "target-out"
+        result = self.cli(
+            "-c", self.spec,
+            "--granularity", "target",
+            "-o", out,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.custom_ops(out),
+            {
+                "path": str(self.sidecar),
+                "sha256": _catalog(DECODE).sha256,
+                "ops": ["ToyDecodeSparse"],
+            },
+        )
+        plan = json.loads((out / "communication-plan.json").read_bytes())
+        self.assertNotIn("custom_ops", plan)
+        call = plan["calls"][0]
+        self.assertEqual(
+            [(item["tensor"], item["dtype"]) for item in call["inputs"]],
+            [("prep/decode:0", "float32")],
+        )
 
     def test_fetch_resolves_unregistered_output_from_custom_op_contract(self):
         self.model = write_model(self.directory, GRAPH, name="unsigned.pb")

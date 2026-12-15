@@ -2,13 +2,15 @@
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
 
 from annc_partition.communication import CommunicationInserter
-from annc_partition.output import OutputError, write_partitioned_model
+from annc_partition.granularity import SplitGranularity
+from annc_partition.output import OutputError, write_communication_plan, write_partitioned_model
 from annc_partition.partition import GraphPartitioner, ScopeHeuristic
 from annc_partition.reader import SavedModelReader
 from tests.partition_fixtures import fixture_hardware, gpu_fixture_hardware
@@ -91,6 +93,27 @@ class OutputTests(unittest.TestCase):
             manifest["partition_graph_sha256"],
             hashlib.sha256(graph_path.read_bytes()).hexdigest(),
         )
+
+    def test_writers_preserve_directories_matching_legacy_staging_name(self):
+        for kind in ("region", "target"):
+            with self.subTest(kind=kind):
+                output = self.directory / kind
+                source = self.directory / f".{kind}.tmp-{os.getpid()}"
+                source.mkdir()
+                model = SavedModelReader().read(write_inference_model(source, ACYCLIC_PIPELINE))
+                before = Path(model.path).read_bytes()
+                hardware = gpu_fixture_hardware()
+                validated = GraphPartitioner(hardware=hardware).design(
+                    model, heuristic=ScopeHeuristic("gpu", hardware=hardware)
+                )
+                if kind == "region":
+                    _write_connected(model, validated, output)
+                else:
+                    comm = CommunicationInserter("target").plan(model, validated)
+                    write_communication_plan(model, validated, output, communication=comm)
+                self.assertEqual(Path(model.path).read_bytes(), before)
+                self.assertTrue((output / "output-manifest.json").is_file())
+                self.assertEqual(list(self.directory.glob(f".{kind}.tmp-*")), [source])
 
     def test_connected_writer_preserves_model_bytes_without_static_bindings(self):
         model = SavedModelReader().read(
@@ -255,6 +278,71 @@ class OutputTests(unittest.TestCase):
                 model, plan, self.directory / "unsafe-out", connected=connected
             )
         self.assertFalse((self.directory / "unsafe-out").exists())
+
+    def test_write_communication_plan_writes_plan_only_artifacts(self):
+        nodes = list(ACYCLIC_PIPELINE) + [
+            {"name": "dead/out", "op": "Identity", "inputs": ["input"], "attrs": {"T": 1}},
+        ]
+        sig = {
+            "name": "serving_default",
+            "inputs": {"x": ("input:0", 1)},
+            "outputs": {"y1": ("cpu/out:0", 1), "y2": ("gpu/out:0", 1)},
+        }
+        model = SavedModelReader().read(
+            write_inference_model(self.directory, nodes, name="planonly.pb", signature=sig)
+        )
+        hardware = gpu_fixture_hardware()
+        draft = GraphPartitioner(hardware=hardware).plan(
+            model,
+            heuristic=ScopeHeuristic("gpu", hardware=hardware),
+            prune_dead=True,
+        )
+        from annc_partition.validate import PartitionValidator
+
+        report = PartitionValidator().validate(
+            draft.candidate,
+            draft.view,
+            draft.model.graph_def,
+            draft.model.meta_graph,
+            hardware=hardware,
+        )
+        validated = draft.validated(report)
+        comm_plan = CommunicationInserter(SplitGranularity.TARGET).plan(
+            validated.model, validated
+        )
+        out_dir = self.directory / "plan-only"
+        write_communication_plan(
+            validated.model,
+            validated,
+            out_dir,
+            communication=comm_plan,
+            granularity=SplitGranularity.TARGET,
+        )
+        self.assertEqual(
+            sorted(path.name for path in out_dir.iterdir()),
+            [
+                "communication-plan.json",
+                "output-manifest.json",
+                "partition-graph.json",
+                "partition-spec.json",
+                "validation-report.json",
+            ],
+        )
+        manifest = json.loads((out_dir / "output-manifest.json").read_text())
+        self.assertEqual(manifest["split_granularity"], "target")
+        self.assertEqual(manifest["communication"]["kind"], "target")
+        self.assertEqual(manifest["communication"]["plan_sha256"], comm_plan.sha256())
+        self.assertEqual((out_dir / "communication-plan.json").read_bytes(), comm_plan.serialize())
+        invalid = self.directory / "bad-plan"
+        with self.assertRaisesRegex(OutputError, "graph SHA256"):
+            write_communication_plan(
+                model, validated, invalid, communication=replace(comm_plan, graph_sha256="0" * 64)
+            )
+        self.assertFalse(invalid.exists())
+        self.assertFalse(manifest["deployable"])
+        self.assertFalse(manifest["states"]["models_generated"])
+        self.assertEqual(manifest["pruning"]["dead_node_count"], 1)
+        self.assertNotIn("sides", manifest)
 
     def test_existing_non_empty_output_is_rejected(self):
         model = SavedModelReader().read(
