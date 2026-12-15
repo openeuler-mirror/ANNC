@@ -27,16 +27,16 @@ def _make_saved_model(nodes):
         node.op = spec["op"]
         node.input.extend(spec.get("inputs", ()))
         attrs = spec.get("attrs", {})
-        if "InputTypes" in attrs:
-            node.attr["InputTypes"].list.type.extend(attrs["InputTypes"])
+        if "Tin" in attrs:
+            node.attr["Tin"].list.type.extend(attrs["Tin"])
         if "OutputTypes" in attrs:
             node.attr["OutputTypes"].list.type.extend(attrs["OutputTypes"])
-        if "NameList" in attrs:
-            node.attr["NameList"].list.s.extend(
-                value.encode() for value in attrs["NameList"]
+        if "Labels" in attrs:
+            node.attr["Labels"].list.s.extend(
+                value.encode() for value in attrs["Labels"]
             )
-        if "embedding_name" in attrs:
-            node.attr["embedding_name"].s = attrs["embedding_name"].encode()
+        if "service" in attrs:
+            node.attr["service"].s = attrs["service"].encode()
     return model
 
 
@@ -60,10 +60,10 @@ class InspectTests(unittest.TestCase):
                         "op": "PrivateCustomOp",
                         "inputs": ["x"],
                         "attrs": {
-                            "InputTypes": [types_pb2.DT_FLOAT],
+                            "Tin": [types_pb2.DT_FLOAT],
                             "OutputTypes": [types_pb2.DT_FLOAT],
-                            "NameList": ["feature"],
-                            "embedding_name": "gpu_test",
+                            "Labels": ["feature"],
+                            "service": "gpu_test",
                         },
                     },
                     {
