@@ -25,7 +25,7 @@ related:
 - 输出：改写后的 caller/callee 模型、每个模型旁的 I/O 文件与复核报告。
 - 边界：本包只做静态改写与复核，不加载、不执行图；描述文件不描述 TensorFlow 算子 ABI，也不表示这些算子已注册。
 
-本页随实现分步落地。当前已实现描述文件的完整读取、I/O 文件的渲染与落盘，以及 caller 一侧的改写（§3.10）；callee 一侧的改写、联合复核与命令行接线随后续变更补齐，届时同步本页。
+本页随实现分步落地。当前已实现描述文件的完整读取、I/O 文件的渲染与落盘，以及 caller 与 callee 两侧的改写（§3.10）；联合复核与命令行接线随后续变更补齐，届时同步本页。
 
 ## 2. 目录与关键文件
 
@@ -159,9 +159,9 @@ related:
 - 落盘由 `output/` 完成：渲染结果以 `(文件名, 内容)` 放进 `ConnectedModel.io_file`，随该侧模型一起写出并记入 manifest，见 [output 模块](../output.md) §3。
 - 文件名与文件格式都由上游在描述里定义，见 [call-op-spec.md](call-op-spec.md) §3.6；文件名不能与导出目录里模型自己的文件重名，`output/` 写出前会再校验一次。
 
-### 3.10 改写 caller
+### 3.10 改写 caller 与 callee
 
-`TargetCallTransformer().connect(model, validated, plan, op_spec=None, options=None)` 读入 planner 交来的算子无关的计划，返回改写后的模型副本（`ConnectedPlan`）。`op_spec` 省略时读模型旁的约定描述文件；`options` 提供 `option` 来源的整数（§3.5）。当前只改写 caller 一侧。
+`TargetCallTransformer().connect(model, validated, plan, op_spec=None, options=None)` 读入 planner 交来的算子无关的计划，返回两侧改写后的模型副本（`ConnectedPlan`）。`op_spec` 省略时读模型旁的约定描述文件；`options` 提供 `option` 来源的整数（§3.5）。
 
 caller 侧的规则：
 
@@ -172,7 +172,14 @@ caller 侧的规则：
 - 清空全部 `SignatureDef`，并按 `io_file` 模板渲染 I/O 文件（§3.9）：`inputs` 是公开输入张量，`outputs` 是公开输出，其中由 callee 计算的已换成调用节点的输出端口。
 - `ConnectedModel` 记下生成的调用节点名（`call_nodes`）、被清空的签名与 I/O 文件。
 
-以下情况拒绝改写，抛 `CommunicationTransformError`：调用不是来自 host；调用要替换的节点仍留在 host 上；生成的节点名不合法，或与原图节点、保留节点重名；控制边记录的位置与原图不符；公开输出在 caller 上没有对应张量；图里有引用指向不存在的节点。
+callee 侧的规则：
+
+- 保留该目标的计算节点与共享基础设施。调用没有数据输入时不插入入口链。
+- 有数据输入时，按描述的 `entry.nodes` 顺序插入入口链，每个节点的输入、设备与属性都来自描述；callee 中原本消费 `call.inputs[i]` 的节点改读扇出节点的第 i 个输出端口。
+- 来自其它目标的控制边在数据改接之后去掉；输出张量保持原名，不加别名节点。
+- 清空全部 `SignatureDef`，并渲染 I/O 文件：`inputs` 是入口链头的 `:0`（没有数据输入时为空），`outputs` 是该调用的全部输出张量。
+
+以下情况拒绝改写，抛 `CommunicationTransformError`：调用不是来自 host；调用要替换的节点仍留在 host 上，或包含不属于 callee 的节点；生成的节点名不合法，或与原图节点、保留节点重名；入口链节点与 callee 已有节点重名；控制边记录的位置与原图不符；公开输出在 caller 上、或调用的输出在 callee 上没有对应张量；图里有引用指向不存在的节点。
 
 ## 4. 不变量与跨模块约束
 
@@ -202,7 +209,7 @@ caller 侧的规则：
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `tests/target_fixtures.py` | 合成模型、planner 产出的计划与从描述里读出来的名字，改写与复核的测试共用；不是测试模块。 |
-| `tests/test_target_transform.py` | caller 改写：调用节点的输入与属性、消费者改接、控制边合并、公开输入重建、I/O 文件内容、与区域粒度 caller 的对照、确定性与输入不变、显式描述优先、缺描述与缺选项时拒绝、无法物化的计划被拒绝。 |
+| `tests/test_target_transform.py` | caller 改写：调用节点的输入与属性、消费者改接、控制边合并、公开输入重建、I/O 文件内容、与区域粒度 caller 的对照、确定性与输入不变、显式描述优先、缺描述与缺选项时拒绝、无法物化的计划被拒绝。callee 改写：入口链的节点与属性、输入改接到扇出端口、I/O 文件内容、多端口张量的后缀标注、无数据输入时省略入口链，以及不属于该目标的节点、错位的控制边、不在 callee 上的输出与入口节点重名被拒绝。 |
 | `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝；根、入口链与 I/O 节的字段与槽位规则，整份描述从内存与文件加载，路径诊断，模型旁描述的发现与显式覆盖；I/O 文件按描述的模板渲染（列表槽位、`each`、重复槽位、字面量原样、规范字节）。 |
 
 ```bash

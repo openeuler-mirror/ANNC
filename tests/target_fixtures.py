@@ -45,6 +45,11 @@ PACK_DEVICE = SPEC.entry.nodes[1].device
 MERGE_DEVICE = SPEC.entry.fanout.device
 MERGE_FIELDS = next(item for item in SPEC.entry.fanout.attributes if item.suffix)
 SUFFIX = MERGE_FIELDS.suffix
+STRICT = next(
+    item.name
+    for item in SPEC.entry.fanout.attributes
+    if item.is_literal and item.proto == "bool"
+)
 
 
 # Single-stage target split:

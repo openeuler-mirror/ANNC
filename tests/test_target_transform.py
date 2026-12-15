@@ -1,4 +1,4 @@
-"""Rewriting the caller of a target call from the operator description.
+"""Rewriting caller and callee of a target call from the operator description.
 
 Every expected name and value comes from the all-synthetic description, and
 the plan is the one the planner in the tree hands over.
@@ -20,7 +20,7 @@ from annc_partition.common.errors import (
 )
 from annc_partition.communication import CommunicationGraphTransformer, CommunicationPlanner
 from annc_partition.communication.target.op_spec import CommunicationOpSpec
-from annc_partition.communication.target.plan import ControlEdgeRef
+from annc_partition.communication.target.plan import BoundaryTensor, ControlEdgeRef, TensorConsumerRef
 from annc_partition.communication.target.transform import (
     TargetCallTransformer,
     plan_call_node,
@@ -28,6 +28,7 @@ from annc_partition.communication.target.transform import (
     plan_node_inputs,
     plan_output_tensor,
 )
+from annc_partition.partition import PartitionUnitSpec
 from annc_partition.reader import SavedModelReader
 
 try:
@@ -43,20 +44,34 @@ if HAS_TF:
     from tests.target_fixtures import (
         CALL_FIELDS,
         CALL_OP,
+        GPU_UNITS,
+        HEAD,
+        HEAD_OP,
         IN_TYPES,
+        MERGE,
+        MERGE_DEVICE,
+        MERGE_FIELDS,
+        MERGE_OP,
         MODE,
         OUT_TYPES,
+        PACK,
+        PACK_DEVICE,
+        PACK_OP,
         ROUTE,
         SINGLE_TARGET,
         SINGLE_TARGET_SIGNATURE,
         SIZE,
         SOURCE_ROUTE,
         SPEC,
+        STRICT,
+        SUFFIX,
         call_values,
         cut,
         options,
         side,
+        sides,
         strings,
+        suffixed,
         target_plan,
         types,
         unchecked,
@@ -64,8 +79,9 @@ if HAS_TF:
     )
 
 
-@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
-class TargetCallCallerTests(unittest.TestCase):
+class _RewriteTestCase(unittest.TestCase):
+    """A model next to the synthetic description, and the stage under test."""
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -97,6 +113,9 @@ class TargetCallCallerTests(unittest.TestCase):
                 for ref in node.input:
                     self.assertIn(ref.lstrip("^").rsplit(":", 1)[0], nodes)
 
+
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
+class TargetCallCallerTests(_RewriteTestCase):
     def test_caller_replaces_target_with_described_call_node_and_io_file(self):
         model = self._model(SINGLE_TARGET)
         validated = cut(model)
@@ -108,6 +127,7 @@ class TargetCallCallerTests(unittest.TestCase):
         call = plan.calls[0]
         call_node = plan_call_node(SPEC, call)
         self.assertIs(connected.plan, plan)
+        self.assertEqual(connected.targets(), ("cpu", "gpu"))
         self.assertEqual([name for name in caller if name.startswith("gpu/")], [])
 
         node = caller[call_node]
@@ -206,7 +226,7 @@ class TargetCallCallerTests(unittest.TestCase):
         call = plan.calls[0]
         self.assertEqual(len(call.control_inputs), 2)
         self.assertEqual(len(call.control_outputs), 2)
-        caller = side(connected, "cpu")[0]
+        caller, _, callee, _ = sides(connected)
         call_node = plan_call_node(SPEC, call)
         # Control sources reach the call node once, whatever their order.
         self.assertEqual(list(caller[call_node].input), ["cpu/pre:0", "^cpu/flag"])
@@ -214,7 +234,10 @@ class TargetCallCallerTests(unittest.TestCase):
             list(caller["cpu/post"].input),
             [f"{call_node}:0", f"^{call_node}"],
         )
-        self._assert_resolves(caller)
+        # On the callee the host's control inputs are gone and data reads the entry.
+        self.assertEqual(list(callee["gpu/a"].input), [f"{MERGE}:0"])
+        self.assertEqual(list(callee["gpu/out"].input), ["gpu/a"])
+        self._assert_resolves(caller, callee)
 
     def test_public_input_on_the_callee_is_rebuilt_on_the_caller(self):
         # Two public input aliases pointing at the same callee Placeholder must
@@ -243,7 +266,7 @@ class TargetCallCallerTests(unittest.TestCase):
 
         call = plan.calls[0]
         self.assertEqual(plan_caller_retained_nodes(call), ("gpu/in",))
-        caller, caller_meta = side(connected, "cpu")
+        caller, caller_meta, callee, callee_meta = sides(connected)
         self.assertEqual(caller["gpu/in"].op, "Placeholder")
         self.assertEqual(
             [dim.size for dim in caller["gpu/in"].attr["shape"].shape.dim], [-1, 4]
@@ -251,7 +274,13 @@ class TargetCallCallerTests(unittest.TestCase):
         self.assertEqual(list(caller[plan_call_node(SPEC, call)].input), ["gpu/in:0"])
         self.assertEqual(list(caller_meta.signature_def), [])
         self.assertEqual(connected.model("cpu").boundary_inputs, ("gpu/in:0",))
-        self._assert_resolves(caller)
+        # The callee receives it through the described entry chain.
+        self.assertEqual(list(callee_meta.signature_def), [])
+        self.assertEqual(callee[HEAD].op, HEAD_OP)
+        self.assertEqual(callee[MERGE].op, MERGE_OP)
+        self.assertEqual(list(callee["gpu/gemm"].input), [f"{MERGE}:0", "w/read"])
+        self.assertEqual(connected.model("gpu").boundary_inputs, (HEAD,))
+        self._assert_resolves(caller, callee)
 
     def test_rewrite_is_deterministic_and_leaves_input_untouched(self):
         model = self._model(SINGLE_TARGET)
@@ -397,6 +426,196 @@ class TargetCallCallerTests(unittest.TestCase):
             )),
             r"caller output tensor 'ghost:0' has no caller binding",
         )
+
+
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
+class TargetCallCalleeTests(_RewriteTestCase):
+    def test_callee_inserts_the_described_entry_chain_and_io_file(self):
+        model = self._model(SINGLE_TARGET)
+        validated = cut(model)
+        plan = target_plan(model, validated)
+        call = plan.calls[0]
+
+        connected = self._connect(model, validated, plan)
+
+        caller, _, callee, callee_meta = sides(connected)
+        self.assertEqual([name for name in callee if name.startswith("cpu/")], [])
+        self.assertEqual(list(callee_meta.signature_def), [])
+
+        placeholder = callee[HEAD]
+        self.assertEqual(
+            (placeholder.op, list(placeholder.input), placeholder.device), (HEAD_OP, [], "")
+        )
+        self.assertEqual(sorted(placeholder.attr), sorted(["_output_shapes", "dtype"]))
+        self.assertEqual(
+            values(placeholder, SPEC.entry.head.attributes),
+            {item.name: item.const for item in SPEC.entry.head.attributes},
+        )
+        self.assertEqual(placeholder.attr["dtype"].type, 9)
+        self.assertTrue(placeholder.attr["_output_shapes"].list.shape[0].unknown_rank)
+
+        pack = callee[PACK]
+        self.assertEqual((pack.op, pack.device, list(pack.input)), (PACK_OP, PACK_DEVICE, [HEAD]))
+        self.assertEqual(
+            values(pack, SPEC.entry.nodes[1].attributes),
+            {item.name: item.const for item in SPEC.entry.nodes[1].attributes},
+        )
+        self.assertEqual((pack.attr["N"].i, pack.attr["T"].type), (1, 9))
+
+        merge = callee[MERGE]
+        self.assertEqual(
+            (merge.op, merge.device, list(merge.input)), (MERGE_OP, MERGE_DEVICE, [PACK])
+        )
+        self.assertEqual(
+            sorted(merge.attr), sorted(item.name for item in SPEC.entry.fanout.attributes)
+        )
+        self.assertEqual(
+            strings(merge.attr[MERGE_FIELDS.name]), suffixed("cpu/coef:0", "cpu/pre:0")
+        )
+        self.assertEqual(types(merge.attr["T"]), [1, 1])
+        # cpu/pre carries _output_shapes=[[-1, 4]] and lands at index 1.
+        self.assertEqual(
+            [dim.size for dim in merge.attr["_output_shapes"].list.shape[1].dim], [-1, 4]
+        )
+        self.assertIs(merge.attr[STRICT].b, True)
+        self.assertEqual(list(callee["gpu/gemm"].input), [f"{MERGE}:1", "w/read"])
+        self.assertEqual(list(callee["gpu/mul"].input), ["gpu/gemm", f"{MERGE}:0"])
+        self._assert_resolves(callee)
+
+        audit = connected.model("gpu")
+        self.assertEqual(audit.signature_names, ())
+        self.assertEqual(audit.signatures_removed, ("serving_default",))
+        self.assertEqual(audit.boundary_inputs, (HEAD,))
+        self.assertEqual(audit.call_ids, (call.id,))
+        self.assertEqual(audit.call_nodes, ())
+        self.assertEqual(audit.io_file[0], SPEC.io_file.filename)
+        # The callee's file names the entry head as its only feed.
+        self.assertEqual(
+            json.loads(audit.io_file[1].decode("utf-8")),
+            {
+                "format": 1,
+                "model_tags": ["serve"],
+                "feed": [f"{HEAD}:0"],
+                "fetch": ["gpu/out:0", "gpu/pub:0"],
+            },
+        )
+        # The entry chain exists on the callee only.
+        self.assertEqual([name for name in caller if MERGE_OP in name], [])
+
+    def test_name_list_annotation_preserves_each_source_output_port(self):
+        nodes = [
+            {"name": "axis", "op": "Const", "attrs": {"value": {"dtype": 3, "ints": [0]}}},
+            {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1, "shape": [2, 2]}},
+            {"name": "cpu/split", "op": "Split", "inputs": ["axis", "input"],
+             "attrs": {"T": 1, "num_split": 2}},
+            {"name": "gpu/add", "op": "Add", "inputs": ["cpu/split:0", "cpu/split:1"],
+             "attrs": {"T": 1}},
+        ]
+        signature = {
+            "name": "serving_default",
+            "inputs": {"x": ("input:0", 1)},
+            "outputs": {"y": ("gpu/add:0", 1)},
+        }
+        model = self._model(nodes, signature=signature)
+        validated = cut(model)
+        plan = target_plan(model, validated)
+
+        connected = self._connect(model, validated, plan)
+
+        caller, _, callee, _ = sides(connected)
+        self.assertEqual(
+            strings(callee[MERGE].attr[MERGE_FIELDS.name]),
+            suffixed("cpu/split:0", "cpu/split:1"),
+        )
+        # The call node's own string list carries the call-level annotation.
+        call_node = next(node for node in caller.values() if node.op == CALL_OP)
+        self.assertEqual(
+            strings(call_node.attr[CALL_FIELDS.name]),
+            [f"{tensor}{CALL_FIELDS.suffix}" for tensor in ("cpu/split:0", "cpu/split:1")],
+        )
+        # The annotation follows the complete tensor reference, port included.
+        self.assertEqual(f"feat{SUFFIX}", "feat:0")
+        self.assertEqual(f"feat:1{SUFFIX}", "feat:1:0")
+
+    def test_zero_input_call_omits_the_entry_chain(self):
+        signature = {
+            "name": "serving_default",
+            "inputs": {"x": ("input:0", 1)},
+            "outputs": {"y": ("cpu/add:0", 1)},
+        }
+        model = self._model(
+            [
+                {"name": "input", "op": "Placeholder", "attrs": {"dtype": 1, "shape": [-1, 4]}},
+                {"name": "gpu/c", "op": "Const",
+                 "attrs": {"dtype": 1, "value": {"dtype": 1, "floats": [1.0]}}},
+                {"name": "gpu/out", "op": "Identity", "inputs": ["gpu/c"], "attrs": {"T": 1}},
+                {"name": "cpu/add", "op": "AddV2", "inputs": ["input", "gpu/out"], "attrs": {"T": 1}},
+            ],
+            name="const_callee.pb",
+            signature=signature,
+        )
+        validated = cut(model)
+        plan = target_plan(model, validated)
+        self.assertEqual(plan.calls[0].inputs, ())
+
+        connected = self._connect(model, validated, plan, size=0)
+
+        caller, _, callee, callee_meta = sides(connected)
+        self.assertNotIn(HEAD, callee)
+        self.assertNotIn(MERGE, callee)
+        self.assertEqual(list(callee_meta.signature_def), [])
+        self.assertEqual(connected.model("gpu").boundary_inputs, ())
+        self.assertEqual(
+            json.loads(connected.model("gpu").io_file[1].decode("utf-8")),
+            {"format": 1, "model_tags": ["serve"], "feed": [], "fetch": ["gpu/out:0"]},
+        )
+        # Empty boundary lists still occupy their declared field.
+        call_node = next(node for node in caller.values() if node.op == CALL_OP)
+        for name in (IN_TYPES, CALL_FIELDS.name):
+            self.assertEqual(call_node.attr[name].WhichOneof("value"), "list")
+        self._assert_resolves(caller, callee)
+
+    def test_callee_refuses_calls_it_cannot_materialise(self):
+        model = self._model(SINGLE_TARGET)
+        validated = cut(model)
+        plan = target_plan(model, validated)
+        call = plan.calls[0]
+
+        self._refused(
+            model, validated,
+            replace(plan, calls=(replace(call, nodes=tuple(sorted(call.nodes + ("ghost",)))),)),
+            r"has 1 node\(s\) outside 'gpu', e.g. \['ghost'\]",
+        )
+        edged = replace(call, control_inputs=(ControlEdgeRef("cpu/pre", "gpu/gemm", 2),))
+        self._refused(
+            model, validated, replace(plan, calls=(edged,)),
+            r"'gpu/gemm' input #2 is not the control edge \^cpu/pre recorded by call",
+        )
+        ghost = BoundaryTensor(
+            "ghost", "ghost:0", "float32", None, "observed",
+            consumers=(TensorConsumerRef("cpu/post", 5),),
+        )
+        # The plan model refuses an output produced outside the call itself;
+        # the stage does not rely on that.
+        bad_out = unchecked(call, outputs=(ghost,) + call.outputs)
+        self._refused(
+            model, validated, replace(plan, calls=(bad_out,)),
+            r"callee output tensor 'ghost:0' is not in 'gpu'",
+        )
+
+    def test_callee_entry_node_collisions_are_refused(self):
+        for colliding in (HEAD, PACK, MERGE):
+            with self.subTest(colliding=colliding):
+                nodes = [dict(node) for node in SINGLE_TARGET] + [
+                    {"name": colliding, "op": "Identity", "inputs": ["gpu/gemm"], "attrs": {"T": 1}},
+                ]
+                model = self._model(nodes, f"col_{colliding.replace('/', '_')}.pb")
+                validated = cut(model, GPU_UNITS + (PartitionUnitSpec("node", colliding),))
+                plan = target_plan(model, validated)
+                self._refused(
+                    model, validated, plan,
+                    rf"callee entry node '{colliding}' already exists",
+                )
 
 
 if __name__ == "__main__":
