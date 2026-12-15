@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-09
+updated: 2026-12-15
 tags: [module, partition]
 related:
   - ../README.md
@@ -28,7 +28,8 @@ related:
 | 文件 | 角色 |
 |---|---|
 | `partition/partition.py` | 解析器、候选结构、`GraphPartitioner`、`Heuristic` 协议与 `ScopeHeuristic` 入口。 |
-| `partition/placement.py` | v6 设备组展开、完整互斥归属及机器/设备引用校验；由唯一解析器调用。 |
+| `partition/placement.py` | v6 设备组展开、完整互斥归属及机器/设备引用校验。 |
+| `partition/finerank.py` | `extract_finerank()` 提取精排分支的规划副本，`PlanningGraphs.resolve()` 将归属映射回活跃图。 |
 | `partition/prune.py` | `prune_dead_nodes()`：按公开接口活性删除不可达节点，保留变量与元数据闭包。 |
 | `partition/spec.py` | 重导出 `spec/` 的 PartitionSpec 契约。 |
 | `partition/scope/` | 完整硬单元与四阶段自动规划、显式 scope selector，见 [scope.md](scope.md)。 |
@@ -52,15 +53,25 @@ related:
 
 | 方法 | 行为 |
 |---|---|
-| `plan(model, config_path=..., heuristic=..., prune_dead=False, custom_ops=None)` | 解析唯一候选来源，可选剪枝，返回 `PartitionPlan`；本方法不做独立校验。 |
-| `resolve(...)` | `plan()` 的别名，语义保持“只解析、不断言合法”。 |
+| `plan(model, config_path=..., heuristic=..., prune_dead=False, custom_ops=None, fetches=(), skip_finerank_filter=False)` | 解析唯一候选来源，可选剪枝，返回待独立校验的 `PartitionPlan`。 |
+| `resolve(...)` | 调用 `plan()`，不接受 `fetches`，不做独立校验。 |
 | `design(...)` | `plan()` 后执行 `PartitionValidator`，存在 error 时抛 `PartitionValidationError`。 |
 | `validate(model, resolved)` | 校验已有候选并返回 `ValidatedPlan`。 |
-| `evaluate(model, heuristics=[...], prune_dead=False, custom_ops=None)` | 按同一路径批量评估多个启发式，失败以 `HeuristicResult.error` 返回。 |
+| `evaluate(model, heuristics=[...], prune_dead=False, custom_ops=None, skip_finerank_filter=False)` | 按同一路径批量评估多个启发式，失败以 `HeuristicResult.error` 返回。 |
 
 `config_path` 与 `heuristic` 恰好提供一个。`config_path` 可为 JSON 路径或已经解析的内存 `PartitionSpec`；两者均经过同一模型身份校验。合并 CLI 使用后者，避免绑定并写回配置后再次读取文件。CLI 固定使用 `prune_dead=True`；库调用方可以解析未剪枝候选用于静态分析。`custom_ops` 是 `CustomOpCatalog`，为 TensorFlow 未注册的算子提供输出 dtype；省略时这类算子的边界 dtype 保持 unknown。`PartitionPlan` 与 `ValidatedPlan` 记录所用的 `custom_ops`，供通信与写出复用。
 
-启用剪枝时，自动入口先剪枝，再在同一副本上生成 spec 与解析归属；配置入口先读取 spec 与显式接口，再剪枝并解析归属。
+自动切分与配置回放遵循同一顺序。
+
+1. 在源图上确定公开接口。启用 `prune_dead` 时按公开接口剪枝，得到活跃图，否则直接使用源图。只有这一步删除的节点计入 `pruned_nodes`。
+2. 在活跃图上只查找固定出口 `model_2/main_2/finerank_out:0`，沿上游依赖提取规划副本。出口不存在或模型含对象图时直接使用活跃图。签名和输出别名不参与分支选择。
+3. 在规划副本上运行启发式或展开分支 SPEC 的 scope，按节点名将归属映射回活跃图。只属于其他活跃分支的计算留在入口设备。边界重算、独立校验、通信和导出均使用活跃图，已剪掉的节点不会恢复。
+
+零签名模型可通过 `--fetch` 或 `model.interface` 声明公开接口。两者均未指定时，全局剪枝保留原图。
+
+规划副本优先复用包含固定出口的 `serving_default`，其次复用唯一匹配的签名。无法确定唯一签名时，Scope 和 Sketch 使用从规划副本推导的临时接口。该接口不会替换活跃图的公开接口，也不会写入导出 SPEC。
+
+默认按精排副本解析手写 SPEC。节点和 scope 必须在副本中存在，分支外的引用会报错。回放映射后的完整图 SPEC 时，使用 `-c partition-spec.json --skip-finerank-filter` 在整个活跃图上解析。该开关保留全局剪枝。
 
 ### 3.3 推理活性剪枝
 
@@ -77,7 +88,7 @@ related:
 ## 4. 不变量与跨模块约束
 
 - v6 每个设备组显式声明 node/scope 单元；归属展开后设备组不得重叠，所有计算节点必须被覆盖。
-- 控制流区域由解析器扩展为原子单元，新增节点记入 `expansion_notes`；colocation 组要求配置显式归入同一目标，跨目标组由独立校验器以 `colocation_cut` 拒绝。
+- 控制流区域由解析器扩展为原子单元，新增节点记入 `expansion_notes`；colocation 组通常要求配置显式归入同一目标，跨目标组由独立校验器以 `colocation_cut` 拒绝。共享变量的只读查表见[按副本校验条件](../validate.md#lookup-replicas)。
 - 共享基础设施从计算归属中剥离，双方保留同一闭包。
 - 每个已声明目标必须非空；CLI 的通信阶段要求恰好两个目标。
 - 边界边从原图依赖重算，`evidence` 取 `observed` 或 `unknown`；unknown shape 与 dtype 保持空值。
@@ -88,7 +99,7 @@ related:
 ## 5. 修改与扩展指引
 
 - 新增启发式：实现 `id` 与 `propose(model)`，注册到 `BUILTIN_HEURISTICS`；CLI 选项自动生效。
-- 扩展归属单元：同步 `spec/loader.py` 的单元校验、`placement.py` 中的 `_expand_units()` 与 [spec.md](../spec.md)。
+- 扩展归属单元：同步 `spec/loader.py` 的单元校验、`placement.py` 中的 `expand_units()` 与 [spec.md](../spec.md)。
 - 调整剪枝：保持“源不变、副本可重建、变量与 SaverDef 闭包保留”的契约，补 `tests/test_prune.py` 分支。
 - 调整候选指标：`StaticMetrics` 字段同步 manifest、查看器与测试夹具，保持序列化稳定。
 
@@ -97,6 +108,7 @@ related:
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `tests/test_partition.py` | v6 设备组归属与重叠拒绝、原子区域、边界重算、指标、空侧、分层接口。 |
+| `tests/test_branch.py` | 公开接口剪枝、分支选择、活跃图归属和回放。 |
 | `tests/test_prune.py` | 签名/显式接口剪枝、元数据闭包、对象图分支。 |
 | `tests/test_custom_ops.py` | 自定义算子契约进入边界边 dtype，以及 `resolve()`、`evaluate()` 对契约的透传。 |
 | `tests/test_dtype_resolution.py` | 边界边的 dtype 与 shape 同通信计划、OpDef 一致：比较、`Cast`、`Shape` 与非零端口。 |

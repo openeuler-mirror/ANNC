@@ -79,7 +79,7 @@ MetaGraph 选择规则：单 MetaGraph 直接选中；多 MetaGraph 必须提供
 - 显式接口只在所选 MetaGraph 的 `signature_def` 为空时合法；已有签名时由工具自动选择接口。
 - 函数体保持 opaque；统计与图结构只覆盖顶层 GraphDef 与函数调用点。
 - 共享基础设施只提供证据，不进入计算归属；其闭包规则由 `GraphView` 统一计算。
-- 控制流与 colocation 区域保持原子性，供 partition 与 validate 共同使用。
+- reader 提供控制流区域和 colocation 组，供 partition 与 validate 使用。共享变量的只读查表见[按副本校验条件](validate.md#lookup-replicas)。
 - 自定义算子契约只补节点缺少的输出 dtype，不改写图；`io.output_types_attr` 只指明属性名，类型取自节点；切分、校验与通信都通过 `output_dtypes` 取得同一结论。
 
 ## 5. 修改与扩展指引

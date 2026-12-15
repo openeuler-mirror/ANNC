@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [module, cli]
 related:
   - README.md
@@ -49,12 +49,15 @@ related:
 | `-g`、`--heuristic ID` | 二选一 | `scope`、`sketch` 或 `sketch-v2`。 |
 | `--hardware PATH` | 否 | rich Hardware v1 JSON，仅与 `-g scope` 搭配；描述设备、物理机器、入口设备与有向链路。 |
 | `--fetch [NAME=]NODE[:PORT]` | 否 | 运行切分时为零签名模型声明输出，可重复使用。省略端口时取 0。可配合自动切分或未声明接口的手动 SPEC。 |
+| `--skip-finerank-filter` | 否 | 跳过[精排分支提取](partition/README.md#32-graphpartitioner)，保留全局剪枝。回放映射后的完整图 SPEC 时加此选项。 |
 | `--op-affinity PATH` | 否 | 覆盖包内算子亲和策略的 JSON，仅与 `-g scope` 搭配。 |
 | `--custom-ops PATH` | 否 | TensorFlow 未注册算子的 customop 契约：`PATH` 为单个契约文件或契约目录；缺省读取被切分模型同目录的 `customop/`（未给 `--merge` 时即 `SAVED_MODEL` 同目录），两种来源都可缺省。 |
 | `--granularity {region,target}` | 否 | 默认 `region` 导出连接模型，`target` 导出[通信计划](communication/target-plan.md)和审计文件。 |
 | `-o`、`--output DIR` | 是 | 产物目录；每次运行原子发布一份完整结果。 |
 | `-v`、`--verbose` | 否 | 可重复；`-v` 输出 INFO，`-vv` 输出 DEBUG。 |
 | `-V`、`--version` | 否 | 输出版本号并退出。 |
+
+默认情况下，CLI 在全局剪枝后查找完整节点名 `model_2/main_2/finerank_out`。仅后缀相同的节点不会触发过滤。找到该节点且模型不含 `object_graph_def` 时，CLI 在精排副本上运行启发式或解析手写 SPEC，并向 stderr 输出警告，列出出口、规划节点数和活跃节点总数。使用 `--skip-finerank-filter` 可在整个活跃图上规划。
 
 例如，`--fetch scores=head/scores:0 --fetch head/classes:1` 会导出名为 `scores` 和 `head/classes:1` 的输出。省略别名时，端口 0 使用节点名，其他端口使用完整张量名。工具沿所选输出向上查找依赖，遇到 `Placeholder` 或 `PlaceholderWithDefault` 即将其作为公开输入。输出类型和形状取自原图，未注册算子的输出类型也可由 customop 契约提供，未知维度保留为 unknown。生成的接口写入 `partition-spec.json` 和 caller 的 `serving_default`。已有签名或接口声明时会报告冲突。
 
@@ -68,7 +71,7 @@ related:
 
 1. `Cli().parse()` 解析参数，随后 `log.configure(cli.verbosity)`。
 2. `SavedModelReader().read()` 静态读取模型；`CustomOpCatalog.discover()` 加载自定义算子契约，契约不合法时以 `PartitionSpecError` 退出。
-3. `GraphPartitioner().plan(..., prune_dead=True)` 解析配置或启发式，并在分区前剪枝。
+3. `GraphPartitioner().plan(..., prune_dead=True)` 先按公开接口剪枝，再按需提取规划分支，将解析后的设备归属映射回活跃图。
 4. `PartitionValidator().validate()` 独立重算；存在 error 时在通信前终止。
 5. `region` 调用 `insert()` 生成和复核连接模型。`target` 调用 `plan()` 生成和复核计划。
 6. 分别通过 `write_partitioned_model()` 或 `write_communication_plan()` 原子发布，成功后调用 `emit_result()`。
@@ -82,6 +85,16 @@ python -m annc_partition saved_model.pb -g sketch -o out
 ```
 
 `-g sketch` 使用 v1，`-g sketch-v2` 允许扩展格式变换节点。零签名模型用 `--fetch` 声明公开输出，ANNC 根据输出推导公开输入。
+
+两种策略都支持下列种子选择参数。省略参数时沿用已安装 Sketch 的默认行为。
+
+| 参数 | 作用 |
+|---|---|
+| `--ops MatMul,BatchMatMulV2,Softmax` | 按区分大小写的算子类型筛选种子，多个类型用逗号分隔。设备标注和成本模型两种模式都生效。后续凸包扩展仍可纳入其他类型的节点。 |
+| `--ignore-device` | 忽略图中的 GPU 标注，按成本估算选择种子。该开关不带值，需要支持此选项的 Sketch wheel。 |
+| `--threshold NS` | 成本模式下选择 `cpu_ns - gpu_ns > NS` 的节点。单位为纳秒，接受整数，Sketch 默认值为 `20000`。单独设置阈值不会切换种子来源。 |
+
+支持设备标注的 Sketch 默认按 GPU 标注选择种子。三项参数仅用于 `-g sketch` 和 `-g sketch-v2`，显式传入的值分别写入 v6 的 `origin.ops`、`origin.ignore_device` 和 `origin.threshold_ns`。回放映射后的完整图时使用 `-c partition-spec.json --skip-finerank-filter`。
 
 省略 CPU 核数或频率时，Sketch 会探测运行切分命令的机器。对应值无法取得时，分别回退到 8 核或 2,500 MHz。Sketch 1.0.0 默认使用 32 GB/s 的 CPU 内存带宽和 V100 GPU 预设。实际使用的设备参数记录在 SPEC 的 `origin.device`。Sketch 返回的候选需要提供 `origin.kind`、`origin.variant` 和 `origin.device`。缺少字段时，CLI 报出字段名并返回退出码 `2`。
 
@@ -124,6 +137,7 @@ python -m annc_partition saved_model.pb -g sketch-v2 \
 |---|---|
 | `tests/test_cli.py` | 选项解析、互斥与必填、访问器、`-v` 分级、退出码、stdout/stderr 契约。 |
 | `tests/test_log.py` | `[annc]` 格式、级别映射、`configure()` 与 `emit_result()`。 |
+| `tests/test_scope_cli.py`、`tests/test_sketch.py` | Sketch 参数透传、种子选择开关、来源记录和配置回放。 |
 | `tests/test_custom_ops.py` | `--custom-ops` 解析、同目录 `customop/` 的查找、契约出错时的退出码与输出原子性。 |
 
 ```bash

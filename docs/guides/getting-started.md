@@ -4,7 +4,7 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-07
+updated: 2026-12-14
 tags: [guide, install, quickstart]
 related:
   - ../README.md
@@ -51,6 +51,19 @@ annc-partition /path/to/model/saved_model.pb \
 ```
 
 Scope 自动入口使用四阶段 planner。联合割支持双向 CPU 树拓扑；随仓库示例的额外 CPU-A↔GPU-B 直达连接不属于联合割支持域，使用该文件运行自动 Scope 会明确报告 `unsupported_route_topology`；该文件保持原样，可用于手动 PartitionSpec 重放。规划结果按机器生成 PartitionSpec v6 target，并在每个 target 中列出 `devices[].units`。CLI 会继续执行独立校验和通信阶段，整个过程只解析 protobuf，不加载或执行模型。零签名模型需用 `--fetch` 声明公开输出。
+
+### 用 Sketch 成本模型筛选种子
+
+[安装仓库随附的 Sketch wheel](../../README.md#可选安装-sketch) 后，可按成本筛选以下三类算子。
+
+```bash
+annc-partition /path/to/model/saved_model.pb \
+  -g sketch --hardware config/hardware/cpu-entry-two-machine.json \
+  --ops MatMul,BatchMatMulV2,Softmax --threshold 20000 \
+  -o out-sketch
+```
+
+示例只选择 CPU 与 GPU 估算耗时之差大于 20,000 纳秒的节点。改用 `-g sketch-v2` 时可沿用同一组参数。不同版本的默认行为见 [Sketch 参数说明](../modules/cli.md#可选-sketch-二进制)。
 
 ### 模型含 TensorFlow 未注册的算子
 

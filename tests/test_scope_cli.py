@@ -16,6 +16,7 @@ try:
 except ImportError:  # unittest discovery
     from helpers import write_inference_model, write_model
 
+FINERANK_ROOT = "model_2/main_2/finerank_out"
 DLRM_REFERENCE_SHA256 = "b1169e99a834b937feb91e438212acee88305da187224168558c36fa058c43b6"
 
 
@@ -31,7 +32,7 @@ class ScopeCliTests(unittest.TestCase):
             with self.assertRaisesRegex(PartitionSpecError, "compatible annc-sketch wheel"):
                 GraphPartitioner(hardware=Hardware.load(self.hw)).plan(model, heuristic="sketch")
 
-    def test_sketch_cli_forwards_only_explicit_cost_options(self):
+    def test_sketch_cli_forwards_only_explicit_options(self):
         from annc_partition.main import main
 
         package = Mock()
@@ -39,6 +40,11 @@ class ScopeCliTests(unittest.TestCase):
         for strategy, variant, options in (
             ("sketch", "--v1", []),
             ("sketch-v2", "--v2", ["--unknown-dim", "1", "--gpu-preset", "a100"]),
+            ("sketch", "--v1", ["--ops", "MatMul,BatchMatMulV2,Softmax", "--ignore-device",
+                                "--threshold", "0", "--cpu-cores", "16"]),
+            ("sketch-v2", "--v2", ["--ops", "MatMul", "--ignore-device", "--threshold", "20000"]),
+            ("sketch", "--v1", ["--threshold", "-1"]),
+            ("sketch-v2", "--v2", ["--ops", "Softmax"]),
         ):
             with self.subTest(strategy=strategy, options=options):
                 package.partition.main.reset_mock()
@@ -145,6 +151,11 @@ class ScopeCliTests(unittest.TestCase):
             ({"gpu_freq_mhz": float("nan")}, "positive and finite"),
             ({"gpu_arch": "invalid"}, "requires a compute capability"),
             ({"emit_json": "other.json"}, "unsupported Sketch options: emit_json"),
+            ({"ops": " , "}, "--ops"),
+            ({"ops": ["MatMul"]}, "--ops"),
+            ({"ignore_device": 1}, "--ignore-device"),
+            ({"threshold": True}, "--threshold"),
+            ({"threshold": 10.5}, "--threshold"),
         ):
             with self.subTest(options=options), self.assertRaisesRegex(PartitionSpecError, message):
                 SketchHeuristic(options=options)
@@ -154,6 +165,18 @@ class ScopeCliTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("--heuristic sketch or sketch-v2", result.stderr)
 
+    def test_seed_options_are_only_for_sketch(self):
+        for source in (("-g", "scope"), ("-c", "plan.json")):
+            for option in (("--ops", "MatMul"), ("--ignore-device",), ("--threshold", "0")):
+                with self.subTest(source=source, option=option):
+                    result = self.cli(*source, *option, "-o", self.path / "out")
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("--heuristic sketch or sketch-v2", result.stderr)
+        bad = self.cli("-g", "sketch", "--threshold", "0.5", "-o", self.path / "out")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("--threshold: invalid int", bad.stderr)
+        self.assertFalse((self.path / "out").exists())
+
     @unittest.skipUnless(importlib.util.find_spec("annc_sketch"), "optional Sketch wheel")
     def test_sketch_native_export_and_replay(self):
         # The optional compiled wheel test runs with an explicit rich hardware fixture.
@@ -161,18 +184,30 @@ class ScopeCliTests(unittest.TestCase):
         self.model = write_model(self.path, [
             {"name": "x", "op": "Placeholder", "attrs": {"dtype": 1, "_output_shapes": shape}},
             {"name": "bias", "op": "Placeholder", "attrs": {"dtype": 1, "_output_shapes": [[-1, 1024]]}},
-            {"name": "mm", "op": "MatMul", "inputs": ["x", "x"], "attrs": {"T": 1, "_output_shapes": shape}},
+            {"name": "mm", "op": "MatMul", "inputs": ["x", "x"], "device": "/device:GPU:0",
+             "attrs": {"T": 1, "_output_shapes": shape}},
             {"name": "discarded_mm", "op": "MatMul", "inputs": ["x", "x"], "attrs": {"T": 1, "_output_shapes": shape}},
             {"name": "sum", "op": "AddV2", "inputs": ["mm", "bias"], "attrs": {"T": 1, "_output_shapes": shape}},
         ])
         original_hash = hashlib.sha256(Path(self.model).read_bytes()).hexdigest()
         for strategy, variant in (("sketch", "v1"), ("sketch-v2", "v2")):
             out = self.path / strategy
-            result = self.cli("-g", strategy, "--hardware", self.hw, "--fetch", "scores=sum",
+            threshold = ["--threshold", "0"] if variant == "v2" else []
+            result = self.cli("-g", strategy, "--hardware", self.two_machine_hw, "--fetch", "scores=sum",
+                              "--ops", "MatMul", *threshold,
                               "--fetch", "projected=mm:0", "--unknown-dim", "128", "--cpu-cores", "16",
                               "--cpu-freq-mhz", "2300", "--gpu-preset", "a100", "-o", out)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads((out / "partition-spec.json").read_text())["origin"]["variant"], variant)
+            origin = json.loads((out / "partition-spec.json").read_text())["origin"]
+            self.assertEqual(origin["variant"], variant)
+            self.assertEqual(origin["ops"], "MatMul")
+            self.assertNotIn("ignore_device", origin)
+            if threshold:
+                self.assertEqual(origin["threshold_ns"], 0)
+            manifest = json.loads((out / "output-manifest.json").read_bytes())
+            self.assertEqual(manifest["pruning"]["dead_node_count"], 1)
+            self.assertFalse(manifest["deployable"])
+            self.assertTrue(json.loads((out / "communication-plan.json").read_bytes())["calls"])
             for side in ("cpu", "gpu"):
                 self.assertTrue((out / side / "saved_model.pb").is_file())
 
@@ -189,7 +224,7 @@ class ScopeCliTests(unittest.TestCase):
         self.assertNotIn("metrics", origin)
         self.assertNotIn("threshold_ns", origin)
         replay = self.path / "sketch-replay"
-        result = self.cli("-c", spec, "--hardware", self.hw, "-o", replay)
+        result = self.cli("-c", spec, "--hardware", self.two_machine_hw, "-o", replay)
         self.assertEqual(result.returncode, 0, result.stderr)
         for path in out.rglob("*"):
             if path.is_file():
@@ -296,6 +331,7 @@ class ScopeCliTests(unittest.TestCase):
         args = ('-g', 'scope', '--hardware', hardware_path, '--op-affinity', policy)
         run = self.cli(*args, '--fetch', 'copied=dense/copy:0', '--fetch', 'dense/mm', '-o', out)
         self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn('warning: partition.finerank:', run.stderr)
         spec = json.loads((out / 'partition-spec.json').read_bytes())
         interface = spec['model']['interface']
         self.assertEqual([i['name'] for i in interface['inputs']], ['x'])
@@ -311,6 +347,158 @@ class ScopeCliTests(unittest.TestCase):
         signed = self.cli(*args, '--fetch', 'dense/mm', '-o', self.path / 'signed')
         self.assertEqual(signed.returncode, 2)
         self.assertIn('SignatureDef', signed.stderr)
+
+    def test_default_finerank_branch_preserves_public_outputs(self):
+        from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
+
+        self.model = write_inference_model(self.path, [
+            {'name': 'x', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            {'name': 'y', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            {'name': 'a/mm', 'op': 'MatMul', 'inputs': ['x', 'x'], 'attrs': {'T': 1}},
+            {'name': 'entry/y', 'op': 'Relu', 'inputs': ['y'], 'attrs': {'T': 1}},
+            {'name': 'model_2/main_2/mm', 'op': 'MatMul', 'inputs': ['entry/y', 'entry/y'], 'attrs': {'T': 1}},
+            {'name': 'a/finerank_out', 'op': 'Identity', 'inputs': ['a/mm'], 'attrs': {'T': 1}},
+            {'name': FINERANK_ROOT, 'op': 'Identity',
+             'inputs': ['model_2/main_2/mm'], 'attrs': {'T': 1}},
+        ])
+        out = self.path / 'one'
+        result = self.cli('-g', 'scope', '--hardware', self.two_machine_hw, '-o', out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('[annc] warning: partition.finerank:', result.stderr)
+        self.assertIn('4 of 7 active nodes', result.stderr)
+        self.assertIn(FINERANK_ROOT, result.stderr)
+        self.assertIn('--skip-finerank-filter', result.stderr)
+        self.assertNotIn('--skip-finerank-filter', result.stdout)
+        self.assertFalse(json.loads((out / 'output-manifest.json').read_bytes())['deployable'])
+        spec = json.loads((out / 'partition-spec.json').read_text())
+        self.assertNotIn('interface', spec['model'])
+        calls = json.loads((out / 'communication-plan.json').read_text())['calls']
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(call['outputs'][0]['callee_source_tensor'], FINERANK_ROOT + ':0')
+        caller = SavedModel.FromString((out / call['caller'] / 'saved_model.pb').read_bytes()).meta_graphs[0]
+        self.assertEqual({n.name: n.op for n in caller.graph_def.node}[call['call_node']], 'AnncRemoteCall')
+        self.assertEqual({o.name for o in caller.signature_def['serving_default'].outputs.values()},
+                         {'a/finerank_out:0', call['call_node'] + ':0'})
+
+    def test_rejects_removed_branch_option(self):
+        result = self.cli('-g', 'scope', '--hardware', self.two_machine_hw,
+                          '--finerank-output', 'a/finerank_out:0', '-o', self.path / 'bad')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('unrecognized arguments: --finerank-output', result.stderr)
+        self.assertFalse((self.path / 'bad').exists())
+
+    def test_signed_planning_prunes_dead_head_and_replays_all_live_assignments(self):
+        from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
+
+        self.model = write_model(self.path, [
+            {'name': 'x', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            {'name': 'entry/x', 'op': 'Relu', 'inputs': ['x'], 'attrs': {'T': 1}},
+            {'name': 'model_2/main_2/mm', 'op': 'MatMul', 'inputs': ['entry/x', 'entry/x'], 'attrs': {'T': 1}},
+            {'name': FINERANK_ROOT, 'op': 'Identity', 'inputs': ['model_2/main_2/mm'], 'attrs': {'T': 1}},
+            {'name': 'model_2/main_2/other_out', 'op': 'Identity', 'inputs': ['x'], 'attrs': {'T': 1}},
+            {'name': 'old/finerank_out', 'op': 'Identity', 'inputs': ['x'], 'attrs': {'T': 1}},
+        ], signature={'inputs': {'x': ('x:0', 1)},
+                      'outputs': {'score': (FINERANK_ROOT + ':0', 1), 'other': ('model_2/main_2/other_out:0', 1)}})
+        path = Path(self.model)
+        saved = SavedModel.FromString(path.read_bytes())
+        signatures = saved.meta_graphs[0].signature_def
+        signatures['other'].CopyFrom(signatures['serving_default'])
+        del signatures['other'].outputs['score']
+        original = saved.SerializeToString(deterministic=True)
+        path.write_bytes(original)
+        out = self.path / 'signed'
+        result = self.cli('-g', 'scope', '--hardware', self.two_machine_hw, '-o', out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        spec = json.loads((out / 'partition-spec.json').read_bytes())
+        self.assertNotIn('interface', spec['model'])
+        self.assertEqual(spec['model']['graph_sha256'], hashlib.sha256(original).hexdigest())
+        graph = json.loads((out / 'partition-graph.json').read_bytes())
+        self.assertEqual({n['name'] for n in graph['nodes']},
+                         {'x', 'entry/x', 'model_2/main_2/mm', FINERANK_ROOT, 'model_2/main_2/other_out'})
+        manifest = json.loads((out / 'output-manifest.json').read_bytes())
+        self.assertEqual(manifest['pruning']['dead_node_count'], 1)
+        self.assertFalse(manifest['deployable'])
+        call, = json.loads((out / 'communication-plan.json').read_bytes())['calls']
+        caller = SavedModel.FromString((out / call['caller'] / 'saved_model.pb').read_bytes())
+        local = {n.name: n for n in caller.meta_graphs[0].graph_def.node}
+        self.assertEqual(local[call['call_node']].op, 'AnncRemoteCall')
+        outputs = caller.meta_graphs[0].signature_def['serving_default'].outputs
+        self.assertEqual({key: info.name for key, info in outputs.items()},
+                         {'score': call['call_node'] + ':0', 'other': 'model_2/main_2/other_out:0'})
+        self.assertIn('model_2/main_2/other_out', local)
+        self.assertNotIn('old/finerank_out', local)
+        replay = self.path / 'replay'
+        result = self.cli('-c', out / 'partition-spec.json', '--hardware', self.two_machine_hw, '-o', replay)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unknown node 'model_2/main_2/other_out'", result.stderr)
+        self.assertFalse(replay.exists())
+        result = self.cli('-c', out / 'partition-spec.json', '--skip-finerank-filter',
+                          '--hardware', self.two_machine_hw, '-o', replay)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('warning: partition.finerank:', result.stderr)
+        for file in out.rglob('*'):
+            if file.is_file():
+                self.assertEqual((replay / file.relative_to(out)).read_bytes(), file.read_bytes())
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_finerank_keeps_other_heads_on_caller_and_replays_full_graph(self):
+        from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
+
+        # One head shares a scope with the chosen output, another consumes a namesake.
+        nodes = [
+            {'name': 'x', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            {'name': 'aux', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            {'name': 'alt/finerank_out', 'op': 'Identity', 'inputs': ['aux'], 'attrs': {'T': 1}},
+            {'name': 'alt/other_out', 'op': 'Identity', 'inputs': ['alt/finerank_out:0'], 'attrs': {'T': 1}},
+            {'name': 'model_2/main_2/class_out', 'op': 'Identity', 'inputs': ['aux'], 'attrs': {'T': 1}},
+            {'name': 'entry/x', 'op': 'Relu', 'inputs': ['x'], 'attrs': {'T': 1}},
+            {'name': 'model_2/main_2/mm', 'op': 'MatMul', 'inputs': ['entry/x', 'entry/x'], 'attrs': {'T': 1}},
+            {'name': FINERANK_ROOT, 'op': 'Identity', 'inputs': ['model_2/main_2/mm'], 'attrs': {'T': 1}},
+        ]
+        self.model = write_model(self.path, nodes)
+        original = Path(self.model).read_bytes()
+        out = self.path / 'branch'
+        result = self.cli('-g', 'scope', '--hardware', self.two_machine_hw,
+                          '--fetch', f'finerank={FINERANK_ROOT}', '--fetch', 'class=model_2/main_2/class_out',
+                          '--fetch', 'other=alt/other_out', '-o', out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        spec = json.loads((out / 'partition-spec.json').read_bytes())
+        self.assertEqual(set(spec['partition']), {'host', 'targets'})
+        self.assertEqual(spec['model']['graph_sha256'], hashlib.sha256(original).hexdigest())
+        interface = spec['model']['interface']
+        inputs = {'x': 'x:0', 'aux': 'aux:0'}
+        outputs = {'finerank': FINERANK_ROOT + ':0', 'class': 'model_2/main_2/class_out:0', 'other': 'alt/other_out:0'}
+        self.assertEqual({item['name']: item['tensor'] for item in interface['inputs']}, inputs)
+        self.assertEqual({item['name']: item['tensor'] for item in interface['outputs']}, outputs)
+        graph = json.loads((out / 'partition-graph.json').read_bytes())
+        names = {n['name'] for n in nodes}
+        self.assertEqual({n['name'] for n in graph['nodes']}, names)
+        self.assertFalse(json.loads((out / 'output-manifest.json').read_bytes())['deployable'])
+        call, = json.loads((out / 'communication-plan.json').read_bytes())['calls']
+        caller = SavedModel.FromString((out / call['caller'] / 'saved_model.pb').read_bytes())
+        meta = caller.meta_graphs[0]
+        signature = meta.signature_def['serving_default']
+        self.assertEqual({k: v.name for k, v in signature.inputs.items()}, inputs)
+        self.assertEqual({k: v.name for k, v in signature.outputs.items()},
+                         {**outputs, 'finerank': call['call_node'] + ':0'})
+        local = {n.name: n for n in meta.graph_def.node}
+        self.assertEqual(local[call['call_node']].op, 'AnncRemoteCall')
+        remote = {'model_2/main_2/mm', FINERANK_ROOT}
+        for node in nodes:
+            if node['name'] not in remote:
+                self.assertEqual(list(local[node['name']].input), node.get('inputs', []))
+        callee = SavedModel.FromString((out / call['callee'] / 'saved_model.pb').read_bytes())
+        self.assertEqual({n.name for n in callee.meta_graphs[0].graph_def.node} & names, remote)
+
+        replay = self.path / 'replay'
+        result = self.cli('-c', out / 'partition-spec.json', '--skip-finerank-filter',
+                          '--hardware', self.two_machine_hw, '-o', replay)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path in out.rglob('*'):
+            if path.is_file():
+                self.assertEqual((replay / path.relative_to(out)).read_bytes(), path.read_bytes())
+        self.assertEqual(Path(self.model).read_bytes(), original)
 
     def test_single_machine_requires_explicit_downstream_support(self):
         before = Path(self.model).read_bytes()

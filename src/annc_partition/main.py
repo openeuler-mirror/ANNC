@@ -110,6 +110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 model,
                 config_path=partition_config,
                 fetches=cli.get_fetches(),
+                skip_finerank_filter=cli.get_skip_finerank_filter(),
                 heuristic=heuristic,
                 prune_dead=True,
                 custom_ops=custom_ops,

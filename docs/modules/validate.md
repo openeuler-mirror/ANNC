@@ -51,6 +51,13 @@ if report.errors:
 
 `ReportEntry` 包含 `severity`、`code`、`subject`、`message` 四个字段，诊断以机器可读 `code` 与定位 `subject` 为主，消息提供人类可读说明。`*_crossing` 的 `subject` 是生产节点，`boundary_dtype_conflict`、`boundary_dtype_unknown` 与 `boundary_signature_unknown` 的是边界张量。
 
+<a id="lookup-replicas"></a>
+### 共享变量的只读查表
+
+两侧模型都保留共享基础设施。当跨目标同置组的锚点是独立重算的共享 `VariableV2` 时，校验器逐目标检查本地副本。每端的组内计算节点必须恰好是读取该变量的 `GatherV2` 和对应的 `Const` 轴，且全部位于本端同一设备。每个查表的参数必须来自共享 `Identity` 对锚点的直接读取。缺少这些证据时仍报 `colocation_cut`。
+
+该规则保留原图的 `loc:@` 标签。它只验证静态归属，导出后的权重恢复与实际设备放置需另行验证。
+
 ## 4. 诊断码
 
 ### 4.1 error
@@ -65,7 +72,7 @@ if report.errors:
 | `shared_infrastructure_input` | 共享基础设施节点成为跨目标输入。 |
 | `unresolved_input` | 节点引用了图中不存在的生产者。 |
 | `control_flow_cut` | 控制流区域被拆分到多个目标。 |
-| `colocation_cut` | colocation 组被拆分到多个目标。 |
+| `colocation_cut` | 同置组跨目标或跨设备。共享变量的只读查表按下文条件逐目标检查。 |
 | `boundary_edge_mismatch` | 候选边界边与重算边集合不一致。 |
 | `control_flow_crossing` | 控制边跨越目标边界。 |
 | `resource_crossing` | resource/variant 句柄跨越目标边界。 |

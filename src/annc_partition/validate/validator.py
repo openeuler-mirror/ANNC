@@ -12,8 +12,9 @@ from annc_partition.reader.graph import (
     GraphView,
     OpCategory,
     shared_infrastructure_nodes,
+    tensor_live_nodes,
 )
-from annc_partition.reader.tensors import node_defs, tensor_port
+from annc_partition.reader.tensors import canonical_tensor, node_defs, parse_tensor, tensor_port
 
 if TYPE_CHECKING:
     from annc_partition.partition import CutCandidate
@@ -111,7 +112,7 @@ class PartitionValidator:
                 entries, severity, code, subject, message
             ),
         )
-        self._check_colocation(view, graph_def, side_of, entries, placement)
+        self._check_colocation(view, graph_def, side_of, infrastructure, entries, placement)
         self._check_boundary_edges(
             candidate, view, side_of, compute, entries
         )
@@ -259,16 +260,46 @@ class PartitionValidator:
         view: GraphView,
         graph_def: Any,
         side_of: dict[str, str],
+        infrastructure: frozenset[str],
         entries: list,
         placement=None,
     ) -> None:
         from annc_partition.reader.graph import colocation_groups
 
+        defs = node_defs(graph_def)
+        locations = placement["node_locations"] if placement is not None else {}
+        live_compute = None
+        variable_consumers: dict[str, set[str]] = {}
+        for edge in view.edges:
+            if (not edge.control and edge.source in infrastructure
+                    and view.nodes[edge.source].op == "VariableV2"):
+                variable_consumers.setdefault(edge.source, set()).add(edge.target)
         for group_id, members in colocation_groups(graph_def):
             group = set(members) | {group_id}
             sides = {side_of[name] for name in group if name in side_of}
-            locations = placement["node_locations"] if placement is not None else {}
             devices = {locations[name] for name in group if name in locations}
+            if (len(sides) > 1 and group_id in infrastructure
+                    and defs[group_id].op == "VariableV2"):
+                # Each target keeps a copy of this anchor. Prove the complete
+                # lookup group fits on one device per copy, including its axes.
+                local = {
+                    side: {name for name in group if side_of.get(name) == side}
+                    for side in sides
+                }
+                if all(
+                    names <= locations.keys()
+                    and len({locations[name] for name in names}) == 1
+                    and self._is_local_lookup_group(group_id, names, defs, infrastructure)
+                    for names in local.values()
+                ):
+                    if live_compute is None:
+                        live_compute = tensor_live_nodes(view, side_of)
+                    if all(
+                        defs[name].op in {"Identity", "SaveV2"}
+                        or (defs[name].op == "Assign" and name not in live_compute)
+                        for name in variable_consumers.get(group_id, ())
+                    ):
+                        continue
             if len(sides) > 1 or len(devices) > 1:
                 self._entry(
                     entries,
@@ -279,6 +310,33 @@ class PartitionValidator:
                     + (f" and devices {sorted(devices)}" if len(devices) > 1 else "")
                     + f"; members={members[:10]}",
                 )
+
+    @staticmethod
+    def _is_local_lookup_group(
+        anchor: str,
+        compute_members: set[str],
+        defs: dict[str, Any],
+        infrastructure: frozenset[str],
+    ) -> bool:
+        """Each exported graph retains the variable, its read and the loc:@ labels."""
+        lookups, axes = set(), set()
+        for name in compute_members:
+            node = defs[name]
+            if node.op != "GatherV2" or len(node.input) < 3:
+                continue
+            read_name, port = parse_tensor(node.input[0])
+            if port != 0 or read_name not in infrastructure:
+                return False
+            read = defs[read_name]
+            if (read.op != "Identity" or not read.input
+                    or canonical_tensor(read.input[0]) != f"{anchor}:0"):
+                return False
+            lookups.add(name)
+            axis, _ = parse_tensor(node.input[2])
+            if axis not in compute_members or defs[axis].op != "Const":
+                return False
+            axes.add(axis)
+        return bool(lookups) and compute_members == lookups | axes
 
     def _check_boundary_edges(
         self,

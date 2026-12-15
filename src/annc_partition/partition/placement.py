@@ -41,7 +41,10 @@ def resolve_device_placement(
 
     infrastructure = frozenset(infrastructure)
     compute = frozenset(view.nodes) - infrastructure
-    scopes = scope_index(view)
+    scopes = scope_index(view) if any(
+        unit.kind == "scope" for target in spec.targets
+        for group in target.devices for unit in group.units
+    ) else {}
     regions = control_flow_regions(view)
     devices = {device.id: device for device in hardware.devices}
     machines = {machine.id for machine in hardware.machines}
@@ -66,7 +69,7 @@ def resolve_device_placement(
                     f"device {device.id!r} does not belong to target machine {target.machine_id!r}"
                 )
             selected: set[str] = set()
-            for unit, members in _expand_units(
+            for unit, members in expand_units(
                 view, scopes, group.units, target.id, infrastructure
             ).items():
                 compute_members = set(members) & compute
@@ -120,7 +123,7 @@ def resolve_device_placement(
     )
 
 
-def _expand_units(
+def expand_units(
     view: GraphView,
     scopes: dict,
     units: tuple[Any, ...],

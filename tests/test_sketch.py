@@ -26,8 +26,10 @@ class SketchIntegrationTests(unittest.TestCase):
                  "attrs": {"T": 1}},
             ])
             model = SavedModelReader().read(model_path)
+            calls = []
 
             def sketch_main(argv):
+                calls.append(argv[4:])
                 spec_path = Path(argv[argv.index("--emit-json") + 1])
                 spec_path.write_text(json.dumps({
                     "model": {"graph_sha256": hashlib.sha256(model.serialized_bytes).hexdigest()},
@@ -41,12 +43,24 @@ class SketchIntegrationTests(unittest.TestCase):
             with patch.dict(sys.modules, {"annc_sketch": fake_sketch}), patch(
                 "annc_partition.partition.sketch.version", return_value="0.1.0"
             ):
-                plan = GraphPartitioner(
-                    hardware=Hardware.from_payload(rich_hardware_payload())
-                ).design(model, heuristic=SketchHeuristic())
+                planner = GraphPartitioner(hardware=Hardware.from_payload(rich_hardware_payload()))
+                plan = planner.design(model, heuristic=SketchHeuristic())
+                disabled = planner.design(model, heuristic=SketchHeuristic(options={"ignore_device": False}))
+                options = {"ops": "MatMul, Softmax", "ignore_device": True, "threshold": 0}
+                cost = planner.design(model, heuristic=SketchHeuristic(options=options))
+
+            self.assertEqual(calls, [[], [], ["--ops", "MatMul,Softmax", "--ignore-device", "--threshold", "0"]])
+            self.assertEqual(options["ops"], "MatMul, Softmax")
+            self.assertEqual(disabled.candidate.spec, plan.candidate.spec)
+            self.assertEqual(dict(cost.candidate.spec.origin), {
+                **dict(plan.candidate.spec.origin), "ops": "MatMul,Softmax",
+                "ignore_device": True, "threshold_ns": 0,
+            })
 
             payload = plan.candidate.spec.to_json_dict()
             self.assertEqual(payload["schema_version"], 6)
+            gpu_group = plan.candidate.spec.target("gpu").devices[0]
+            self.assertEqual(gpu_group.to_json_dict()["units"], [{"kind": "scope", "id": "gpu"}])
             self.assertEqual(payload["origin"], {
                 "kind": "sketch", "variant": "v1", "device": "gpu", "version": "0.1.0",
             })

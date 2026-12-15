@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from annc_partition.common.errors import PartitionSpecError
 from annc_partition.common.config import default_init_collections
 from annc_partition.hardware import Hardware
+from annc_partition.partition.placement import expand_units
 from annc_partition.partition.spec import (
     DeviceGroupSpec,
     ExplicitInterfaceSpec,
@@ -29,13 +30,32 @@ _POSITIVE_COST_OPTIONS = {
 
 
 class SketchHeuristic:
-    def __init__(self, variant: str = "v1", *, options: Mapping[str, int | float | str] | None = None):
+    OPTION_NAMES = frozenset(_POSITIVE_COST_OPTIONS | {
+        "gpu_preset", "gpu_arch", "unknown_dim", "ops", "ignore_device", "threshold",
+    })
+
+    def __init__(
+        self, variant: str = "v1", *, options: Mapping[str, bool | int | float | str] | None = None,
+    ):
         if variant not in {"v1", "v2"}:
             raise PartitionSpecError(f"unknown Sketch variant: {variant}")
         self._options = dict(options or {})
-        unsupported = self._options.keys() - _POSITIVE_COST_OPTIONS - {"gpu_preset", "gpu_arch", "unknown_dim"}
+        unsupported = self._options.keys() - self.OPTION_NAMES
         if unsupported:
             raise PartitionSpecError(f"unsupported Sketch options: {', '.join(sorted(unsupported))}")
+        if "ops" in self._options:
+            raw = self._options["ops"]
+            ops = [op.strip() for op in raw.split(",")] if isinstance(raw, str) else []
+            if not ops or not all(ops):
+                raise PartitionSpecError("--ops requires comma-separated non-empty operator types")
+            self._options["ops"] = ",".join(ops)
+        if "ignore_device" in self._options:
+            if not isinstance(self._options["ignore_device"], bool):
+                raise PartitionSpecError("--ignore-device must be a boolean")
+            if not self._options["ignore_device"]:
+                del self._options["ignore_device"]
+        if "threshold" in self._options and type(self._options["threshold"]) is not int:
+            raise PartitionSpecError("--threshold must be an integer number of nanoseconds")
         unknown_dim = self._options.get("unknown_dim")
         if "unknown_dim" in self._options and (type(unknown_dim) is not int or unknown_dim < 1):
             raise PartitionSpecError("--unknown-dim must be a positive integer")
@@ -89,16 +109,18 @@ class SketchHeuristic:
             spec_path = Path(tmp) / "spec.json"
             argv = [str(model_path), f"--{self.variant}", "--emit-json", str(spec_path)]
             for name, value in self._options.items():
-                argv.extend(["--" + name.replace("_", "-"), str(value)])
+                argv.append("--" + name.replace("_", "-"))
+                if name != "ignore_device":
+                    argv.append(str(value))
             if interface is not None:
                 interface_path = Path(tmp) / "interface.json"
                 interface_path.write_text(json.dumps(interface.to_json_dict()), encoding="utf-8")
                 argv.extend(["--interface", str(interface_path)])
             try:
                 partition.main(argv)
+                candidate = json.loads(spec_path.read_text(encoding="utf-8"))
             except (SystemExit, OSError, ValueError, KeyError, IndexError, ArithmeticError) as exc:
                 raise PartitionSpecError(f"{self.id}: {exc}") from exc
-            candidate = json.loads(spec_path.read_text(encoding="utf-8"))
         if not isinstance(candidate, dict):
             raise PartitionSpecError(f"{self.id}: Sketch did not emit a candidate object")
         candidate_model = candidate.get("model")
@@ -113,6 +135,8 @@ class SketchHeuristic:
         gpu_targets = [item for item in candidate_targets if isinstance(item, dict) and item.get("id") == "gpu"]
         if len(gpu_targets) != 1 or not isinstance(gpu_targets[0].get("units"), list):
             raise PartitionSpecError(f"{self.id}: Sketch candidate must declare one gpu target with units")
+        if not gpu_targets[0]["units"]:
+            raise PartitionSpecError(f"{self.id}: Sketch gpu units must not be empty")
         selected = []
         for item in gpu_targets[0]["units"]:
             if not isinstance(item, dict) or item.get("kind") not in {"node", "scope"} or not isinstance(item.get("id"), str):
@@ -131,18 +155,9 @@ class SketchHeuristic:
             view, model.meta_graph, default_init_collections()
         )
         nodes = set(view.nodes) - set(infrastructure)
-        scopes = scope_index(view)
-        gpu_nodes = set()
-        for unit in selected:
-            if unit.kind == "node":
-                if unit.id not in nodes:
-                    raise PartitionSpecError(f"{self.id}: Sketch selected unknown node {unit.id!r}")
-                gpu_nodes.add(unit.id)
-            else:
-                members = scopes.get(unit.id)
-                if not members:
-                    raise PartitionSpecError(f"{self.id}: Sketch selected unknown scope {unit.id!r}")
-                gpu_nodes.update(set(members) & nodes)
+        scopes = scope_index(view) if any(unit.kind == "scope" for unit in selected) else {}
+        members = expand_units(view, scopes, selected, "gpu", infrastructure)
+        gpu_nodes = set().union(*members.values()) & nodes
         for region in control_flow_regions(view):
             if gpu_nodes.intersection(region):
                 gpu_nodes.update(set(region) & nodes)
@@ -171,8 +186,9 @@ class SketchHeuristic:
             public_origin["version"] = version("annc-sketch")
         except PackageNotFoundError as exc:
             raise PartitionSpecError("install the compatible annc-sketch wheel in this Python environment") from exc
-        if "unknown_dim" in self._options:
-            public_origin["unknown_dim"] = self._options["unknown_dim"]
+        for key in ("unknown_dim", "ops", "ignore_device", "threshold"):
+            if key in self._options:
+                public_origin["threshold_ns" if key == "threshold" else key] = self._options[key]
         # ANNC replays the spec by pruning the original input again.
         return PartitionSpec(
             graph_sha256=model.sha256,
