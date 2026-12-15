@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [module, communication]
 related:
   - ../README.md
@@ -12,6 +12,7 @@ related:
   - cc.md
   - protocol.md
   - target-plan.md
+  - target.md
   - ../validate.md
 ---
 
@@ -37,6 +38,7 @@ related:
 | `communication/runtime/` | 运行时实现，见 [runtime.md](runtime.md)。 |
 | `communication/cc/` | C++ 算子与 gRPC 传输，见 [cc.md](cc.md)。 |
 | `communication/proto/` | 线协议，见 [protocol.md](protocol.md)。 |
+| `communication/target/` | target 粒度的描述驱动调用导出，见 [target.md](target.md)。 |
 
 ## 3. 公共接口
 

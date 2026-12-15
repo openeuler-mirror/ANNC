@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [module, index]
 related:
   - ../README.md
@@ -33,6 +33,7 @@ related:
 | `communication/runtime/` | [communication/runtime.md](communication/runtime.md) | 部署配置、callee 服务、caller 算子加载与线协议转换 |
 | `communication/cc/` | [communication/cc.md](communication/cc.md) | `AnncRemoteCall` C++ 算子与 gRPC 传输构建 |
 | `communication/proto/` | [communication/protocol.md](communication/protocol.md) | 版本化线协议消息与服务 |
+| `communication/target/` | [communication/target.md](communication/target.md) | target 粒度的描述驱动调用导出：通信算子描述的词表、模型与加载 |
 | `output/` | [output.md](output.md) | 原子写出双目标模型、审计产物与查看器 JSON |
 
 ## 依赖方向

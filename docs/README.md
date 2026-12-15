@@ -4,7 +4,7 @@ type: guide
 status: active
 owner: "@li-yancheng"
 created: 2026-11-02
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [docs, index]
 related:
   - architecture.md
@@ -69,6 +69,7 @@ related:
 | [runtime](modules/communication/runtime.md) | `communication/runtime/` |
 | [cc](modules/communication/cc.md) | `communication/cc/` |
 | [protocol](modules/communication/protocol.md) | `communication/proto/` |
+| [target](modules/communication/target.md) | `communication/target/` |
 | [output](modules/output.md) | `output/` |
 
 ### 2.4 代码旁入口
