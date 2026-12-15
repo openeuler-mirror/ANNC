@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from annc_partition.communication import CommunicationInserter
+from annc_partition.communication.target import TargetCallTransformer
 from annc_partition.granularity import SplitGranularity
 from annc_partition.output import OutputError, write_communication_plan, write_partitioned_model
 from annc_partition.partition import GraphPartitioner, ScopeHeuristic
@@ -26,9 +27,30 @@ if HAS_TF:
     from tensorflow.core.protobuf import saved_model_pb2
 
     try:
-        from tests.helpers import ACYCLIC_PIPELINE, build_model, write_inference_model
+        from tests.helpers import (
+            ACYCLIC_PIPELINE,
+            build_model,
+            write_inference_model,
+            write_model,
+        )
+        from tests.op_spec_fixture import SYNTHETIC_TARGET, write_call_op_spec
+        from tests.target_fixtures import (
+            SINGLE_TARGET,
+            SINGLE_TARGET_SIGNATURE,
+            cut,
+            options,
+            target_plan,
+        )
     except ImportError:
-        from helpers import ACYCLIC_PIPELINE, build_model, write_inference_model
+        from helpers import ACYCLIC_PIPELINE, build_model, write_inference_model, write_model
+        from op_spec_fixture import SYNTHETIC_TARGET, write_call_op_spec
+        from target_fixtures import (
+            SINGLE_TARGET,
+            SINGLE_TARGET_SIGNATURE,
+            cut,
+            options,
+            target_plan,
+        )
 
 
 def _nodes(path: Path) -> dict:
@@ -413,3 +435,47 @@ class OutputTests(unittest.TestCase):
                         model, plan, output, connected=replace(connected, models=(caller, clashing))
                     )
                 self.assertFalse(output.exists())
+
+    def test_a_target_call_plan_is_written_with_its_own_summary(self):
+        # The description sits next to the model, where the rewrite looks for it.
+        write_call_op_spec(self.directory)
+        model = SavedModelReader().read(
+            write_model(
+                self.directory, SINGLE_TARGET, name="target.pb", signature=SINGLE_TARGET_SIGNATURE
+            )
+        )
+        validated = cut(model)
+        plan = target_plan(model, validated)
+        connected = TargetCallTransformer().connect(model, validated, plan, options=options(plan))
+
+        output = self.directory / "out"
+        write_partitioned_model(model, validated, output, connected=connected)
+
+        call_node = connected.model("cpu").call_nodes[0]
+        self.assertEqual(
+            (output / "communication-plan.json").read_bytes(), plan.serialize()
+        )
+        for side in ("cpu", "gpu"):
+            self.assertTrue((output / side / "saved_model.pb").is_file())
+            self.assertTrue((output / side / "io.json").is_file())
+        manifest = json.loads((output / "output-manifest.json").read_text())
+        communication = manifest["communication"]
+        self.assertEqual(communication["kind"], "target")
+        self.assertEqual(communication["call_ids"], [call.id for call in plan.calls])
+        self.assertEqual(communication["op_names"], [call_node])
+        self.assertEqual(
+            communication["callees"],
+            [{"target": "gpu", "model_sha256": connected.model("gpu").sha256}],
+        )
+        self.assertEqual(communication["models"]["cpu"]["call_nodes"], [call_node])
+        self.assertEqual(communication["models"]["gpu"]["io_file_name"], "io.json")
+        self.assertTrue(communication["states"]["communication_validated"])
+        self.assertFalse(manifest["deployable"])
+        self.assertIn(
+            "call nodes written from the operator description replace "
+            "cross-target Placeholder inputs",
+            manifest["notes"],
+        )
+        self.assertNotIn(
+            "AnncRemoteCall nodes replace cross-target Placeholder inputs", manifest["notes"]
+        )

@@ -143,7 +143,7 @@ def write_partitioned_model(
             "deployable stays false until communication insertion and "
             "numeric validation",
         ] if connected is None else [
-            "AnncRemoteCall nodes replace cross-target Placeholder inputs",
+            _call_note(connected.plan),
             "communication-plan.json is deployment-free; endpoints are supplied "
             "by each container at startup",
             "deployable stays false until a two-container run reports "
@@ -375,16 +375,26 @@ def _check_static_binding(model: SavedModelFile, plan: ValidatedPlan) -> None:
         )
 
 
+def _call_note(plan: Any) -> str:
+    """How a connected plan closed its cross-target tensors."""
+    if isinstance(plan, TargetCommunicationPlan):
+        return (
+            "call nodes written from the operator description replace "
+            "cross-target Placeholder inputs"
+        )
+    return "AnncRemoteCall nodes replace cross-target Placeholder inputs"
+
+
 def _communication_summary(connected: "ConnectedPlan") -> dict[str, Any]:
     plan = connected.plan
-    summary = {
+    summary: dict[str, Any] = {
         "schema_version": plan.schema_version,
         "plan_sha256": plan.sha256(),
         "partition_spec_sha256": plan.partition_spec_sha256,
         "call_count": len(plan.calls),
         "call_ids": [call.id for call in plan.calls],
-        "op_names": [call.call_node for call in plan.calls],
-        "callees": [callee.to_json_dict() for callee in plan.callees],
+        "op_names": _call_node_names(connected),
+        "callees": _callees(connected),
         "models": {
             item.target: item.to_json_dict() for item in connected.models
         },
@@ -395,6 +405,8 @@ def _communication_summary(connected: "ConnectedPlan") -> dict[str, Any]:
             "numerically_validated": False,
         },
     }
+    if isinstance(plan, TargetCommunicationPlan):
+        summary["kind"] = "target"
     if connected.report is not None:
         report_bytes = connected.report.serialize()
         summary["validation_report_sha256"] = hashlib.sha256(
@@ -402,6 +414,30 @@ def _communication_summary(connected: "ConnectedPlan") -> dict[str, Any]:
         ).hexdigest()
         summary["validated"] = not connected.report.errors
     return summary
+
+
+def _call_node_names(connected: "ConnectedPlan") -> list[str]:
+    """The call nodes of a connected plan, in plan order.
+
+    A region plan names them. A target plan leaves them to the rewrite, which
+    records them on the model that holds them.
+    """
+    plan = connected.plan
+    if isinstance(plan, TargetCommunicationPlan):
+        return [name for item in connected.models for name in item.call_nodes]
+    return [call.call_node for call in plan.calls]
+
+
+def _callees(connected: "ConnectedPlan") -> list[dict[str, Any]]:
+    """The non-host side of every call with the hash of its rewritten model."""
+    plan = connected.plan
+    if isinstance(plan, TargetCommunicationPlan):
+        return [
+            {"target": item.target, "model_sha256": item.sha256}
+            for item in connected.models
+            if item.target != plan.host
+        ]
+    return [callee.to_json_dict() for callee in plan.callees]
 
 
 def _ensure_available(target: Path, model_path: str) -> None:
