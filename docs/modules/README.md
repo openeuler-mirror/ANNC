@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-11
+updated: 2026-12-14
 tags: [module, index]
 related:
   - ../README.md
@@ -29,6 +29,7 @@ related:
 | `partition/scope/` | [partition/scope.md](partition/scope.md) | rich Hardware v1、scope 分析、放置与自动配置 |
 | `validate/` | [validate.md](validate.md) | 独立重算切分合法性并生成结构化报告 |
 | `communication/` | [communication/README.md](communication/README.md) | 接口解析、调用区域、契约、图重写与独立复核 |
+| `communication/target/` | [target-plan.md](communication/target-plan.md) | 目标级通信计划的类图、边界分析、独立校验与下游交互 |
 | `communication/runtime/` | [communication/runtime.md](communication/runtime.md) | 部署配置、callee 服务、caller 算子加载与线协议转换 |
 | `communication/cc/` | [communication/cc.md](communication/cc.md) | `AnncRemoteCall` C++ 算子与 gRPC 传输构建 |
 | `communication/proto/` | [communication/protocol.md](communication/protocol.md) | 版本化线协议消息与服务 |
@@ -48,7 +49,7 @@ reader ──► partition ──► validate ──► communication ──► 
 - `reader` 只产生静态事实，供后续阶段消费。
 - 启用 `--merge` 时先生成独立合并模型及报告，再交给 reader；未启用时不经过合并。
 - `partition` 只生成候选与计划，合法性由 `validate` 独立判定。
-- `communication` 消费 `ValidatedPlan`，输出 `ConnectedPlan`。
+- `communication` 消费 `ValidatedPlan`，按粒度输出 `ConnectedPlan` 或 `TargetCommunicationPlan`。
 - `output` 只写出已通过切分校验与通信复核的产物。
 - `spec/` 与 `common/` 被多个阶段共享，保持无上层依赖。
 

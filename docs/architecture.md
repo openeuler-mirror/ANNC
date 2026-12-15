@@ -4,7 +4,7 @@ type: architecture
 status: active
 owner: "@li-yancheng"
 created: 2026-10-16
-updated: 2026-12-11
+updated: 2026-12-15
 tags: [architecture]
 related:
   - README.md
@@ -23,7 +23,7 @@ annc_partition 将一份 TensorFlow 2.20 SavedModel 转换为可独立加载的 
 
 - 默认输入单个 `saved_model.pb`；可通过 `--merge` 和显式契约先组合两个图式 SavedModel。源文件与资源不可变，见 [合并模块](modules/merge.md)。
 - 合并模式会校验并原子更新用户切分配置中的 `model.graph_sha256`，将内存中已绑定的 PartitionSpec 交给切分；普通模式保持只读配置及严格身份检查。
-- CLI 的唯一产物路径是通信模型对，不再提供 Placeholder-only 纯静态输出。
+- CLI 默认按区域生成通信模型对。选择 `--granularity target` 时仅导出通信计划和审计文件。
 - 通信支持两个目标。三目标的 PartitionSpec、解析和独立校验保留用于后续多 callee 扩展，当前不写三目标模型。
 - 公开接口自动选择 `serving_default` 或唯一 SignatureDef；没有独立接口配置，也不猜测公开输入输出。
 - TensorFlow 未注册的算子可以由 customop 契约描述；切分只读取契约 `io` 里的输出 dtype，它是这类算子跨目标边界的证据。
@@ -31,6 +31,8 @@ annc_partition 将一份 TensorFlow 2.20 SavedModel 转换为可独立加载的 
 - 静态证据固定 `deployable=false`，部署与数值结论必须来自绑定同一产物哈希的真实执行报告。
 
 ## 2. 处理管线
+
+下图展示默认的 `region` 路径。`--granularity target` 在独立切分校验后生成 [Target 通信计划](modules/communication/target-plan.md)，复核并输出计划和切分证据。算子绑定与模型连接由后续环节承担。
 
 ```text
 SavedModelFile + PartitionSpec
@@ -67,6 +69,7 @@ runtime：分别恢复变量、握手、gRPC 请求/响应、数值验收
 | `CutCandidate` | `partition/partition.py` | 完整互斥的目标节点集合、跨目标边和静态指标。 |
 | `ValidatedPlan` | `partition/partition.py` | 零 error 的候选、图身份及剪枝后模型绑定。 |
 | `CommunicationPlan` | `communication/plan.py` | schema v2 的公开接口、区域、调用契约和 callee 身份。 |
+| `TargetCommunicationPlan` | `communication/target/plan.py` | v3 的目标级数据边界、控制依赖和公开接口。 |
 | `ConnectedPlan` | `communication/transform.py` | 通信计划、独立 caller/callee 字节与复核报告。 |
 
 各结构使用不可变 dataclass。通信和输出优先消费 `ValidatedPlan.model`，确保剪枝、分区、图重写与写出使用同一模型副本。
@@ -125,7 +128,7 @@ scope 入口由 `affinity`、`analysis`、`placement` 和 `specification` 组成
 - 跨目标数据边、控制边、resource/variant 与自定义算子约束；有契约的自定义算子以契约声明的输出 dtype 作为跨边界证据，并记录 info 条目；
 - 边界 dtype、shape 和端口证据；dtype 由 `reader/tensors.py::observed_dtype()` 统一解析（节点证据 → 已注册 OpDef），切分与通信同源，校验器再按消费端 OpDef 核对；
 
-静态切分允许数据依赖跨设备后返回原设备，不检查收缩后的区域图是否有环；通信阶段独立检查调用区域是否可调度。
+静态切分允许数据依赖跨设备后返回原设备。通信阶段按所选粒度检查调用是否可调度。
 
 任何 error 都阻止通信和写出，warning 保留为可审计诊断。
 
