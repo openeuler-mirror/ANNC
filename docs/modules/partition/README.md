@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-09
+updated: 2026-12-15
 tags: [module, partition]
 related:
   - ../README.md
@@ -28,7 +28,7 @@ related:
 | 文件 | 角色 |
 |---|---|
 | `partition/partition.py` | 解析器、候选结构、`GraphPartitioner`、`Heuristic` 协议与 `ScopeHeuristic` 入口。 |
-| `partition/placement.py` | v6 设备组展开、完整互斥归属及机器/设备引用校验；由唯一解析器调用。 |
+| `partition/placement.py` | v6 设备组展开、完整互斥归属及机器/设备引用校验。 |
 | `partition/prune.py` | `prune_dead_nodes()`：按公开接口活性删除不可达节点，保留变量与元数据闭包。 |
 | `partition/spec.py` | 重导出 `spec/` 的 PartitionSpec 契约。 |
 | `partition/scope/` | 完整硬单元与四阶段自动规划、显式 scope selector，见 [scope.md](scope.md)。 |
@@ -88,7 +88,7 @@ related:
 ## 5. 修改与扩展指引
 
 - 新增启发式：实现 `id` 与 `propose(model)`，注册到 `BUILTIN_HEURISTICS`；CLI 选项自动生效。
-- 扩展归属单元：同步 `spec/loader.py` 的单元校验、`placement.py` 中的 `_expand_units()` 与 [spec.md](../spec.md)。
+- 扩展归属单元：同步 `spec/loader.py` 的单元校验、`placement.py` 中的 `expand_units()` 与 [spec.md](../spec.md)。
 - 调整剪枝：保持“源不变、副本可重建、变量与 SaverDef 闭包保留”的契约，补 `tests/test_prune.py` 分支。
 - 调整候选指标：`StaticMetrics` 字段同步 manifest、查看器与测试夹具，保持序列化稳定。
 

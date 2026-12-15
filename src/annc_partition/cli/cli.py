@@ -9,7 +9,7 @@ from typing import Any, NoReturn
 
 from annc_partition import __version__
 from annc_partition.granularity import DEFAULT_GRANULARITY, SplitGranularity
-from annc_partition.partition import BUILTIN_HEURISTICS
+from annc_partition.partition import BUILTIN_HEURISTICS, SketchHeuristic
 
 EPILOG = (
     "The spike validates split designs: one model, one candidate source, "
@@ -70,7 +70,13 @@ class Cli(argparse.ArgumentParser):
         self.add_argument("--merge-model", metavar="SAVED_MODEL", help="secondary SavedModel protobuf (requires --merge)")
         self.add_argument("--merge-config", metavar="PATH", help="strict merge contract JSON (requires --merge)")
         self.add_argument("--merge-output", metavar="DIR", help="new, independent directory for merged SavedModel and audit report (requires --merge)")
-        sketch = self.add_argument_group("Sketch cost model")
+        sketch = self.add_argument_group("Sketch seed selection and cost model")
+        sketch.add_argument("--ops", metavar="OP[,OP...]",
+                            help="restrict Sketch seeds to these comma-separated operator types")
+        sketch.add_argument("--ignore-device", action="store_true", default=None,
+                            help="select Sketch seeds by cost instead of GPU device annotations")
+        sketch.add_argument("--threshold", type=int, metavar="NS",
+                            help="select cost-based seeds when CPU time minus GPU time exceeds NS (default: 20000)")
         sketch.add_argument("--unknown-dim", type=int, metavar="N",
                             help="positive size assumed for unknown dimensions when estimating cost (default: 1)")
         sketch.add_argument("--cpu-cores", type=int, help="override the CPU count detected by Sketch")
@@ -144,7 +150,7 @@ class Cli(argparse.ArgumentParser):
         """Rich Hardware v1 path for partition planning, if given."""
         return self._options["hardware"]
 
-    def get_sketch_options(self) -> dict[str, int | float | str]:
+    def get_sketch_options(self) -> dict[str, bool | int | float | str]:
         return self._options["sketch_options"]
 
     def get_fetches(self) -> tuple[str, ...]:
@@ -183,12 +189,11 @@ class Cli(argparse.ArgumentParser):
             self.error("--merge-model/--merge-config/--merge-output require --merge")
         sketch_options = {
             key: value for key, value in vars(args).items()
-            if value is not None and (key == "unknown_dim" or key.startswith(("cpu_", "gpu_")))
+            if value is not None and key in SketchHeuristic.OPTION_NAMES
         }
         if sketch_options and args.heuristic not in {"sketch", "sketch-v2"}:
-            if args.unknown_dim is not None:
-                self.error("--unknown-dim requires --heuristic sketch or sketch-v2")
-            self.error("CPU/GPU hardware options require --heuristic sketch or sketch-v2")
+            option = next(iter(sketch_options)).replace("_", "-")
+            self.error(f"--{option} requires --heuristic sketch or sketch-v2")
         if args.merge_recover and not args.merge:
             self.error("--merge-recover requires --merge")
         if (args.merge_validation or args.merge_op_library) and not args.merge_recover:

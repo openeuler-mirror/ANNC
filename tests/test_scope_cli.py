@@ -31,7 +31,7 @@ class ScopeCliTests(unittest.TestCase):
             with self.assertRaisesRegex(PartitionSpecError, "compatible annc-sketch wheel"):
                 GraphPartitioner(hardware=Hardware.load(self.hw)).plan(model, heuristic="sketch")
 
-    def test_sketch_cli_forwards_only_explicit_cost_options(self):
+    def test_sketch_cli_forwards_only_explicit_options(self):
         from annc_partition.main import main
 
         package = Mock()
@@ -39,6 +39,11 @@ class ScopeCliTests(unittest.TestCase):
         for strategy, variant, options in (
             ("sketch", "--v1", []),
             ("sketch-v2", "--v2", ["--unknown-dim", "1", "--gpu-preset", "a100"]),
+            ("sketch", "--v1", ["--ops", "MatMul,BatchMatMulV2,Softmax", "--ignore-device",
+                                "--threshold", "0", "--cpu-cores", "16"]),
+            ("sketch-v2", "--v2", ["--ops", "MatMul", "--ignore-device", "--threshold", "20000"]),
+            ("sketch", "--v1", ["--threshold", "-1"]),
+            ("sketch-v2", "--v2", ["--ops", "Softmax"]),
         ):
             with self.subTest(strategy=strategy, options=options):
                 package.partition.main.reset_mock()
@@ -145,6 +150,11 @@ class ScopeCliTests(unittest.TestCase):
             ({"gpu_freq_mhz": float("nan")}, "positive and finite"),
             ({"gpu_arch": "invalid"}, "requires a compute capability"),
             ({"emit_json": "other.json"}, "unsupported Sketch options: emit_json"),
+            ({"ops": " , "}, "--ops"),
+            ({"ops": ["MatMul"]}, "--ops"),
+            ({"ignore_device": 1}, "--ignore-device"),
+            ({"threshold": True}, "--threshold"),
+            ({"threshold": 10.5}, "--threshold"),
         ):
             with self.subTest(options=options), self.assertRaisesRegex(PartitionSpecError, message):
                 SketchHeuristic(options=options)
@@ -154,6 +164,18 @@ class ScopeCliTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("--heuristic sketch or sketch-v2", result.stderr)
 
+    def test_seed_options_are_only_for_sketch(self):
+        for source in (("-g", "scope"), ("-c", "plan.json")):
+            for option in (("--ops", "MatMul"), ("--ignore-device",), ("--threshold", "0")):
+                with self.subTest(source=source, option=option):
+                    result = self.cli(*source, *option, "-o", self.path / "out")
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("--heuristic sketch or sketch-v2", result.stderr)
+        bad = self.cli("-g", "sketch", "--threshold", "0.5", "-o", self.path / "out")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("--threshold: invalid int", bad.stderr)
+        self.assertFalse((self.path / "out").exists())
+
     @unittest.skipUnless(importlib.util.find_spec("annc_sketch"), "optional Sketch wheel")
     def test_sketch_native_export_and_replay(self):
         # The optional compiled wheel test runs with an explicit rich hardware fixture.
@@ -161,18 +183,30 @@ class ScopeCliTests(unittest.TestCase):
         self.model = write_model(self.path, [
             {"name": "x", "op": "Placeholder", "attrs": {"dtype": 1, "_output_shapes": shape}},
             {"name": "bias", "op": "Placeholder", "attrs": {"dtype": 1, "_output_shapes": [[-1, 1024]]}},
-            {"name": "mm", "op": "MatMul", "inputs": ["x", "x"], "attrs": {"T": 1, "_output_shapes": shape}},
+            {"name": "mm", "op": "MatMul", "inputs": ["x", "x"], "device": "/device:GPU:0",
+             "attrs": {"T": 1, "_output_shapes": shape}},
             {"name": "discarded_mm", "op": "MatMul", "inputs": ["x", "x"], "attrs": {"T": 1, "_output_shapes": shape}},
             {"name": "sum", "op": "AddV2", "inputs": ["mm", "bias"], "attrs": {"T": 1, "_output_shapes": shape}},
         ])
         original_hash = hashlib.sha256(Path(self.model).read_bytes()).hexdigest()
         for strategy, variant in (("sketch", "v1"), ("sketch-v2", "v2")):
             out = self.path / strategy
-            result = self.cli("-g", strategy, "--hardware", self.hw, "--fetch", "scores=sum",
+            threshold = ["--threshold", "0"] if variant == "v2" else []
+            result = self.cli("-g", strategy, "--hardware", self.two_machine_hw, "--fetch", "scores=sum",
+                              "--ops", "MatMul", *threshold,
                               "--fetch", "projected=mm:0", "--unknown-dim", "128", "--cpu-cores", "16",
                               "--cpu-freq-mhz", "2300", "--gpu-preset", "a100", "-o", out)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads((out / "partition-spec.json").read_text())["origin"]["variant"], variant)
+            origin = json.loads((out / "partition-spec.json").read_text())["origin"]
+            self.assertEqual(origin["variant"], variant)
+            self.assertEqual(origin["ops"], "MatMul")
+            self.assertNotIn("ignore_device", origin)
+            if threshold:
+                self.assertEqual(origin["threshold_ns"], 0)
+            manifest = json.loads((out / "output-manifest.json").read_bytes())
+            self.assertEqual(manifest["pruning"]["dead_node_count"], 1)
+            self.assertFalse(manifest["deployable"])
+            self.assertTrue(json.loads((out / "communication-plan.json").read_bytes())["calls"])
             for side in ("cpu", "gpu"):
                 self.assertTrue((out / side / "saved_model.pb").is_file())
 
@@ -189,7 +223,7 @@ class ScopeCliTests(unittest.TestCase):
         self.assertNotIn("metrics", origin)
         self.assertNotIn("threshold_ns", origin)
         replay = self.path / "sketch-replay"
-        result = self.cli("-c", spec, "--hardware", self.hw, "-o", replay)
+        result = self.cli("-c", spec, "--hardware", self.two_machine_hw, "-o", replay)
         self.assertEqual(result.returncode, 0, result.stderr)
         for path in out.rglob("*"):
             if path.is_file():

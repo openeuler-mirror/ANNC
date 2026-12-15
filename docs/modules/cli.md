@@ -83,6 +83,16 @@ python -m annc_partition saved_model.pb -g sketch -o out
 
 `-g sketch` 使用 v1，`-g sketch-v2` 允许扩展格式变换节点。零签名模型用 `--fetch` 声明公开输出，ANNC 根据输出推导公开输入。
 
+两种策略都支持下列种子选择参数。省略参数时沿用已安装 Sketch 的默认行为。
+
+| 参数 | 作用 |
+|---|---|
+| `--ops MatMul,BatchMatMulV2,Softmax` | 按区分大小写的算子类型筛选种子，多个类型用逗号分隔。设备标注和成本模型两种模式都生效。后续凸包扩展仍可纳入其他类型的节点。 |
+| `--ignore-device` | 忽略图中的 GPU 标注，按成本估算选择种子。该开关不带值，需要支持此选项的 Sketch wheel。 |
+| `--threshold NS` | 成本模式下选择 `cpu_ns - gpu_ns > NS` 的节点。单位为纳秒，接受整数，Sketch 默认值为 `20000`。单独设置阈值不会切换种子来源。 |
+
+支持设备标注的 Sketch 默认按 GPU 标注选择种子。三项参数仅用于 `-g sketch` 和 `-g sketch-v2`，显式传入的值分别写入 v6 的 `origin.ops`、`origin.ignore_device` 和 `origin.threshold_ns`。
+
 省略 CPU 核数或频率时，Sketch 会探测运行切分命令的机器。对应值无法取得时，分别回退到 8 核或 2,500 MHz。Sketch 1.0.0 默认使用 32 GB/s 的 CPU 内存带宽和 V100 GPU 预设。实际使用的设备参数记录在 SPEC 的 `origin.device`。Sketch 返回的候选需要提供 `origin.kind`、`origin.variant` 和 `origin.device`。缺少字段时，CLI 报出字段名并返回退出码 `2`。
 
 `--unknown-dim N` 指定成本估算时采用的未知维度大小，取正整数，Sketch 1.0.0 默认取 1。两种策略均支持，模型张量形状保留未知维度。显式传入时，SPEC 的 `origin.unknown_dim` 记录该值。
@@ -124,6 +134,7 @@ python -m annc_partition saved_model.pb -g sketch-v2 \
 |---|---|
 | `tests/test_cli.py` | 选项解析、互斥与必填、访问器、`-v` 分级、退出码、stdout/stderr 契约。 |
 | `tests/test_log.py` | `[annc]` 格式、级别映射、`configure()` 与 `emit_result()`。 |
+| `tests/test_scope_cli.py`、`tests/test_sketch.py` | Sketch 参数透传、种子选择开关、来源记录和配置回放。 |
 | `tests/test_custom_ops.py` | `--custom-ops` 解析、同目录 `customop/` 的查找、契约出错时的退出码与输出原子性。 |
 
 ```bash
