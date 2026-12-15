@@ -3,6 +3,11 @@
 Everything here is synthetic. The names are read from the all-synthetic
 operator description, never spelled in Python, and the plan is the one the
 planner in the tree hands over.
+
+This module requires TensorFlow: loading the description checks dtype
+names and the helpers decode SavedModel protos. Consumers import it only
+inside their ``if HAS_TF:`` blocks and skip their classes without it, so
+collection never fails where TensorFlow is absent.
 """
 
 from __future__ import annotations
