@@ -92,3 +92,66 @@ class ScopeFrameworkTests(unittest.TestCase):
             ('cpu-a', ['a']), ('gpu-b', ['b'])),), 'host')
         candidate = PartitionSpecResolver(model, hardware).resolve(spec)
         self.assertIn('colocation_cut', {e.code for e in self.report(model, candidate, hardware=hardware).errors})
+
+    def lookup_model(self, *, wrong_read=False, extra=False, update=False):
+        colocated = [b'loc:@table']
+        nodes = [node('table', 'VariableV2', dtype=1, _class=colocated),
+                 node('read', 'Identity', 'table', T=1, _class=colocated)]
+        for side in ('a', 'b'):
+            nodes.extend([
+                node(side + '/ids', 'Placeholder', dtype=3),
+                node(side + '/axis', 'Const', dtype=3, _class=colocated),
+                node(side + '/lookup', 'GatherV2',
+                     'other' if wrong_read and side == 'b' else 'read:0',
+                     side + '/ids', side + '/axis', Tparams=1, Tindices=3,
+                     _class=colocated),
+            ])
+        if update:
+            nodes.extend([node('delta', 'Const', dtype=1),
+                          node('update', 'AssignAdd', 'table', 'delta', T=1, _class=colocated)])
+            next(n for n in nodes if n['name'] == 'a/lookup')['inputs'] += ('^update',)
+        if wrong_read:
+            nodes.append(node('other', 'Const', dtype=1))
+        if extra:
+            nodes.append(node('extra', 'Identity', 'a/lookup', T=1, _class=colocated))
+        return self.model(nodes)
+
+    def lookup_report(self, model, *, split_axis=False, remote_axis=False):
+        host = ['a/ids', 'a/axis', 'a/lookup']
+        host.extend(n.name for n in model.graph_def.node if n.name in ('other', 'extra'))
+        worker = ['b/ids', 'b/axis', 'b/lookup']
+        groups = [('cpu-a', host)]
+        hardware = self.hardware
+        if remote_axis:
+            host.remove('a/axis')
+            worker.append('a/axis')
+        if split_axis:
+            hardware = self.local_hardware()
+            host.remove('a/axis')
+            groups.append(('gpu-b', ['a/axis']))
+        spec = PartitionSpec(model.sha256, (
+            self.target('host', 'machine-a', *groups),
+            self.target('worker', 'machine-b', ('cpu-b', worker))), 'host')
+        candidate = PartitionSpecResolver(model, hardware).resolve(spec)
+        self.assertTrue({'table', 'read'} <= set(candidate.shared_infrastructure_nodes))
+        return self.report(model, candidate, hardware)
+
+    def test_lookup_colocation_uses_each_targets_variable_copy(self):
+        self.assertEqual(self.lookup_report(self.lookup_model()).errors, ())
+
+    def test_lookup_colocation_still_requires_local_device_and_matching_reads(self):
+        for options, split in [({}, True), ({'wrong_read': True}, False),
+                               ({'extra': True}, False)]:
+            with self.subTest(options=options, split=split):
+                report = self.lookup_report(self.lookup_model(**options), split_axis=split)
+                error, = [e for e in report.errors if e.code == 'colocation_cut']
+                self.assertEqual(error.subject, 'table')
+                self.assertIn('devices', error.message)
+
+    def test_lookup_axis_cannot_be_supplied_by_another_replica(self):
+        report = self.lookup_report(self.lookup_model(), remote_axis=True)
+        self.assertIn(('colocation_cut', 'table'), {(e.code, e.subject) for e in report.errors})
+
+    def test_lookup_must_not_replicate_a_table_updated_during_inference(self):
+        report = self.lookup_report(self.lookup_model(update=True))
+        self.assertIn(('colocation_cut', 'table'), {(e.code, e.subject) for e in report.errors})

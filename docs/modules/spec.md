@@ -113,7 +113,7 @@ related:
 
 每个设备组的 `units` 使用 `{"kind":"node","id":"..."}` 或 `{"kind":"scope","id":"..."}`。组内选中节点取并集，控制流区域按原子单元扩展；不同组或 targets 的归属不能重叠。每个计算节点必须唯一归属一个 `(target, device_id)`，每个 target 的有效计算节点集合非空。
 
-`machine_id` 对应 Hardware 设备的 `physical_node_id`，设备必须存在且属于所声明机器。同一 target 内 device ID 唯一。`GraphPartitioner(hardware=hardware)` 的 resolver 根据当前 spec、原图与 Hardware 解析机器和设备引用，展开节点与 scope 单元，扣除共享基础设施，并检查计算节点的完整覆盖、归属不重叠和控制流区域的原子性。独立 placement validator 重建 target→machine、node→target、node→device 三层关系，与候选记录逐项核对；colocation 组还须位于同一 target 和同一设备，否则报告 `colocation_cut`。
+`machine_id` 对应 Hardware 设备的 `physical_node_id`，设备必须存在且属于所声明机器。同一 target 内 device ID 唯一。`GraphPartitioner(hardware=hardware)` 的 resolver 根据当前 spec、原图与 Hardware 解析机器和设备引用，展开节点与 scope 单元，扣除共享基础设施，并检查计算节点的完整覆盖、归属不重叠和控制流区域的原子性。独立 placement validator 重建 target→machine、node→target、node→device 三层关系，与候选记录逐项核对；colocation 组通常须位于同一 target 和同一设备，否则报告 `colocation_cut`。共享变量的只读查表满足[校验条件](validate.md#lookup-replicas)时按目标副本检查。
 
 CLI 使用 `-c partition-spec.json --hardware hardware.json` 重放。当前通信流程接受两个目标：一个 host caller 与一个非 host callee；其他目标数量可解析并独立校验，通信阶段明确报错。产物导出依赖通信连接后的计划，见 [output](output.md)。
 

@@ -88,7 +88,7 @@ related:
 ## 4. 不变量与跨模块约束
 
 - v6 每个设备组显式声明 node/scope 单元；归属展开后设备组不得重叠，所有计算节点必须被覆盖。
-- 控制流区域由解析器扩展为原子单元，新增节点记入 `expansion_notes`；colocation 组要求配置显式归入同一目标，跨目标组由独立校验器以 `colocation_cut` 拒绝。
+- 控制流区域由解析器扩展为原子单元，新增节点记入 `expansion_notes`；colocation 组通常要求配置显式归入同一目标，跨目标组由独立校验器以 `colocation_cut` 拒绝。共享变量的只读查表见[按副本校验条件](../validate.md#lookup-replicas)。
 - 共享基础设施从计算归属中剥离，双方保留同一闭包。
 - 每个已声明目标必须非空；CLI 的通信阶段要求恰好两个目标。
 - 边界边从原图依赖重算，`evidence` 取 `observed` 或 `unknown`；unknown shape 与 dtype 保持空值。
