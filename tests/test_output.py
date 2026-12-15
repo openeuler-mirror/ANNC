@@ -395,3 +395,21 @@ class OutputTests(unittest.TestCase):
                         model, plan, output, connected=replace(connected, models=(caller, escaping))
                     )
                 self.assertFalse(output.exists())
+
+    def test_an_io_file_named_like_the_model_s_own_files_is_refused(self):
+        model, plan, connected = self._connected(name="reserved.pb")
+        # A SavedModel keeps its resources next to the model.
+        (self.directory / "variables").mkdir()
+        (self.directory / "variables" / "part-0").write_bytes(b"weights")
+        caller, callee = connected.models
+        for index, name in enumerate(
+            ("saved_model.pb", "device-binding.json", "variables", "assets", "assets.extra")
+        ):
+            with self.subTest(name=name):
+                clashing = replace(callee, io_file=(name, b"{}"))
+                output = self.directory / f"reserved-out-{index}"
+                with self.assertRaisesRegex(OutputError, "keeps for the model"):
+                    write_partitioned_model(
+                        model, plan, output, connected=replace(connected, models=(caller, clashing))
+                    )
+                self.assertFalse(output.exists())

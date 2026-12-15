@@ -156,7 +156,7 @@ related:
 
 - 三组事实由调用方给出：caller 侧是模型的公开输入与公开输出（由 callee 计算的已换成调用节点的输出端口），callee 侧是入口链头的 `:0` 与该调用的全部输出。
 - 落盘由 `output/` 完成：渲染结果以 `(文件名, 内容)` 放进 `ConnectedModel.io_file`，随该侧模型一起写出并记入 manifest，见 [output 模块](../output.md) §3。
-- 文件名与文件格式都由上游在描述里定义，见 [call-op-spec.md](call-op-spec.md) §3.6。
+- 文件名与文件格式都由上游在描述里定义，见 [call-op-spec.md](call-op-spec.md) §3.6；文件名不能与导出目录里模型自己的文件重名，`output/` 写出前会再校验一次。
 
 ## 4. 不变量与跨模块约束
 

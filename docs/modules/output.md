@@ -44,7 +44,7 @@ write_partitioned_model(model, plan, output_dir, connected=connected)
 
 输出目录须与输入目录不同且不存在或为空。两条路径共用资源复制、哈希、manifest/staging 与原子发布流程；失败时清理暂存目录。
 
-`ConnectedModel` 可以携带一个可选的 `io_file`（文件名与内容），供运行时读取该侧模型时使用。携带时，它以给定的名字写在对应 target 目录里，与 `saved_model.pb` 并列；文件名与内容都由调用方决定，本模块只落盘和计算哈希。
+`ConnectedModel` 可以携带一个可选的 `io_file`（文件名与内容），供运行时读取该侧模型时使用。携带时，它以给定的名字写在对应 target 目录里，与 `saved_model.pb` 并列；文件名与内容都由调用方决定，本模块只落盘和计算哈希。文件名不能是该目录为模型自己保留的名字：`saved_model.pb`、`device-binding.json` 与资源目录 `variables`、`assets`、`assets.extra`。
 
 ### 3.2 显式静态导出
 
@@ -102,7 +102,7 @@ out-connected/
 - `custom_ops` 只在加载了自定义算子契约时出现：`path` 是契约文件或目录，`sha256` 取所读取 `io` 内容的规范哈希；库调用方传入内存中的 `CustomOpCatalog` 时 `path` 为 `null`。
 - `deployable` 固定为 `false`；通信计划保持部署无关。
 - 目标 id 作为子目录名前先经过 `is_valid_target_id()` 校验。
-- `io_file` 的文件名在写出前再校验一次：只能是一个普通文件名，不带路径分隔符；不合规时拒绝写出，不留下输出目录。
+- `io_file` 的文件名在写出前再校验一次：只能是一个普通文件名，不带路径分隔符，并且不是该侧目录为模型自己保留的名字（`saved_model.pb`、`device-binding.json`、`variables`、`assets`、`assets.extra`）；不合规时拒绝写出，不留下输出目录。
 
 ## 5. 修改与扩展指引
 
