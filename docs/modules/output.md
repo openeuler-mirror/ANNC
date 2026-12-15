@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-14
+updated: 2026-12-15
 tags: [module, output, artifacts]
 related:
   - README.md
@@ -44,6 +44,8 @@ write_partitioned_model(model, plan, output_dir, connected=connected)
 
 输出目录须与输入目录不同且不存在或为空。两条路径共用资源复制、哈希、manifest/staging 与原子发布流程；失败时清理暂存目录。
 
+`ConnectedModel` 可以携带一个可选的 `io_file`（文件名与内容），供运行时读取该侧模型时使用。携带时，它以给定的名字写在对应 target 目录里，与 `saved_model.pb` 并列；文件名与内容都由调用方决定，本模块只落盘和计算哈希。文件名不能是该目录为模型自己保留的名字：`saved_model.pb`、`device-binding.json` 与资源目录 `variables`、`assets`、`assets.extra`。
+
 ### 3.2 显式静态导出
 
 静态路径要求 `ValidatedPlan`，使用其绑定的模型和 `hardware`，并要求显式 `device_bindings` 覆盖目标机器与设备组。每个 target 保留自身计算节点和共享基础设施；跨 target 的普通张量输入改成 Placeholder，同机设备组间的边保持本地连接。未知 dtype 与控制边明确报错，shape 未知时不补造信息。
@@ -76,7 +78,7 @@ out-connected/
 | `deployable` | 固定为 `false`。 |
 | `sides` | 每侧 `saved_model_sha256`、计算/基础设施节点数、边界输入、删除的签名与 collection。 |
 | `resources` | 每侧资源文件路径、大小与 SHA256。 |
-| `communication` | 计划哈希、call 列表、callee 身份、模型哈希与四态状态。 |
+| `communication` | 计划哈希、call 列表、callee 身份、模型哈希与四态状态。某侧携带 `io_file` 时，`communication.models.<target>` 另记 `io_file_name` 与 `io_file_sha256`。 |
 | `device_bindings` | 仅静态产物记录每侧机器、逻辑到本地设备映射及绑定文件哈希。 |
 | `pruning` | 删除节点数与删除名单哈希；无删除时省略。 |
 | `custom_ops` | 自定义算子契约的来源路径（文件或目录）、所读取内容的 SHA256 与算子名单；默认取计划携带的契约，计划没有契约时省略。 |
@@ -100,6 +102,7 @@ out-connected/
 - `custom_ops` 只在加载了自定义算子契约时出现：`path` 是契约文件或目录，`sha256` 取所读取 `io` 内容的规范哈希；库调用方传入内存中的 `CustomOpCatalog` 时 `path` 为 `null`。
 - `deployable` 固定为 `false`；通信计划保持部署无关。
 - 目标 id 作为子目录名前先经过 `is_valid_target_id()` 校验。
+- `io_file` 的文件名在写出前再校验一次：只能是一个普通文件名，不带路径分隔符，并且不是该侧目录为模型自己保留的名字（`saved_model.pb`、`device-binding.json`、`variables`、`assets`、`assets.extra`）；不合规时拒绝写出，不留下输出目录。
 
 ## 5. 修改与扩展指引
 
@@ -113,7 +116,7 @@ out-connected/
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `tests/test_static_output.py` | 静态设备绑定、边界 Placeholder 与元数据映射、manifest、资源复制及失败路径。 |
-| `tests/test_output.py` | ConnectedPlan 原始字节、双侧写出、通信 manifest、资源与原子发布。 |
+| `tests/test_output.py` | ConnectedPlan 原始字节、双侧写出、通信 manifest、资源与原子发布；携带 I/O 文件的一侧与其不合规文件名。 |
 | `tests/test_custom_ops.py` | manifest 的 `custom_ops` 键与 `notes` 说明在有无描述时的差别。 |
 | `tests/test_viewer.py`、`tests/test_viewer_html.py` | 图 JSON 完整性、哈希一致性与查看器契约。 |
 

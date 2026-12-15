@@ -48,6 +48,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RESOURCE_DIRS = ("variables", "assets", "assets.extra")
+_MODEL_FILENAME = "saved_model.pb"
+_BINDING_FILENAME = "device-binding.json"
+#: What a side directory keeps for the model itself. An I/O file with one of
+#: these names would overwrite the model or collide with its resources.
+_RESERVED_SIDE_NAMES = frozenset((_MODEL_FILENAME, _BINDING_FILENAME, *_RESOURCE_DIRS))
 
 class OutputError(PlannerError):
     """Materialization failure; no partial output is claimed."""
@@ -415,6 +420,31 @@ def _ensure_available(target: Path, model_path: str) -> None:
         )
 
 
+def _checked_io_file(
+    item: Any, connected: "ConnectedPlan | None", side: str
+) -> tuple[str, bytes] | None:
+    """The I/O file one side carries, once its name is known to be safe to write.
+
+    The name comes from outside this module, so it is checked here: one plain
+    component of the side directory, and not one of the names the side keeps
+    for the model itself.
+    """
+    io_file = None if connected is None else item.io_file
+    if io_file is None:
+        return None
+    io_name = io_file[0]
+    if Path(io_name).name != io_name or io_name in {"", ".", ".."}:
+        raise OutputError(
+            f"{side}: {io_name!r} is not a safe file name for the I/O file"
+        )
+    if io_name in _RESERVED_SIDE_NAMES:
+        raise OutputError(
+            f"{side}: {io_name!r} is a name the side keeps for the model; "
+            "the I/O file needs another name"
+        )
+    return io_file
+
+
 def _write_sides(
     model: SavedModelFile,
     plan: ValidatedPlan,
@@ -431,6 +461,7 @@ def _write_sides(
             raise OutputError(
                 f"target id {side!r} is not a safe output directory name"
             )
+        io_file = _checked_io_file(item, connected, side)
         side_dir = staging / side
         side_dir.mkdir()
         if connected is None:
@@ -457,10 +488,10 @@ def _write_sides(
             summary = replace(
                 summary, saved_model_sha256=hashlib.sha256(data).hexdigest()
             )
-            (side_dir / "device-binding.json").write_bytes(
-                stable_json_bytes(artifact)
-            )
-        (side_dir / "saved_model.pb").write_bytes(data)
+            (side_dir / _BINDING_FILENAME).write_bytes(stable_json_bytes(artifact))
+        (side_dir / _MODEL_FILENAME).write_bytes(data)
+        if io_file is not None:
+            (side_dir / io_file[0]).write_bytes(io_file[1])
         resources = _copy_resources(Path(model.path).parent, side_dir)
         if summary.signatures_removed:
             logger.warning(
