@@ -25,7 +25,7 @@ related:
 - 输出：改写后的 caller/callee 模型、每个模型旁的 I/O 文件与复核报告。
 - 边界：本包只做静态改写与复核，不加载、不执行图；描述文件不描述 TensorFlow 算子 ABI，也不表示这些算子已注册。
 
-本页随实现分步落地。当前已实现描述文件的完整读取、I/O 文件的渲染与落盘、caller 与 callee 两侧的改写（§3.10），以及 caller 一侧的复核（§3.11）；callee 一侧的复核与命令行接线随后续变更补齐，届时同步本页。
+本页随实现分步落地。当前已实现描述文件的完整读取、I/O 文件的渲染与落盘、caller 与 callee 两侧的改写（§3.10），以及两侧的复核（§3.11）；命令行接线随后续变更补齐，届时同步本页。
 
 ## 2. 目录与关键文件
 
@@ -182,9 +182,9 @@ callee 侧的规则：
 
 以下情况拒绝改写，抛 `CommunicationTransformError`：调用不是来自 host；调用要替换的节点仍留在 host 上，或包含不属于 callee 的节点；生成的节点名不合法，或与原图节点、保留节点重名；入口链节点与 callee 已有节点重名；控制边记录的位置与原图不符；公开输出在 caller 上、或调用的输出在 callee 上没有对应张量；图里有引用指向不存在的节点。
 
-### 3.11 复核 caller
+### 3.11 复核 caller 与 callee
 
-`TargetCallConnectedValidator().validate(model, validated, connected, op_spec=None, options=None)` 返回一份 `ValidationReport`。它先运行 planner 的 `TargetCommunicationPlanValidator`（计划的身份、边界重算与调用环），再独立解码改写后的模型，按同一份描述逐项重算比对。当前只复核 caller 一侧。
+`TargetCallConnectedValidator().validate(model, validated, connected, op_spec=None, options=None)` 返回一份 `ValidationReport`。它先运行 planner 的 `TargetCommunicationPlanValidator`（计划的身份、边界重算与调用环），再独立解码改写后的模型，按同一份描述逐项重算比对。
 
 | 诊断码 | 判定内容 |
 |---|---|
@@ -195,7 +195,8 @@ callee 侧的规则：
 | `communication_graph_reference` | 图里有引用指向不存在的节点。 |
 | `communication_call_node_mismatch` | 调用节点缺失；算子与描述不符；输入与计划的顺序不符；属性集合与描述不符，或某个属性的值、字段与按计划重算的结果不符。 |
 | `communication_caller_graph` | caller 残留调用涉及的节点；消费者没有改读调用节点的输出；控制边的目标缺失、仍指向原节点，或对调用节点的控制依赖不是恰好一条。 |
-| `communication_signature_mismatch` | caller 仍带 `SignatureDef`；I/O 文件缺失、改名、不是标准 JSON、不是规范形式，或内容与按描述重新渲染的结果不符，消息给出第一处不一致的 JSON 路径。 |
+| `communication_callee_graph` | callee 缺少调用涉及的节点或某个输出的生产者；残留 host 的计算节点；入口链节点缺失，或算子、设备、输入、属性集合与取值与描述不符；消费调用输入的节点缺失、输入位置不存在或没有改读扇出节点；仍带着来自外部的控制输入。 |
+| `communication_signature_mismatch` | caller 或 callee 仍带 `SignatureDef`；I/O 文件缺失、改名、不是标准 JSON、不是规范形式，或内容与按描述重新渲染的结果不符，消息给出第一处不一致的 JSON 路径。 |
 
 - 复核不改图、不加载图，只读取改写结果；每条诊断同时带 `code`、`subject` 与说明。
 
@@ -229,7 +230,7 @@ callee 侧的规则：
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `tests/target_fixtures.py` | 合成模型、planner 产出的计划与从描述里读出来的名字，改写与复核的测试共用；不是测试模块。 |
-| `tests/test_target_connected.py` | caller 复核：改写结果零错误；计划被校验器拒绝、调用 id 无法命名节点、换了别的描述、选项整数不同、计划携带 endpoint；目标集合不符与模型解码失败；调用节点的算子、输入、属性集合与取值；残留节点、消费者改接与悬空引用；控制边；`SignatureDef` 与 I/O 文件的名字、形式与逐值内容。 |
+| `tests/test_target_connected.py` | caller 复核：改写结果零错误；计划被校验器拒绝、调用 id 无法命名节点、换了别的描述、选项整数不同、计划携带 endpoint；目标集合不符与模型解码失败；调用节点的算子、输入、属性集合与取值；残留节点、消费者改接与悬空引用；控制边；`SignatureDef` 与 I/O 文件的名字、形式与逐值内容。callee 复核：换了别的描述；缺少调用节点与输出生产者、残留 host 节点、消费者没有改读扇出节点、入口链每个节点的算子/设备/输入/属性、外部控制输入；`SignatureDef` 与 I/O 文件。 |
 | `tests/test_target_transform.py` | caller 改写：调用节点的输入与属性、消费者改接、控制边合并、公开输入重建、I/O 文件内容、与区域粒度 caller 的对照、确定性与输入不变、显式描述优先、缺描述与缺选项时拒绝、无法物化的计划被拒绝。callee 改写：入口链的节点与属性、输入改接到扇出端口、I/O 文件内容、多端口张量的后缀标注、无数据输入时省略入口链，以及不属于该目标的节点、错位的控制边、不在 callee 上的输出与入口节点重名被拒绝。 |
 | `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝；根、入口链与 I/O 节的字段与槽位规则，整份描述从内存与文件加载，路径诊断，模型旁描述的发现与显式覆盖；I/O 文件按描述的模板渲染（列表槽位、`each`、重复槽位、字面量原样、规范字节）。 |
 

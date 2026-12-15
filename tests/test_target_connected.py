@@ -1,4 +1,4 @@
-"""Rechecking the rewritten caller of a target call against its description.
+"""Rechecking the rewritten caller and callee of a target call against the description.
 
 Every expected name and value comes from the all-synthetic description. The
 models under test are the rewrite's own output, tampered with one fact at a
@@ -19,7 +19,12 @@ from annc_partition.communication.target import (
     TargetCallConnectedValidator,
     TargetCallTransformer,
 )
-from annc_partition.communication.target.plan import ControlEdgeRef, TargetCommunicationPlan
+from annc_partition.communication.target.op_spec import CommunicationOpSpec
+from annc_partition.communication.target.plan import (
+    ControlEdgeRef,
+    TargetCommunicationPlan,
+    TensorConsumerRef,
+)
 from annc_partition.communication.target.transform import plan_call_node, plan_control_ref
 from annc_partition.reader import SavedModelReader
 
@@ -36,13 +41,23 @@ if HAS_TF:
     from tests.target_fixtures import (
         CALL_FIELDS,
         CALL_OP,
+        HEAD,
+        HEAD_OP,
         IN_TYPES,
+        MERGE,
+        MERGE_DEVICE,
+        MERGE_FIELDS,
+        MERGE_OP,
         MODE,
+        PACK,
+        PACK_DEVICE,
+        PACK_OP,
         ROUTE,
         SINGLE_TARGET,
         SINGLE_TARGET_SIGNATURE,
         SIZE,
         SPEC,
+        STRICT,
         cut,
         drop,
         edited,
@@ -86,6 +101,9 @@ class _ConnectedTestCase(unittest.TestCase):
 
     def edited_caller(self, edit):
         return edited(self.connected.model("cpu"), edit)
+
+    def edited_callee(self, edit):
+        return edited(self.connected.model("gpu"), edit)
 
     def source_node(self, name):
         return next(node for node in self.model.graph_def.node if node.name == name)
@@ -368,6 +386,176 @@ class TargetCallCallerValidatorTests(_ConnectedTestCase):
                     with_io(io_file),
                     "communication_signature_mismatch",
                     "caller cpu",
+                    message,
+                )
+
+
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
+class TargetCallCalleeValidatorTests(_ConnectedTestCase):
+    def test_another_description_is_reported_against_the_callee_too(self):
+        payload = SPEC.to_json_dict()
+        payload["io_file"]["filename"] = "other-io.json"
+        payload["entry"]["nodes"][-1]["name"] = "entry/other"
+        other = CommunicationOpSpec.from_payload(payload)
+
+        report = TargetCallConnectedValidator().validate(
+            self.model, self.cut, self.connected, op_spec=other, options=self.options
+        )
+
+        self.assertLessEqual(
+            {"communication_callee_graph", "communication_signature_mismatch"},
+            {error.code for error in report.errors},
+        )
+
+    def test_control_edges_on_the_callee(self):
+        in_edge = ControlEdgeRef("cpu/pre", "gpu/gemm", 2)
+        with_in_ctrl = self.with_plan(replace(
+            self.plan, calls=(replace(self.call, control_inputs=(in_edge,)),)
+        ))
+        self.assert_refused(
+            self.with_models(
+                connected=with_in_ctrl,
+                callee=self.edited_callee(
+                    lambda nodes, meta: nodes["gpu/gemm"].input.append("^cpu/pre")
+                ),
+            ),
+            "communication_callee_graph",
+            "gpu/gemm",
+            "callee still carries external control input ^cpu/pre",
+        )
+
+    def test_callee_graph_and_entry_chain_checks(self):
+        for label, edit, subject, message in (
+            ("missing call node", lambda n, m: drop(m, "gpu/out"), self.call_id,
+             "callee graph lacks 1 node(s) of the call"),
+            ("missing output producer", lambda n, m: drop(m, "gpu/out"), "gpu/out",
+             "callee graph lacks output producer for 'gpu/out:0'"),
+            ("host node leak",
+             lambda n, m: m.graph_def.node.add().CopyFrom(self.source_node("cpu/pre")),
+             "cpu/pre", "callee graph contains 1 host compute node(s)"),
+            ("unfed consumer", lambda n, m: n["gpu/gemm"].input.__setitem__(0, "w/read"),
+             "gpu/gemm", f"input #0 is not fed by {MERGE}:1"),
+            ("missing placeholder", lambda n, m: drop(m, HEAD), self.call_id,
+             f"callee entry node '{HEAD}' is missing"),
+            ("placeholder op", lambda n, m: setattr(n[HEAD], "op", "NoOp"), HEAD,
+             f"uses op 'NoOp', expected '{HEAD_OP}'"),
+            ("placeholder input", lambda n, m: n[HEAD].input.append("w/read"), HEAD,
+             "must read []"),
+            ("placeholder dtype", lambda n, m: setattr(n[HEAD].attr["dtype"], "type", 1),
+             HEAD, "attribute 'dtype' differs from the call"),
+            # A shape attribute the description does not declare is an extra attribute.
+            ("placeholder extra attr", lambda n, m: n[HEAD].attr["shape"].shape.unknown_rank,
+             HEAD, "carries attributes the description does not define: ['shape']"),
+            ("missing pack", lambda n, m: drop(m, PACK), self.call_id,
+             f"callee entry node '{PACK}' is missing"),
+            ("pack op", lambda n, m: setattr(n[PACK], "op", "Identity"), PACK,
+             f"uses op 'Identity', expected '{PACK_OP}'"),
+            ("pack device", lambda n, m: setattr(n[PACK], "device", "/device:GPU:0"),
+             PACK, f"device is '/device:GPU:0', expected '{PACK_DEVICE}'"),
+            ("pack input", lambda n, m: n[PACK].input.__setitem__(0, "w/read"),
+             PACK, f"must read ['{HEAD}']"),
+            ("pack attrs", lambda n, m: setattr(n[PACK].attr["N"], "i", 2),
+             PACK, "attribute 'N' differs from the call"),
+            ("missing merge", lambda n, m: drop(m, MERGE), self.call_id,
+             f"callee entry node '{MERGE}' is missing"),
+            ("merge op", lambda n, m: setattr(n[MERGE], "op", "Identity"), MERGE,
+             f"uses op 'Identity', expected '{MERGE_OP}'"),
+            ("merge device", lambda n, m: setattr(n[MERGE], "device", ""), MERGE,
+             f"device is '', expected '{MERGE_DEVICE}'"),
+            ("merge input", lambda n, m: n[MERGE].input.__setitem__(0, HEAD),
+             MERGE, f"must read ['{PACK}']"),
+            ("merge extra attr", lambda n, m: setattr(n[MERGE].attr["unused"], "i", 1),
+             MERGE, "attributes the description does not define: ['unused']"),
+            ("merge missing attr", lambda n, m: n[MERGE].attr.__delitem__(MERGE_FIELDS.name),
+             MERGE, f"lacks the attribute(s) ['{MERGE_FIELDS.name}']"),
+            ("merge fields",
+             lambda n, m: n[MERGE].attr[MERGE_FIELDS.name].list.s.__setitem__(0, b"other:0"),
+             MERGE, f"attribute '{MERGE_FIELDS.name}' differs from the call"),
+            ("merge T", lambda n, m: n[MERGE].attr["T"].list.type.__setitem__(0, 9),
+             MERGE, "attribute 'T' differs from the call"),
+            ("merge literal", lambda n, m: setattr(n[MERGE].attr[STRICT], "b", False),
+             MERGE, f"attribute '{STRICT}' differs from the call"),
+            ("merge _output_shapes", lambda n, m: (
+                setattr(n[MERGE].attr["_output_shapes"].list.shape[0], "unknown_rank", False),
+                n[MERGE].attr["_output_shapes"].list.shape[0].dim.add().__setattr__("size", 9),
+            ), MERGE, "attribute '_output_shapes' differs from the call"),
+        ):
+            with self.subTest(case=label):
+                self.assert_refused(
+                    self.with_models(callee=self.edited_callee(edit)),
+                    "communication_callee_graph",
+                    subject,
+                    message,
+                )
+
+        for label, consumer, message in (
+            ("lost consumer", TensorConsumerRef("gpu/nowhere", 0),
+             "consumer of call input 'cpu/pre' is missing from the callee"),
+            ("missing slot", TensorConsumerRef("gpu/gemm", 9),
+             "input #9 of a consumer of call input 'cpu/pre' does not exist"),
+        ):
+            with self.subTest(case=label):
+                # The consumer belongs to the call's node set, or the plan
+                # model refuses the plan before this stage sees it.
+                call = replace(
+                    self.call,
+                    nodes=(
+                        self.call.nodes if consumer.node in self.call.nodes
+                        else tuple(sorted(self.call.nodes + (consumer.node,)))
+                    ),
+                    inputs=(self.call.inputs[0], replace(self.call.inputs[1], consumers=(consumer,))),
+                )
+                self.assert_refused(
+                    self.with_plan(replace(self.plan, calls=(call,))),
+                    "communication_callee_graph",
+                    consumer.node,
+                    message,
+                )
+
+    def test_zero_signature_and_io_file_checks_on_the_callee(self):
+        name = SPEC.io_file.filename
+        subject = f"callee gpu {self.call_id}"
+
+        def add_sig(nodes, meta):
+            meta.signature_def["serving_default"].method_name = "tensorflow/serving/predict"
+
+        self.assert_refused(
+            self.with_models(callee=self.edited_callee(add_sig)),
+            "communication_signature_mismatch",
+            "callee gpu",
+            "callee must not carry SignatureDef entries: ['serving_default']",
+        )
+
+        def document(**changes):
+            # What the description prescribes for the callee.
+            expected = {
+                "format": 1,
+                "model_tags": ["serve"],
+                "feed": [f"{HEAD}:0"],
+                "fetch": ["gpu/out:0", "gpu/pub:0"],
+            }
+            return {**expected, **changes}
+
+        def canonical(value):
+            return stable_json_bytes(value)
+
+        def with_io(io_file):
+            return self.with_models(callee=replace(self.connected.model("gpu"), io_file=io_file))
+
+        differs = "differs from the description at "
+        for label, io_file, message in (
+            ("file missing", None, f"the I/O file {name!r} is missing"),
+            ("feed is not the entry head",
+             (name, canonical(document(feed=["w/read:0"]))), differs + "$.feed[0]: 'w/read:0'"),
+            ("fetch entry missing",
+             (name, canonical(document(fetch=["gpu/out:0"]))), differs + "$.fetch[1], which is missing"),
+            ("literal changed", (name, canonical(document(format=2))), differs + "$.format: 2"),
+        ):
+            with self.subTest(case=label):
+                self.assert_refused(
+                    with_io(io_file),
+                    "communication_signature_mismatch",
+                    subject,
                     message,
                 )
 

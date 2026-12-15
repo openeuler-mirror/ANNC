@@ -1,12 +1,13 @@
-"""Independent checks for the rewritten caller of a target call.
+"""Independent checks for the rewritten caller and callee of a target call.
 
 Plan-level identity, boundary recomputation and cycle checks stay owned by
 ``TargetCommunicationPlanValidator``; this module runs that validator first
-and then independently decodes the materialized SavedModels to verify every
-generated node, rewritten edge, attribute and zero-SignatureDef contract of
-the caller against the operator description left next to the model. The I/O
-file is read back and compared, value by value, with what the description
-prescribes for the tensors the caller must expose.
+and then independently decodes the materialized SavedModels and their I/O
+files to verify every generated node, rewritten edge, attribute and
+zero-SignatureDef contract against the operator description left next to the
+model: the call node on the caller, the entry chain on the callee. The I/O
+files are read back and compared, value by value, with what the description
+prescribes for the tensors each side must expose.
 """
 
 from __future__ import annotations
@@ -147,10 +148,24 @@ class TargetCallConnectedValidator:
             _check_caller_interface(
                 model, by_target[plan.host], metas[plan.host], plan, entries, op_spec
             )
+        calls_by_callee: dict[str, list[TargetCall]] = {}
         for call in plan.calls:
+            calls_by_callee.setdefault(call.callee, []).append(call)
             if call.caller in metas:
                 _check_caller_graph(
                     plan, call, metas[call.caller], entries, op_spec, options
+                )
+            if call.callee in metas:
+                _check_callee_graph(validated, call, metas[call.callee], entries, op_spec)
+        for callee, callee_calls in sorted(calls_by_callee.items()):
+            if callee in metas:
+                _check_callee_interface(
+                    model,
+                    by_target[callee],
+                    metas[callee],
+                    tuple(callee_calls),
+                    entries,
+                    op_spec,
                 )
 
 
@@ -408,3 +423,178 @@ def _check_call_attrs(
             continue
         if actual != expected:
             fault(f"{spec.name} attribute differs from the call")
+
+
+def _check_callee_entry(
+    call: TargetCall,
+    nodes: Any,
+    op_spec: CommunicationOpSpec,
+    entries: list[Any],
+) -> None:
+    """Verify every node of the described entry chain for one call."""
+
+    def fault(subject: str, message: str) -> None:
+        _error(entries, "communication_callee_graph", subject, message)
+
+    for spec in op_spec.entry.nodes:
+        node = nodes.get(spec.name)
+        if node is None:
+            fault(call.id, f"callee entry node {spec.name!r} is missing")
+            continue
+        if node.op != spec.op:
+            fault(
+                spec.name,
+                f"callee entry node {spec.name!r} uses op {node.op!r}, "
+                f"expected {spec.op!r}",
+            )
+        if node.device != (spec.device or ""):
+            fault(
+                spec.name,
+                f"callee entry node {spec.name!r} device is {node.device!r}, "
+                f"expected {spec.device or ''!r}",
+            )
+        if [canonical_tensor(ref) for ref in node.input] != [
+            canonical_tensor(ref) for ref in spec.inputs
+        ]:
+            fault(
+                spec.name,
+                f"callee entry node {spec.name!r} must read {list(spec.inputs)}",
+            )
+        declared = tuple(attribute.name for attribute in spec.attributes)
+        extra = sorted(set(node.attr) - set(declared))
+        if extra:
+            fault(
+                spec.name,
+                f"callee entry node {spec.name!r} carries attributes the description "
+                f"does not define: {extra}",
+            )
+        missing = [key for key in declared if key not in node.attr]
+        if missing:
+            fault(spec.name, f"callee entry node {spec.name!r} lacks the attribute(s) {missing}")
+            continue
+        for attribute in spec.attributes:
+            try:
+                actual = read_attr(
+                    node.attr[attribute.name], attribute.proto, label=attribute.name
+                )
+                expected = attribute_value(call, attribute, None)
+            except CommunicationContractError as exc:
+                fault(spec.name, str(exc))
+                continue
+            if actual != expected:
+                fault(
+                    spec.name,
+                    f"callee entry node {spec.name!r} attribute {attribute.name!r} "
+                    "differs from the call",
+                )
+
+
+def _check_callee_graph(
+    validated: ValidatedPlan,
+    call: TargetCall,
+    meta: Any,
+    entries: list[Any],
+    op_spec: CommunicationOpSpec,
+) -> None:
+    nodes = {node.name: node for node in meta.graph_def.node}
+    missing = sorted(name for name in call.nodes if name not in nodes)
+    if missing:
+        _error(
+            entries,
+            "communication_callee_graph",
+            call.id,
+            f"callee graph lacks {len(missing)} node(s) of the call, "
+            f"e.g. {missing[:3]}",
+        )
+    entry_nodes = (
+        {spec.name for spec in op_spec.entry.nodes} if call.inputs else set()
+    )
+    leaked = sorted(
+        (set(validated.candidate.side_nodes(call.caller)) - entry_nodes) & set(nodes)
+    )
+    if leaked:
+        _error(
+            entries,
+            "communication_callee_graph",
+            leaked[0],
+            f"callee graph contains {len(leaked)} host compute node(s)",
+        )
+    if call.inputs:
+        _check_callee_entry(call, nodes, op_spec, entries)
+        fanout = op_spec.entry.fanout.name
+        for index, item in enumerate(call.inputs):
+            expected_tensor = f"{fanout}:{index}"
+            for consumer in item.consumers:
+                target = nodes.get(consumer.node)
+                if target is None:
+                    _error(
+                        entries,
+                        "communication_callee_graph",
+                        consumer.node,
+                        f"consumer of call input {item.name!r} is missing from "
+                        "the callee",
+                    )
+                    continue
+                if consumer.index >= len(target.input):
+                    _error(
+                        entries,
+                        "communication_callee_graph",
+                        consumer.node,
+                        f"input #{consumer.index} of a consumer of call input "
+                        f"{item.name!r} does not exist",
+                    )
+                    continue
+                ref = canonical_tensor(target.input[consumer.index])
+                if ref != expected_tensor:
+                    _error(
+                        entries,
+                        "communication_callee_graph",
+                        consumer.node,
+                        f"input #{consumer.index} is not fed by {expected_tensor}",
+                    )
+    for edge in call.control_inputs:
+        target = nodes.get(edge.target)
+        if target is not None and f"^{edge.source}" in target.input:
+            _error(
+                entries,
+                "communication_callee_graph",
+                edge.target,
+                f"callee still carries external control input ^{edge.source}",
+            )
+    for output in call.outputs:
+        producer = parse_tensor(canonical_tensor(output.tensor))[0]
+        if producer not in nodes:
+            _error(
+                entries,
+                "communication_callee_graph",
+                output.name,
+                f"callee graph lacks output producer for {output.tensor!r}",
+            )
+
+
+def _check_callee_interface(
+    model: SavedModelFile,
+    connected_model: ConnectedModel,
+    meta: Any,
+    calls: tuple[TargetCall, ...],
+    entries: list[Any],
+    op_spec: CommunicationOpSpec,
+) -> None:
+    """Zero SignatureDef on the callee; the I/O file names the call's tensors."""
+    callee = calls[0].callee
+    subject = f"callee {callee}"
+    if meta.signature_def:
+        _error(
+            entries,
+            "communication_signature_mismatch",
+            subject,
+            f"callee must not carry SignatureDef entries: {sorted(meta.signature_def)}",
+        )
+    call = calls[0]
+    head = op_spec.entry.head.name
+    expected_inputs = [f"{head}:0"] if call.inputs else []
+    expected_outputs = [canonical_tensor(item.tensor) for item in call.outputs]
+    _check_io_file(
+        connected_model, op_spec, model.tags, expected_inputs, expected_outputs,
+        f"callee {callee} {call.id}", entries,
+    )
