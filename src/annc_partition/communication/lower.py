@@ -11,13 +11,13 @@ from annc_partition.common.errors import (
     CommunicationContractError,
     stable_json_bytes,
 )
+from annc_partition.communication.contracts import plan_contracts, resolve_interface
 from annc_partition.communication.plan import (
     SUPPORTED_DTYPES,
     CallInput,
     CallOutput,
     CalleeIdentity,
     CommunicationPlan,
-    InterfaceTensor,
     InvocationRegion,
     ModelInterfaceSpec,
     RegionTensor,
@@ -37,23 +37,6 @@ from annc_partition.reader.reader import SavedModelFile
 from annc_partition.reader.tensors import PLACEHOLDER_OPS
 
 logger = logging.getLogger(__name__)
-
-
-def plan_contracts(validated: ValidatedPlan, custom_ops: Any) -> Any:
-    """The contracts a plan was typed with, unless others are given.
-
-    Other contracts than the plan's own would let the stages disagree, so
-    they are refused.
-    """
-    planned = getattr(validated, "custom_ops", None)
-    if custom_ops is None:
-        return planned
-    if planned is not None and planned.sha256 != custom_ops.sha256:
-        raise CommunicationContractError(
-            "custom_ops differs from the contracts the plan was typed with; "
-            "pass the same catalog or omit the argument"
-        )
-    return custom_ops
 
 
 class CommunicationPlanner:
@@ -154,73 +137,6 @@ class CommunicationPlanner:
             ),
         )
         return regions, calls, callees
-
-
-def resolve_interface(
-    model: SavedModelFile,
-    view: GraphView,
-    defs: Mapping[str, Any],
-) -> ModelInterfaceSpec:
-    """Select serving_default, or the sole SignatureDef when it has another name."""
-    meta = model.meta_graph
-    available = sorted(meta.signature_def)
-    if "serving_default" in available:
-        signature_name = "serving_default"
-    elif len(available) == 1:
-        signature_name = available[0]
-    else:
-        raise CommunicationContractError(
-            "communication requires serving_default or exactly one SignatureDef; "
-            f"available={available}"
-        )
-    signature = meta.signature_def[signature_name]
-    inputs = tuple(
-        _signature_tensor(name, info, view, defs)
-        for name, info in sorted(signature.inputs.items())
-    )
-    outputs = tuple(
-        _signature_tensor(name, info, view, defs)
-        for name, info in sorted(signature.outputs.items())
-    )
-    if not inputs or not outputs:
-        raise CommunicationContractError(
-            "the model interface must expose at least one input and one output"
-        )
-    return ModelInterfaceSpec(
-        signature_name=signature_name,
-        inputs=inputs,
-        outputs=outputs,
-        source="signature",
-    )
-
-
-def _signature_tensor(name: str, info: Any, view: GraphView, defs: Mapping[str, Any]) -> InterfaceTensor:
-    tensor = canonical_tensor(info.name)
-    try:
-        dtype, shape, evidence = tensor_signature(view, defs, tensor)
-    except CommunicationContractError:
-        from tensorflow.python.framework import dtypes
-
-        if not info.dtype:
-            raise
-        dtype = dtypes.as_dtype(info.dtype).name
-        shape = _shape_from_tensor_info(info)
-        evidence = "observed"
-    return InterfaceTensor(
-        name=name,
-        tensor=tensor,
-        dtype=dtype,
-        shape=shape,
-        evidence=evidence,
-    )
-
-
-def _shape_from_tensor_info(info: Any) -> tuple[int | None, ...] | None:
-    if not info.HasField("tensor_shape") or info.tensor_shape.unknown_rank:
-        return None
-    return tuple(
-        dim.size if dim.size >= 0 else None for dim in info.tensor_shape.dim
-    )
 
 
 def _check_interface_placeholders(view: GraphView, interface: ModelInterfaceSpec) -> None:
