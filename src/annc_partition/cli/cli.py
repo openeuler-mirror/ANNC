@@ -61,6 +61,10 @@ class Cli(argparse.ArgumentParser):
         self.add_argument("--fetch", action="append", metavar="[NAME=]NODE[:PORT]",
                           help="public output for a signature-less model; repeat for multiple outputs")
         self.add_argument(
+            "--skip-finerank-filter", action="store_true",
+            help="plan on all live public branches; keep inference pruning enabled",
+        )
+        self.add_argument(
             "--hardware", metavar="PATH",
             help="framework rich v1 Hardware JSON (cpu/xpu/communication) "
             "for machine and device placement",
@@ -156,6 +160,9 @@ class Cli(argparse.ArgumentParser):
     def get_fetches(self) -> tuple[str, ...]:
         return tuple(self._options["fetches"])
 
+    def get_skip_finerank_filter(self) -> bool:
+        return self._options["skip_finerank_filter"]
+
     def get_op_affinity(self) -> str | None:
         """Optional operator-affinity policy path."""
         return self._options["op_affinity"]
@@ -205,6 +212,7 @@ class Cli(argparse.ArgumentParser):
         self._options = {
             "sketch_options": sketch_options,
             "fetches": args.fetch or [],
+            "skip_finerank_filter": args.skip_finerank_filter,
             "model": args.model,
             "config": args.config,
             "heuristic": args.heuristic,

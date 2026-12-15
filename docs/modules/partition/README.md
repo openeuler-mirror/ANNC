@@ -71,6 +71,8 @@ related:
 
 规划副本优先复用包含固定出口的 `serving_default`，其次复用唯一匹配的签名。无法确定唯一签名时，Scope 和 Sketch 使用从规划副本推导的临时接口。该接口不会替换活跃图的公开接口，也不会写入导出 SPEC。
 
+默认按精排副本解析手写 SPEC。节点和 scope 必须在副本中存在，分支外的引用会报错。回放映射后的完整图 SPEC 时，使用 `-c partition-spec.json --skip-finerank-filter` 在整个活跃图上解析。该开关保留全局剪枝。
+
 ### 3.3 推理活性剪枝
 
 `prune_dead_nodes(model, spec=None, resolved_interface=...)` 的处理顺序；省略 spec 时使用签名与默认初始化 collections：

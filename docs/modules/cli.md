@@ -49,6 +49,7 @@ related:
 | `-g`、`--heuristic ID` | 二选一 | `scope`、`sketch` 或 `sketch-v2`。 |
 | `--hardware PATH` | 否 | rich Hardware v1 JSON，仅与 `-g scope` 搭配；描述设备、物理机器、入口设备与有向链路。 |
 | `--fetch [NAME=]NODE[:PORT]` | 否 | 运行切分时为零签名模型声明输出，可重复使用。省略端口时取 0。可配合自动切分或未声明接口的手动 SPEC。 |
+| `--skip-finerank-filter` | 否 | 跳过[精排分支提取](partition/README.md#32-graphpartitioner)，保留全局剪枝。默认按精排副本解析手写 SPEC，回放映射后的完整图 SPEC 时加此选项。 |
 | `--op-affinity PATH` | 否 | 覆盖包内算子亲和策略的 JSON，仅与 `-g scope` 搭配。 |
 | `--custom-ops PATH` | 否 | TensorFlow 未注册算子的 customop 契约：`PATH` 为单个契约文件或契约目录；缺省读取被切分模型同目录的 `customop/`（未给 `--merge` 时即 `SAVED_MODEL` 同目录），两种来源都可缺省。 |
 | `--granularity {region,target}` | 否 | 默认 `region` 导出连接模型，`target` 导出[通信计划](communication/target-plan.md)和审计文件。 |
@@ -68,7 +69,7 @@ related:
 
 1. `Cli().parse()` 解析参数，随后 `log.configure(cli.verbosity)`。
 2. `SavedModelReader().read()` 静态读取模型；`CustomOpCatalog.discover()` 加载自定义算子契约，契约不合法时以 `PartitionSpecError` 退出。
-3. `GraphPartitioner().plan(..., prune_dead=True)` 解析配置或启发式，并在分区前剪枝。
+3. `GraphPartitioner().plan(..., prune_dead=True)` 先按公开接口剪枝，再按需提取规划分支，将解析后的设备归属映射回活跃图。
 4. `PartitionValidator().validate()` 独立重算；存在 error 时在通信前终止。
 5. `region` 调用 `insert()` 生成和复核连接模型。`target` 调用 `plan()` 生成和复核计划。
 6. 分别通过 `write_partitioned_model()` 或 `write_communication_plan()` 原子发布，成功后调用 `emit_result()`。
@@ -91,7 +92,7 @@ python -m annc_partition saved_model.pb -g sketch -o out
 | `--ignore-device` | 忽略图中的 GPU 标注，按成本估算选择种子。该开关不带值，需要支持此选项的 Sketch wheel。 |
 | `--threshold NS` | 成本模式下选择 `cpu_ns - gpu_ns > NS` 的节点。单位为纳秒，接受整数，Sketch 默认值为 `20000`。单独设置阈值不会切换种子来源。 |
 
-支持设备标注的 Sketch 默认按 GPU 标注选择种子。三项参数仅用于 `-g sketch` 和 `-g sketch-v2`，显式传入的值分别写入 v6 的 `origin.ops`、`origin.ignore_device` 和 `origin.threshold_ns`。
+支持设备标注的 Sketch 默认按 GPU 标注选择种子。三项参数仅用于 `-g sketch` 和 `-g sketch-v2`，显式传入的值分别写入 v6 的 `origin.ops`、`origin.ignore_device` 和 `origin.threshold_ns`。回放映射后的完整图时使用 `-c partition-spec.json --skip-finerank-filter`。
 
 省略 CPU 核数或频率时，Sketch 会探测运行切分命令的机器。对应值无法取得时，分别回退到 8 核或 2,500 MHz。Sketch 1.0.0 默认使用 32 GB/s 的 CPU 内存带宽和 V100 GPU 预设。实际使用的设备参数记录在 SPEC 的 `origin.device`。Sketch 返回的候选需要提供 `origin.kind`、`origin.variant` 和 `origin.device`。缺少字段时，CLI 报出字段名并返回退出码 `2`。
 
