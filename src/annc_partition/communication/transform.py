@@ -41,9 +41,13 @@ class ConnectedModel:
     collections_removed: tuple[str, ...]
     boundary_inputs: tuple[str, ...]
     call_ids: tuple[str, ...]
+    #: The JSON file written next to this model, for the runtime that serves
+    #: it: its file name and its content, both described by the operator
+    #: description.
+    io_file: tuple[str, bytes] | None = None
 
     def to_json_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "target": self.target,
             "saved_model_sha256": self.sha256,
             "signature_names": list(self.signature_names),
@@ -52,6 +56,11 @@ class ConnectedModel:
             "boundary_inputs": list(self.boundary_inputs),
             "call_ids": list(self.call_ids),
         }
+        if self.io_file is not None:
+            name, content = self.io_file
+            payload["io_file_name"] = name
+            payload["io_file_sha256"] = hashlib.sha256(content).hexdigest()
+        return payload
 
 
 @dataclass(frozen=True)

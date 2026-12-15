@@ -356,3 +356,42 @@ class OutputTests(unittest.TestCase):
         with self.assertRaisesRegex(OutputError, "non-empty"):
             write_partitioned_model(model, plan, output, connected=connected)
         self.assertEqual((output / "keep").read_text(), "keep")
+
+    def _connected(self, name):
+        model = SavedModelReader().read(
+            write_inference_model(self.directory, ACYCLIC_PIPELINE, name=name)
+        )
+        plan = GraphPartitioner().design(model, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware()))
+        return model, plan, CommunicationInserter().insert(model, plan)
+
+    def test_a_described_io_file_is_written_next_to_its_model(self):
+        model, plan, connected = self._connected(name="io.pb")
+        content = b'{"feed": ["input:0"], "fetch": ["unit/call:0"]}\n'
+        marked = tuple(
+            replace(item, io_file=("io.json", content)) if item.target == "gpu" else item
+            for item in connected.models
+        )
+        output = self.directory / "out"
+        write_partitioned_model(model, plan, output, connected=replace(connected, models=marked))
+
+        self.assertEqual((output / "gpu" / "io.json").read_bytes(), content)
+        self.assertFalse((output / "cpu" / "io.json").exists())
+        models = json.loads((output / "output-manifest.json").read_text())["communication"]["models"]
+        self.assertEqual(
+            (models["gpu"]["io_file_name"], models["gpu"]["io_file_sha256"]),
+            ("io.json", hashlib.sha256(content).hexdigest()),
+        )
+        self.assertNotIn("io_file_name", models["cpu"])
+
+    def test_an_io_file_name_that_leaves_its_side_is_refused(self):
+        model, plan, connected = self._connected(name="escape.pb")
+        caller, callee = connected.models
+        for index, name in enumerate(("../escape.json", "sub/io.json", "", ".")):
+            with self.subTest(name=name):
+                escaping = replace(callee, io_file=(name, b"{}"))
+                output = self.directory / f"escape-out-{index}"
+                with self.assertRaisesRegex(OutputError, "safe file name"):
+                    write_partitioned_model(
+                        model, plan, output, connected=replace(connected, models=(caller, escaping))
+                    )
+                self.assertFalse(output.exists())

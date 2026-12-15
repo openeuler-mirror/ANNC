@@ -461,6 +461,15 @@ def _write_sides(
                 stable_json_bytes(artifact)
             )
         (side_dir / "saved_model.pb").write_bytes(data)
+        if connected is not None and item.io_file is not None:
+            # The name comes from outside this module; write it only as one
+            # plain component of the side directory.
+            io_name, io_bytes = item.io_file
+            if Path(io_name).name != io_name or io_name in {"", ".", ".."}:
+                raise OutputError(
+                    f"{side}: {io_name!r} is not a safe file name for the I/O file"
+                )
+            (side_dir / io_name).write_bytes(io_bytes)
         resources = _copy_resources(Path(model.path).parent, side_dir)
         if summary.signatures_removed:
             logger.warning(
