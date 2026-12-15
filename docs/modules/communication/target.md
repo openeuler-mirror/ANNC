@@ -8,6 +8,7 @@ updated: 2026-12-15
 tags: [module, communication, target, operator-description]
 related:
   - README.md
+  - call-op-spec.md
   - ../validate.md
   - ../output.md
 ---
@@ -24,13 +25,13 @@ related:
 - 输出：改写后的 caller/callee 模型、每个模型旁的 I/O 文件与复核报告。
 - 边界：本包只做静态改写与复核，不加载、不执行图；描述文件不描述 TensorFlow 算子 ABI，也不表示这些算子已注册。
 
-本页随实现分步落地。当前已实现描述文件的完整读取：词表、描述模型、属性取值、调用节点、入口链与 I/O 节的严格加载，以及模型旁描述的发现（§3）；I/O 文件渲染、图重写与复核随后续变更补齐，届时同步本页。
+本页随实现分步落地。当前已实现描述文件的完整读取与 I/O 文件的渲染（§3）；把 I/O 文件写到模型旁、图重写与复核随后续变更补齐，届时同步本页。
 
 ## 2. 目录与关键文件
 
 | 文件 | 角色 |
 |---|---|
-| `target/op_spec.py` | 通信算子描述的唯一读者。当前提供描述文件的词表、描述模型、属性取值与严格加载。 |
+| `target/op_spec.py` | 通信算子描述的唯一读者。当前提供描述文件的词表、描述模型、属性取值、严格加载与 I/O 文件渲染。 |
 
 ## 3. 公共接口
 
@@ -141,6 +142,21 @@ related:
 - 发现顺序：已加载的 `CommunicationOpSpec` 或显式路径优先；否则读模型旁的约定文件，不存在时返回 `None`。
 - `require` 用于必须知道算子名字的入口：描述缺失时拒绝工作，不退回任何内置名字。
 
+### 3.9 I/O 文件渲染
+
+`io_file_document(spec, tags=..., inputs=..., outputs=...)` 按 `IoFileSpec.document` 模板渲染出一份模型旁 I/O 文件的内容；`io_file_bytes` 是同一份内容的规范 JSON 字节（键排序、两个空格缩进、末尾换行）。
+
+| 模板里 | 渲染为 |
+|---|---|
+| `{"$": "tags"}` | `tags` |
+| `{"$": "inputs"}`、`{"$": "outputs"}` | 张量名列表，顺序保持 |
+| `{"$": "inputs", "each": <模板>}`（`outputs` 同） | 对每个张量各渲染一次 `<模板>`，组成的列表 |
+| `{"$": "tensor"}` | `each` 模板里的当前张量 |
+| 其它 | 原样 |
+
+- 三组事实由调用方给出：caller 侧是模型的公开输入与公开输出（由 callee 计算的已换成调用节点的输出端口），callee 侧是入口链头的 `:0` 与该调用的全部输出。
+- 文件名与文件格式都由上游在描述里定义，见 [call-op-spec.md](call-op-spec.md) §3.6。
+
 ## 4. 不变量与跨模块约束
 
 - 描述文件是算子名、属性名、节点名与设备信息的唯一来源；本包的 Python 代码不拼写其中任何一项。
@@ -149,6 +165,7 @@ related:
 - `option` 来源的属性没有默认值，缺失即为契约错误。
 - 加载是严格的：每个对象恰好包含声明的键，缺键与多键都拒绝；`option` 只能用于调用节点。
 - 描述缺失时，需要它的入口拒绝工作并给出期望路径，不猜测任何算子名字。
+- I/O 文件的名字与内容只来自描述；本包不内置任何文件名或文件格式。
 - 节点名规则与 dtype 名称都取自 TensorFlow，本包不另存一份。
 - 测试与示例只使用合成的算子、属性与节点名。
 
@@ -157,13 +174,14 @@ related:
 - 新增一种 `proto`：同步 `PROTOS`、`_PROTO_FIELDS`、`set_attr` 与 `read_attr`，并在 `tests/test_op_spec.py` 的往返用例里加上它。
 - 新增一种取值来源：同步 `SOURCES`、`SOURCE_PROTOS`、`boundary_value` 与本页 §3.4。
 - 新增一条读取规则：在 `tests/test_op_spec.py` 里补上它的拒绝用例，并更新本页对应的表。
+- 新增一种 I/O 文件槽位：同步 `MODEL_SLOTS`、`_slot`、`_render`、测试与 [call-op-spec.md](call-op-spec.md) §3.6。
 - 节点名规则随 TensorFlow 版本变化时，更新 `NODE_NAME_PATTERN` 与它的正反例。
 
 ## 6. 测试与验证
 
 | 测试文件 | 覆盖内容 |
 |---|---|
-| `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝；根、入口链与 I/O 节的字段与槽位规则，整份描述从内存与文件加载，路径诊断，模型旁描述的发现与显式覆盖。 |
+| `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝；根、入口链与 I/O 节的字段与槽位规则，整份描述从内存与文件加载，路径诊断，模型旁描述的发现与显式覆盖；I/O 文件按描述的模板渲染（列表槽位、`each`、重复槽位、字面量原样、规范字节）。 |
 
 ```bash
 python -m unittest tests.test_op_spec -v
@@ -173,6 +191,7 @@ python -m unittest tests.test_op_spec -v
 
 ## 7. 关联项
 
+- 给上游的描述文件规范：[call-op-spec.md](call-op-spec.md)。
 - 所在模块与区域粒度的默认通信：[communication 模块](README.md)。
 - 落盘：[output 模块](../output.md)。
 - 切分结果的独立校验：[validate 模块](../validate.md)。

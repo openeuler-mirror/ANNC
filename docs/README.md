@@ -70,6 +70,7 @@ related:
 | [cc](modules/communication/cc.md) | `communication/cc/` |
 | [protocol](modules/communication/protocol.md) | `communication/proto/` |
 | [target](modules/communication/target.md) | `communication/target/` |
+| [call-op-spec](modules/communication/call-op-spec.md) | `communication/target/op_spec.py` |
 | [output](modules/output.md) | `output/` |
 
 ### 2.4 代码旁入口

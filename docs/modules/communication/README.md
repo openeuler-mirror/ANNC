@@ -13,6 +13,7 @@ related:
   - protocol.md
   - target-plan.md
   - target.md
+  - call-op-spec.md
   - ../validate.md
 ---
 

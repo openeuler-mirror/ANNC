@@ -1,4 +1,4 @@
-"""Operator description: loading rules, model, value resolution and the AttrValue codec.
+"""Operator description: strict loading, value resolution, the I/O file and the AttrValue codec.
 
 Every name and value here is synthetic. What the description is expected to
 hold is read back from its JSON fixture, and rejection cases mutate that
@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 from tensorflow.core.framework import node_def_pb2
 
-from annc_partition.common.errors import CommunicationContractError
+from annc_partition.common.errors import CommunicationContractError, stable_json_bytes
 from annc_partition.communication.target.op_spec import (
     BOOL,
     CALL_OP_SPEC_DIRNAME,
@@ -46,6 +46,8 @@ from annc_partition.communication.target.op_spec import (
     call_node_name,
     decode_standard_json,
     derived_value,
+    io_file_bytes,
+    io_file_document,
     is_node_name,
     option_values_from,
     read_attr,
@@ -1140,6 +1142,86 @@ class OpSpecValueTests(unittest.TestCase):
         ):
             option_values_from(self.spec, calls, {})
         self.assertEqual(option_values_from(self._without_option(), calls, {}), {"gpu": {}})
+
+
+class IoFileRenderingTests(unittest.TestCase):
+    """The I/O file of a model is its description's template with the slots filled."""
+
+    FACTS = {"tags": ("serve",), "inputs": ("a:0", "b:1"), "outputs": ("c:0",)}
+
+    def test_the_template_decides_the_bytes(self):
+        io_file = load_call_op_spec(SYNTHETIC_TARGET).io_file
+        document = io_file_document(io_file, **self.FACTS)
+        self.assertEqual(
+            document,
+            {"format": 1, "model_tags": ["serve"], "feed": ["a:0", "b:1"], "fetch": ["c:0"]},
+        )
+        self.assertEqual(io_file_bytes(io_file, **self.FACTS), stable_json_bytes(document))
+        # An empty list is an empty list, and the order of the tensors is kept.
+        self.assertEqual(
+            io_file_document(io_file, tags=(), inputs=("b:1", "a:0"), outputs=()),
+            {"format": 1, "model_tags": [], "feed": ["b:1", "a:0"], "fetch": []},
+        )
+
+    def test_each_wraps_every_tensor_and_may_repeat_a_slot(self):
+        def wrapped(section):
+            section["document"]["feed"] = {
+                "$": "inputs",
+                "each": [{"n": {"$": "tensor"}}, {"$": "tensor"}],
+            }
+
+        io_file = CommunicationOpSpec.from_payload(_io(wrapped)).io_file
+        self.assertEqual(
+            io_file_document(io_file, tags=(), inputs=("a:0", "b:1"), outputs=()),
+            {
+                "format": 1,
+                "model_tags": [],
+                "feed": [[{"n": "a:0"}, "a:0"], [{"n": "b:1"}, "b:1"]],
+                "fetch": [],
+            },
+        )
+
+        def again(section):
+            section["document"]["again"] = {"$": "tags"}
+
+        io_file = CommunicationOpSpec.from_payload(_io(again)).io_file
+        repeated = io_file_document(io_file, tags=("serve",), inputs=(), outputs=())
+        self.assertEqual((repeated["model_tags"], repeated["again"]), (["serve"], ["serve"]))
+
+    def test_another_layout_comes_out_of_its_own_template(self):
+        # A layout that wraps every tensor in an object and nests the two lists
+        # renders exactly as its template says.
+        document = {
+            "tags": {"$": "tags"},
+            "streams": [
+                {
+                    "in": {"$": "inputs", "each": {"name": {"$": "tensor"}}},
+                    "out": {"$": "outputs", "each": {"$": "tensor"}},
+                }
+            ],
+        }
+        io_file = CommunicationOpSpec.from_payload(
+            _io(lambda s: s.__setitem__("document", document))
+        ).io_file
+        self.assertEqual(
+            io_file_document(
+                io_file, tags=("serve",), inputs=("input:0",), outputs=("cpu/only:0", "call:1")
+            ),
+            {
+                "tags": ["serve"],
+                "streams": [
+                    {"in": [{"name": "input:0"}], "out": ["cpu/only:0", "call:1"]}
+                ],
+            },
+        )
+
+    def test_literals_pass_through_untouched(self):
+        literal = {"none": None, "yes": True, "count": 3, "ratio": 1.5, "text": "x", "list": [1, "a"]}
+        io_file = CommunicationOpSpec.from_payload(
+            _io(lambda s: s["document"].__setitem__("literal", literal))
+        ).io_file
+        rendered = io_file_document(io_file, tags=(), inputs=(), outputs=())["literal"]
+        self.assertEqual(rendered, literal)
 
 
 if __name__ == "__main__":

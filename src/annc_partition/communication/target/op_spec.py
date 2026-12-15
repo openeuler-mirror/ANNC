@@ -31,7 +31,7 @@ exactly its declared fields, a JSON object may not repeat a key, numbers are
 standard JSON, and every name is legal where this stage writes it (TensorFlow
 node names and dtype names). The file also describes, in ``io_file``, the
 JSON file written next to each exported model: its name and a template of
-its content.
+its content, which ``io_file_document`` renders from the exported model.
 """
 
 from __future__ import annotations
@@ -239,6 +239,40 @@ def append_suffix(tensor: str, suffix: str) -> str:
 def render_template(template: str, *, caller: str, callee: str) -> str:
     """Replace the two placeholders of a template with the call's targets."""
     return template.replace("{caller}", caller).replace("{callee}", callee)
+
+
+def io_file_document(
+    spec: IoFileSpec, *, tags: tuple[str, ...], inputs: tuple[str, ...], outputs: tuple[str, ...]
+) -> Any:
+    """The I/O file of one exported model, rendered from its description."""
+    facts = {TAGS: list(tags), INPUTS: list(inputs), OUTPUTS: list(outputs)}
+    return _render(spec.template, facts, None)
+
+
+def io_file_bytes(
+    spec: IoFileSpec, *, tags: tuple[str, ...], inputs: tuple[str, ...], outputs: tuple[str, ...]
+) -> bytes:
+    """``io_file_document`` as deterministic JSON."""
+    return stable_json_bytes(
+        io_file_document(spec, tags=tags, inputs=inputs, outputs=outputs)
+    )
+
+
+def _render(template: Any, facts: dict[str, list[str]], tensor: str | None) -> Any:
+    """Fill the slots of one template; ``tensor`` is the element inside ``each``."""
+    if isinstance(template, dict):
+        if SLOT in template:
+            name = template[SLOT]
+            if name == TENSOR:
+                return tensor
+            items = facts[name]
+            if EACH in template:
+                return [_render(template[EACH], facts, item) for item in items]
+            return list(items)
+        return {key: _render(item, facts, tensor) for key, item in template.items()}
+    if isinstance(template, list):
+        return [_render(item, facts, tensor) for item in template]
+    return template
 
 
 @dataclass(frozen=True)
@@ -477,7 +511,8 @@ class IoFileSpec:
 
     ``filename`` is its name; ``document`` is a JSON template held as canonical
     text. Everything in the template is written as it stands, except slots:
-    objects whose only key is ``$``, filled from the exported model.
+    objects whose only key is ``$``, filled from the exported model by
+    ``io_file_document``.
     """
 
     filename: str
