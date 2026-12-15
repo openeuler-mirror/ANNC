@@ -1,0 +1,64 @@
+{
+  "schema_version": 4,
+  "kind": "target_call",
+  "call_op": {
+    "op_type": "UnitCallOp",
+    "node_name_prefix": "unit/call/",
+    "attributes": {
+      "InTypes": {"proto": "list(type)", "source": "input_dtypes"},
+      "OutTypes": {"proto": "list(type)", "source": "output_dtypes"},
+      "Fields": {"proto": "list(string)", "source": "input_tensors", "suffix": "@1"},
+      "Shapes": {"proto": "list(shape)", "source": "input_shapes"},
+      "RouteKey": {"proto": "string", "template": "{callee}_unit"},
+      "SourceKey": {"proto": "string", "template": "{caller}"},
+      "Size": {"proto": "int", "source": "option"},
+      "Mode": {"proto": "string", "const": "unit"}
+    }
+  },
+  "entry": {
+    "nodes": [
+      {
+        "name": "entry/request",
+        "op": "Placeholder",
+        "attributes": {
+          "dtype": {"proto": "type", "const": "int64"},
+          "_output_shapes": {"proto": "list(shape)", "const": [null]}
+        }
+      },
+      {
+        "name": "entry/bundle",
+        "op": "Pack",
+        "device": "/job:unit/device:CPU:0",
+        "inputs": ["entry/request"],
+        "attributes": {
+          "N": {"proto": "int", "const": 1},
+          "T": {"proto": "type", "const": "int64"},
+          "_output_shapes": {"proto": "list(shape)", "const": [null]}
+        }
+      },
+      {
+        "name": "entry/unpack",
+        "op": "ExampleMergeOp",
+        "device": "/job:unit/device:CPU:0",
+        "inputs": ["entry/bundle"],
+        "outputs": {"per": "input"},
+        "attributes": {
+          "Fields": {"proto": "list(string)", "source": "input_tensors", "suffix": ":0"},
+          "T": {"proto": "list(type)", "source": "input_dtypes"},
+          "_output_shapes": {"proto": "list(shape)", "source": "input_shapes"},
+          "Strict": {"proto": "bool", "const": true},
+          "Unit": {"proto": "string", "template": "{callee}"}
+        }
+      }
+    ]
+  },
+  "io_file": {
+    "filename": "io.json",
+    "document": {
+      "format": 1,
+      "model_tags": {"$": "tags"},
+      "feed": {"$": "inputs"},
+      "fetch": {"$": "outputs"}
+    }
+  }
+}

@@ -1,11 +1,13 @@
-"""Operator description: vocabulary, model, value resolution and the AttrValue codec.
+"""Operator description: loading rules, model, value resolution and the AttrValue codec.
 
-Every name and value in this module is synthetic; none of them mirrors a
-deployed operator.
+Every name and value here is synthetic. What the description is expected to
+hold is read back from its JSON fixture, and rejection cases mutate that
+fixture.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import unittest
@@ -18,6 +20,7 @@ from annc_partition.common.errors import CommunicationContractError
 from annc_partition.communication.target.op_spec import (
     BOOL,
     INT,
+    INT64_MAX,
     LIST_SHAPE,
     LIST_STRING,
     LIST_TYPE,
@@ -45,11 +48,14 @@ from annc_partition.communication.target.op_spec import (
     resolve_options,
     set_attr,
 )
+from tests.op_spec_fixture import SYNTHETIC_TARGET
 
 #: Attribute names of the synthetic call node, by the role they carry.
 DTYPES, TENSORS, ROUTE, OPTION = "InTypes", "Fields", "RouteKey", "Size"
 INPUTS = (("float32", "a:0", None), ("int32", "b:1", (-1, 4)))
 OUTPUTS = (("float32", "c:0", None),)
+SYNTHETIC = json.loads(SYNTHETIC_TARGET.read_text(encoding="utf-8"))
+CALL = "call_op"
 
 
 def _described():
@@ -86,8 +92,24 @@ def _spec(*attributes):
     )
 
 
+def _attribute(node, name):
+    return next(item for item in node.attributes if item.name == name)
+
+
 def _by_name(spec, name):
-    return next(item for item in spec.call_op.attributes if item.name == name)
+    return _attribute(spec.call_op, name)
+
+
+def _synthetic(mutator):
+    """The synthetic description with ``mutator`` applied to a fresh copy."""
+    payload = copy.deepcopy(SYNTHETIC)
+    mutator(payload)
+    return payload
+
+
+def _call_op(mutator=lambda payload: None):
+    """The synthetic call node, mutated, read back strictly."""
+    return CallOpSpec.from_payload(_synthetic(mutator)[CALL], CALL)
 
 
 def _call(inputs=(), outputs=(), caller="cpu", callee="gpu"):
@@ -225,6 +247,243 @@ class OpSpecJsonTests(unittest.TestCase):
         self._refused(b"{bad", "unit.json is not valid JSON")
         self._refused(b"\xff\xfe", "unit.json is not valid JSON")
         self._refused(b"\xef\xbb\xbf{}", "unit.json is not valid JSON")
+
+
+class OpSpecCallNodeTests(unittest.TestCase):
+    """The call node holds exactly its fields, and each attribute one way to get a value."""
+
+    def _rejected(self, mutator, message):
+        with self.subTest(message=message), self.assertRaisesRegex(
+            CommunicationContractError, re.escape(message)
+        ):
+            _call_op(mutator)
+
+    def test_the_synthetic_call_node_reads_back_as_written(self):
+        call = _call_op()
+        described = SYNTHETIC[CALL]
+        self.assertEqual(
+            (call.op_type, call.node_name_prefix),
+            (described["op_type"], described["node_name_prefix"]),
+        )
+        self.assertEqual(call.to_json_dict(), described)
+
+    def test_names_and_attribute_map(self):
+        call = lambda p: p[CALL]
+        attrs = lambda p: p[CALL]["attributes"]
+        self._rejected(
+            lambda p: call(p).__setitem__("id_prefix", "x_"),
+            "call_op must hold exactly the fields op_type, node_name_prefix, attributes: "
+            "missing [], unexpected ['id_prefix']",
+        )
+        self._rejected(lambda p: call(p).pop("op_type"), "missing ['op_type']")
+        self._rejected(
+            lambda p: call(p).__setitem__("op_type", ""),
+            "call_op.op_type must be a non-empty string",
+        )
+        # The prefix has to be able to begin a TensorFlow node name.
+        for prefix in ("", "-call/", "call:1", "call x", "_call/"):
+            self._rejected(
+                lambda p, v=prefix: call(p).__setitem__("node_name_prefix", v),
+                f"call_op.node_name_prefix {prefix!r} is not a valid TensorFlow node name",
+            )
+        self._rejected(
+            lambda p: call(p).__setitem__("attributes", []),
+            "call_op.attributes must be a JSON object",
+        )
+        self._rejected(
+            lambda p: attrs(p).__setitem__("lit", "bad"),
+            "call_op.attributes.lit must be a JSON object",
+        )
+        self._rejected(
+            lambda p: attrs(p).__setitem__("", {"proto": STRING, "const": "x"}),
+            "call_op.attributes key must be a non-empty string",
+        )
+        # An operator without attributes is describable.
+        bare = _call_op(lambda p: call(p).__setitem__("attributes", {}))
+        self.assertEqual(bare.attributes, ())
+
+    def test_attribute_takes_exactly_one_way_to_get_its_value(self):
+        attrs = lambda p: p[CALL]["attributes"]
+        where = lambda name: f"call_op.attributes.{name}"
+        one = "takes exactly one of const, source and template"
+        self._rejected(lambda p: attrs(p)[DTYPES].pop("source"), f"{where(DTYPES)} {one}")
+        self._rejected(lambda p: attrs(p)["Mode"].pop("const"), f"{where('Mode')} {one}")
+        self._rejected(lambda p: attrs(p)[ROUTE].pop("template"), f"{where(ROUTE)} {one}")
+        self._rejected(
+            lambda p: attrs(p)[DTYPES].__setitem__("const", 1), f"{where(DTYPES)} {one}"
+        )
+        self._rejected(
+            lambda p: attrs(p)[DTYPES].__setitem__("default", 1),
+            f"{where(DTYPES)} must hold exactly the fields proto, const?, source?, "
+            "template?, suffix?: missing [], unexpected ['default']",
+        )
+        self._rejected(
+            lambda p: attrs(p)["Mode"].__setitem__("suffix", ":0"),
+            f"{where('Mode')}.suffix applies to source 'input_tensors' only",
+        )
+        self._rejected(
+            lambda p: attrs(p)["Mode"].__setitem__("proto", "float"),
+            f"{where('Mode')}.proto must be one of {list(PROTOS)}, got 'float'",
+        )
+        self._rejected(
+            lambda p: attrs(p)["Mode"].__setitem__("const", 3),
+            f"{where('Mode')}.const must be a string",
+        )
+
+    def test_sourced_attributes_follow_the_fixed_proto(self):
+        attrs = lambda p: p[CALL]["attributes"]
+        self._rejected(
+            lambda p: attrs(p)[DTYPES].__setitem__("source", "mood"),
+            f"call_op.attributes.{DTYPES}.source must be one of",
+        )
+        self._rejected(
+            lambda p: attrs(p)[DTYPES].__setitem__("proto", INT),
+            f"call_op.attributes.{DTYPES}.proto must be 'list(type)' for source "
+            "'input_dtypes', got 'int'",
+        )
+        # Sources repeat: two integers may both come from options.
+        call = _call_op(
+            lambda p: attrs(p).__setitem__("Second", {"proto": INT, "source": "option"})
+        )
+        self.assertEqual(
+            [item.name for item in call.attributes if item.source == "option"],
+            [OPTION, "Second"],
+        )
+
+    def test_templates(self):
+        attrs = lambda p: p[CALL]["attributes"]
+        where = f"call_op.attributes.{ROUTE}"
+        template = lambda p, value: attrs(p)[ROUTE].__setitem__("template", value)
+        self._rejected(lambda p: template(p, ""), f"{where}.template must be a non-empty string")
+        self._rejected(
+            lambda p: template(p, "fixed"),
+            f"{where}.template must reference {{caller}} or {{callee}}; a fixed value is a const",
+        )
+        # Every brace has to belong to one of the two placeholders.
+        for written, got in (
+            ("{host}_x", "'{host}'"),
+            ("{callee", "'{'"),
+            ("}}", "'}'"),
+            ("{{callee}}", "'{}'"),
+        ):
+            self._rejected(
+                lambda p, v=written: template(p, v),
+                f"{where}.template may reference ['caller', 'callee'] only, got {got}",
+            )
+        self._rejected(
+            lambda p: attrs(p).__setitem__(ROUTE, {"proto": INT, "template": "{callee}"}),
+            f"{where}.proto must be 'string' for a template, got 'int'",
+        )
+        # Placeholders are replaced literally; nothing else in a template is special.
+        for written, rendered in (
+            ("{caller}/{callee}", "cpu/gpu"),
+            ("{callee}{callee}", "gpugpu"),
+            ("unit/{callee}", "unit/gpu"),
+            ("x{caller}y{callee}z", "xcpuygpuz"),
+            ("{caller}%d_s", "cpu%d_s"),
+        ):
+            with self.subTest(template=written):
+                described = _attribute(_call_op(lambda p, v=written: template(p, v)), ROUTE)
+                self.assertEqual(
+                    render_template(described.template, caller="cpu", callee="gpu"),
+                    rendered,
+                )
+
+    def test_suffix(self):
+        attrs = lambda p: p[CALL]["attributes"]
+        where = lambda name: f"call_op.attributes.{name}"
+        self._rejected(
+            lambda p: attrs(p)[DTYPES].__setitem__("suffix", ":0"),
+            f"{where(DTYPES)}.suffix applies to source 'input_tensors' only",
+        )
+        for value in ("", 0):
+            self._rejected(
+                lambda p, v=value: attrs(p)[TENSORS].__setitem__("suffix", v),
+                f"{where(TENSORS)}.suffix must be a non-empty string",
+            )
+        without = _call_op(lambda p: attrs(p)[TENSORS].pop("suffix"))
+        self.assertIsNone(_attribute(without, TENSORS).suffix)
+        # A single character is a whole suffix.
+        sharp = _call_op(lambda p: attrs(p)[TENSORS].__setitem__("suffix", "#"))
+        self.assertEqual(_attribute(sharp, TENSORS).suffix, "#")
+
+    def test_consts_are_typed_by_proto(self):
+        attrs = lambda p: p[CALL]["attributes"]
+        where = "call_op.attributes"
+        dtype, number, shapes, label = (
+            f"{where}.Dtype.const",
+            f"{where}.N.const",
+            f"{where}.Shapes.const",
+            f"{where}.lit",
+        )
+
+        def literal(proto, value):
+            return lambda p: attrs(p).__setitem__("lit", {"proto": proto, "const": value})
+
+        self._rejected(
+            lambda p: attrs(p).__setitem__("Dtype", {"proto": TYPE, "const": "floa"}),
+            f"{dtype} 'floa' is not a TensorFlow dtype name",
+        )
+        self._rejected(
+            lambda p: attrs(p).__setitem__("Dtype", {"proto": TYPE, "const": 9}),
+            f"{dtype} must be a TensorFlow dtype name",
+        )
+        self._rejected(
+            lambda p: attrs(p).__setitem__("Dtype", {"proto": TYPE, "const": "float_ref"}),
+            f"{dtype} 'float_ref' is a reference dtype; name the value dtype",
+        )
+        for value in (True, "1", 1.0, None, 2**63, -2**63 - 1):
+            self._rejected(
+                lambda p, v=value: attrs(p).__setitem__("N", {"proto": INT, "const": v}),
+                f"{number} must be a 64-bit integer",
+            )
+        for value in ([[1, "x"]], [[-1]], [[True]], [3], "unknown"):
+            self._rejected(
+                lambda p, v=value: attrs(p).__setitem__(
+                    "Shapes", {"proto": LIST_SHAPE, "const": v}
+                ),
+                shapes,
+            )
+        self._rejected(
+            lambda p: attrs(p).__setitem__("Shapes", {"proto": LIST_SHAPE, "const": None}),
+            f"{shapes} must be a list",
+        )
+        self._rejected(literal(STRING, 1), f"{label}.const must be a string")
+        self._rejected(literal(BOOL, 1), f"{label}.const must be a boolean")
+        self._rejected(literal(BOOL, "true"), f"{label}.const must be a boolean")
+        self._rejected(
+            literal(LIST_TYPE, ["nope"]),
+            f"{label}.const[0] 'nope' is not a TensorFlow dtype name",
+        )
+        self._rejected(literal(LIST_TYPE, "float32"), f"{label}.const must be a list")
+        self._rejected(
+            literal(LIST_STRING, ["ok", 1]), f"{label}.const must be a list of strings"
+        )
+        self._rejected(
+            literal(LIST_SHAPE, [3]),
+            f"{label}.const[0] must be null or a list of non-negative integers",
+        )
+        self._rejected(
+            literal("float", 1.5),
+            f"{label}.proto must be one of {list(PROTOS)}, got 'float'",
+        )
+        # Dtypes read back by their canonical name; empty literals are values too.
+        accepted = [
+            ((TYPE, "float32"), "float32"),
+            ((LIST_TYPE, ["float32", "string"]), ("float32", "string")),
+            ((STRING, ""), ""),
+            ((BOOL, False), False),
+            ((INT, -2**63), -2**63),
+            ((INT, INT64_MAX), INT64_MAX),
+            ((LIST_STRING, []), ()),
+            ((LIST_TYPE, []), ()),
+            ((LIST_SHAPE, []), ()),
+            ((LIST_SHAPE, [None, []]), (None, ())),
+        ]
+        for (proto, value), normalised in accepted:
+            with self.subTest(proto=proto, value=value):
+                described = _attribute(_call_op(literal(proto, value)), "lit")
+                self.assertEqual(described.const, normalised)
 
 
 class OpSpecModelTests(unittest.TestCase):

@@ -70,14 +70,32 @@ INPUT_SHAPES = "input_shapes"
 OPTION = "option"
 #: Where a sourced attribute takes its value from.
 SOURCES = (INPUT_DTYPES, OUTPUT_DTYPES, INPUT_TENSORS, INPUT_SHAPES, OPTION)
+#: The sources an entry-chain attribute may not use.
+CALL_ONLY_SOURCES = (OPTION,)
+#: The AttrValue field each source must occupy.
+SOURCE_PROTOS = {
+    INPUT_DTYPES: LIST_TYPE,
+    OUTPUT_DTYPES: LIST_TYPE,
+    INPUT_TENSORS: LIST_STRING,
+    INPUT_SHAPES: LIST_SHAPE,
+    OPTION: INT,
+}
+#: The one source a suffix may follow.
+SUFFIXED_SOURCE = INPUT_TENSORS
+#: The three ways an attribute gets its value; exactly one is given.
+VALUE_KINDS = ("const", "source", "template")
 #: Every ``int`` attribute occupies a protobuf int64.
 INT64_MIN, INT64_MAX = -(2**63), 2**63 - 1
+#: Reference dtypes are the value dtypes shifted by 100 in the DataType enum.
+_REFERENCE_DTYPES = 100
 
 #: The two placeholders a template may contain.
 TEMPLATE_FIELDS = ("caller", "callee")
 #: TensorFlow's own rule for a node name (``python/framework/ops.py``).
 NODE_NAME_PATTERN = r"^[A-Za-z0-9.][A-Za-z0-9_.\\/>-]*$"
 _NODE_NAME = re.compile(NODE_NAME_PATTERN)
+#: A brace that is not part of one of the two placeholders.
+_STRAY_BRACE = re.compile(r"\{[^{}]*\}|\{|\}")
 
 
 def is_node_name(value: Any) -> bool:
@@ -220,6 +238,57 @@ class AttributeSpec:
             payload["suffix"] = self.suffix
         return payload
 
+    @classmethod
+    def from_payload(
+        cls, name: str, payload: Any, where: str, *, call_node: bool
+    ) -> "AttributeSpec":
+        """Read one attribute: ``name`` is its key and ``where`` its JSON path.
+
+        An entry-chain node may not take a run-time option, which is why
+        ``call_node`` is asked.
+        """
+        _keys(payload, where, ("proto",), VALUE_KINDS + ("suffix",))
+        if sum(kind in payload for kind in VALUE_KINDS) != 1:
+            raise CommunicationContractError(
+                f"{where} takes exactly one of const, source and template"
+            )
+        if "suffix" in payload and payload.get("source") != SUFFIXED_SOURCE:
+            raise CommunicationContractError(
+                f"{where}.suffix applies to source {SUFFIXED_SOURCE!r} only"
+            )
+        proto = payload["proto"]
+        if "const" in payload:
+            if proto not in PROTOS:
+                raise CommunicationContractError(
+                    f"{where}.proto must be one of {list(PROTOS)}, got {proto!r}"
+                )
+            return cls(
+                name=name, proto=proto, const=_normalise_const(payload["const"], proto, where)
+            )
+        if "template" in payload:
+            if proto != STRING:
+                raise CommunicationContractError(
+                    f"{where}.proto must be 'string' for a template, got {proto!r}"
+                )
+            return cls(name=name, proto=proto, template=_template(payload["template"], where))
+        source = payload["source"]
+        if source not in SOURCES:
+            raise CommunicationContractError(
+                f"{where}.source must be one of {list(SOURCES)}, got {source!r}"
+            )
+        if source in CALL_ONLY_SOURCES and not call_node:
+            raise CommunicationContractError(
+                f"{where}.source {source!r} applies to the call node only"
+            )
+        expected = SOURCE_PROTOS[source]
+        if proto != expected:
+            raise CommunicationContractError(
+                f"{where}.proto must be {expected!r} for source {source!r}, got {proto!r}"
+            )
+        return cls(
+            name=name, proto=proto, source=source, suffix=_suffix(payload.get("suffix"), where)
+        )
+
 
 @dataclass(frozen=True)
 class CallOpSpec:
@@ -235,6 +304,20 @@ class CallOpSpec:
             "node_name_prefix": self.node_name_prefix,
             "attributes": {item.name: item.to_json_dict() for item in self.attributes},
         }
+
+    @classmethod
+    def from_payload(cls, payload: Any, where: str) -> "CallOpSpec":
+        """Read the call node; ``where`` is its JSON path."""
+        _keys(payload, where, ("op_type", "node_name_prefix", "attributes"))
+        return cls(
+            op_type=_name(payload["op_type"], f"{where}.op_type"),
+            node_name_prefix=_node_name(
+                payload["node_name_prefix"], f"{where}.node_name_prefix"
+            ),
+            attributes=_attributes(
+                payload["attributes"], f"{where}.attributes", call_node=True
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -439,3 +522,134 @@ def _const_to_json(value: Any, proto: str) -> Any:
     if isinstance(value, tuple):
         return list(value)
     return value
+
+
+def _keys(
+    payload: Any, where: str, required: tuple[str, ...], optional: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """Require a JSON object holding exactly ``required`` plus any of ``optional``."""
+    if not isinstance(payload, dict):
+        raise CommunicationContractError(f"{where} must be a JSON object")
+    missing = sorted(set(required) - set(payload))
+    unexpected = sorted(set(payload) - set(required) - set(optional))
+    if missing or unexpected:
+        allowed = ", ".join(
+            item + ("?" if item in optional else "") for item in required + optional
+        )
+        raise CommunicationContractError(
+            f"{where} must hold exactly the fields {allowed}: "
+            f"missing {missing}, unexpected {unexpected}"
+        )
+    return payload
+
+
+def _name(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise CommunicationContractError(f"{label} must be a non-empty string")
+    return value
+
+
+def _node_name(value: Any, label: str) -> str:
+    if not is_node_name(value):
+        raise CommunicationContractError(
+            f"{label} {value!r} is not a valid TensorFlow node name"
+        )
+    return value
+
+
+def _attributes(payload: Any, where: str, *, call_node: bool) -> tuple[AttributeSpec, ...]:
+    """The attributes of one node, keyed by attribute name, in described order."""
+    if not isinstance(payload, dict):
+        raise CommunicationContractError(f"{where} must be a JSON object")
+    return tuple(
+        AttributeSpec.from_payload(
+            _name(key, f"{where} key"), value, f"{where}.{key}", call_node=call_node
+        )
+        for key, value in payload.items()
+    )
+
+
+def _suffix(value: Any, where: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise CommunicationContractError(f"{where}.suffix must be a non-empty string")
+    return value
+
+
+def _template(value: Any, where: str) -> str:
+    label = f"{where}.template"
+    if not isinstance(value, str) or not value:
+        raise CommunicationContractError(f"{label} must be a non-empty string")
+    # A misspelt placeholder is reported as such before anything else.
+    rest = value
+    for name in TEMPLATE_FIELDS:
+        rest = rest.replace(f"{{{name}}}", "")
+    stray = _STRAY_BRACE.search(rest)
+    if stray:
+        raise CommunicationContractError(
+            f"{label} may reference {list(TEMPLATE_FIELDS)} only, got {stray.group(0)!r}"
+        )
+    if len(rest) == len(value):
+        raise CommunicationContractError(
+            f"{label} must reference {{caller}} or {{callee}}; a fixed value is a const"
+        )
+    return value
+
+
+def _dtype_name(value: Any, label: str) -> str:
+    """A canonical TensorFlow value-dtype name; references are refused."""
+    from tensorflow.python.framework import dtypes
+
+    if not isinstance(value, str) or not value:
+        raise CommunicationContractError(f"{label} must be a TensorFlow dtype name")
+    try:
+        dtype = dtypes.as_dtype(value)
+    except (TypeError, ValueError):
+        raise CommunicationContractError(
+            f"{label} {value!r} is not a TensorFlow dtype name"
+        ) from None
+    if dtype.as_datatype_enum >= _REFERENCE_DTYPES:
+        raise CommunicationContractError(
+            f"{label} {value!r} is a reference dtype; name the value dtype"
+        )
+    return dtype.name
+
+
+def _normalise_const(value: Any, proto: str, where: str) -> Any:
+    label = f"{where}.const"
+    if proto == TYPE:
+        return _dtype_name(value, label)
+    if proto == INT:
+        if not _is_int64(value):
+            raise CommunicationContractError(f"{label} must be a 64-bit integer")
+        return value
+    if proto == BOOL:
+        if not isinstance(value, bool):
+            raise CommunicationContractError(f"{label} must be a boolean")
+        return value
+    if proto == STRING:
+        if not isinstance(value, str):
+            raise CommunicationContractError(f"{label} must be a string")
+        return value
+    if not isinstance(value, list):
+        raise CommunicationContractError(f"{label} must be a list")
+    if proto == LIST_TYPE:
+        return tuple(_dtype_name(item, f"{label}[{index}]") for index, item in enumerate(value))
+    if proto == LIST_STRING:
+        if not all(isinstance(item, str) for item in value):
+            raise CommunicationContractError(f"{label} must be a list of strings")
+        return tuple(value)
+    shapes = []
+    for index, shape in enumerate(value):
+        if shape is None:
+            shapes.append(None)
+            continue
+        if not isinstance(shape, list) or not all(
+            dim is None or (_is_int(dim) and dim >= 0) for dim in shape
+        ):
+            raise CommunicationContractError(
+                f"{label}[{index}] must be null or a list of non-negative integers"
+            )
+        shapes.append(tuple(shape))
+    return tuple(shapes)

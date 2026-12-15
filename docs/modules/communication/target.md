@@ -24,13 +24,13 @@ related:
 - 输出：改写后的 caller/callee 模型、每个模型旁的 I/O 文件与复核报告。
 - 边界：本包只做静态改写与复核，不加载、不执行图；描述文件不描述 TensorFlow 算子 ABI，也不表示这些算子已注册。
 
-本页随实现分步落地。当前已实现描述文件的词表、描述模型与属性取值（§3）；从文件加载、I/O 文件渲染、图重写与复核随后续变更补齐，届时同步本页。
+本页随实现分步落地。当前已实现描述文件的词表、描述模型、属性取值与调用节点的读取（§3）；入口链与整份描述的加载、I/O 文件渲染、图重写与复核随后续变更补齐，届时同步本页。
 
 ## 2. 目录与关键文件
 
 | 文件 | 角色 |
 |---|---|
-| `target/op_spec.py` | 通信算子描述的唯一读者。当前提供描述文件的词表、描述模型与属性取值。 |
+| `target/op_spec.py` | 通信算子描述的唯一读者。当前提供描述文件的词表、描述模型、属性取值与调用节点的读取。 |
 
 ## 3. 公共接口
 
@@ -101,30 +101,50 @@ related:
 
 `decode_standard_json(raw, label)` 解码 UTF-8 JSON 字节，拒绝同一对象内重复的键，拒绝 `NaN`、`Infinity` 与 `-Infinity`；任何不合法之处都抛 `CommunicationContractError`，消息以 `label` 开头。
 
+### 3.7 读取调用节点
+
+`CallOpSpec.from_payload(payload, where)` 读入描述里的 `call_op` 一节；`where` 是它在描述中的路径，诊断消息都以它开头。
+
+| 位置 | 规则 |
+|---|---|
+| `call_op` | 恰含 `op_type`、`node_name_prefix`、`attributes`。`op_type` 非空；`node_name_prefix` 须是合法的 TensorFlow 节点名；`attributes` 是以属性名为键的对象，可为空。 |
+| 属性 | 恰含 `proto`，再加上 `const`、`source`、`template` 三者之一，以及可选的 `suffix`。 |
+| `const` | 按 `proto` 定型：`type` 是非引用型的 dtype 名；`int` 是 64 位整数，`true`、`1.0`、`"1"` 都不算；`bool` 是布尔；`string` 是字符串；三种列表的元素逐个同型。空字符串、空列表都是合法值。 |
+| `source` | 取自 §3.4 的五种来源，`proto` 必须是该来源的固定字段；同一来源可以供给多个属性。 |
+| `template` | 非空字符串，至少引用 `{caller}` 或 `{callee}` 之一，固定值写 `const`；除这两个占位符外不得出现任何大括号。 |
+| `suffix` | 非空字符串，只能配 `source = input_tensors`。 |
+
+- 入口链节点上的属性写法相同，只是不得使用 `option`（`AttributeSpec.from_payload(..., call_node=False)`）。
+- 不满足任一规则即抛 `CommunicationContractError`，消息带 JSON 路径，例如 `call_op.attributes.<name>.template`。
+
 ## 4. 不变量与跨模块约束
 
 - 描述文件是算子名、属性名、节点名与设备信息的唯一来源；本包的 Python 代码不拼写其中任何一项。
 - 描述是不可变值；它的身份是内容的哈希，与读取它的路径无关。
 - 写入与读回保持同形：列表读回为元组，未知的秩与维度读回为 `None`，不补造维度。
 - `option` 来源的属性没有默认值，缺失即为契约错误。
+- 加载是严格的：每个对象恰好包含声明的键，缺键与多键都拒绝；`option` 只能用于调用节点。
 - 节点名规则与 dtype 名称都取自 TensorFlow，本包不另存一份。
 - 测试与示例只使用合成的算子、属性与节点名。
 
 ## 5. 修改与扩展指引
 
 - 新增一种 `proto`：同步 `PROTOS`、`_PROTO_FIELDS`、`set_attr` 与 `read_attr`，并在 `tests/test_op_spec.py` 的往返用例里加上它。
-- 新增一种取值来源：同步 `SOURCES`、`boundary_value` 与本页 §3.4。
+- 新增一种取值来源：同步 `SOURCES`、`SOURCE_PROTOS`、`boundary_value` 与本页 §3.4。
+- 新增一条读取规则：在 `tests/test_op_spec.py` 里补上它的拒绝用例，并更新本页对应的表。
 - 节点名规则随 TensorFlow 版本变化时，更新 `NODE_NAME_PATTERN` 与它的正反例。
 
 ## 6. 测试与验证
 
 | 测试文件 | 覆盖内容 |
 |---|---|
-| `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算。 |
+| `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝。 |
 
 ```bash
 python -m unittest tests.test_op_spec -v
 ```
+
+夹具 `tests/fixtures/callcontract/synthetic-target.json` 是一份全合成的描述：算子名、节点名前缀和属性名都是它自己的，并且用上了属性的每一种取值方式。
 
 ## 7. 关联项
 
