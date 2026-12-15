@@ -11,5 +11,25 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from annc_partition.communication.target.op_spec import (
+    CALL_OP_SPEC_DIRNAME,
+    CALL_OP_SPEC_FILENAME,
+    CommunicationOpSpec,
+)
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "callcontract"
 SYNTHETIC_TARGET = FIXTURES / "synthetic-target.json"
+
+
+def load_call_op_spec(fixture: str | Path = SYNTHETIC_TARGET) -> CommunicationOpSpec:
+    """Load a fixture description in memory."""
+    return CommunicationOpSpec.load(fixture)
+
+
+def write_call_op_spec(directory: str | Path, fixture: str | Path = SYNTHETIC_TARGET) -> Path:
+    """Write a fixture where ``CommunicationOpSpec.discover`` looks for it."""
+    sidecar = Path(directory) / CALL_OP_SPEC_DIRNAME
+    sidecar.mkdir(parents=True, exist_ok=True)
+    path = sidecar / CALL_OP_SPEC_FILENAME
+    path.write_text(Path(fixture).read_text(encoding="utf-8"), encoding="utf-8")
+    return path

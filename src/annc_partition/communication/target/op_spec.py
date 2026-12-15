@@ -24,14 +24,25 @@ its value.
 ``template``
     A string whose ``{caller}`` and ``{callee}`` are replaced by the call's
     two targets.
+
+The file lives at ``callcontract/target.json`` next to the SavedModel, and
+``CommunicationOpSpec`` reads it. Loading is strict: every object holds
+exactly its declared fields, a JSON object may not repeat a key, numbers are
+standard JSON, and every name is legal where this stage writes it (TensorFlow
+node names and dtype names). The file also describes, in ``io_file``, the
+JSON file written next to each exported model: its name and a template of
+its content.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Mapping
 
 from annc_partition.common.errors import (
@@ -40,8 +51,13 @@ from annc_partition.common.errors import (
 )
 from annc_partition.communication.tensors import tensor_shape_proto
 
+logger = logging.getLogger(__name__)
+
 SCHEMA_VERSION = 4
 SPEC_KIND = "target_call"
+#: Conventional location of the description the planner leaves next to a model.
+CALL_OP_SPEC_DIRNAME = "callcontract"
+CALL_OP_SPEC_FILENAME = "target.json"
 
 TYPE = "type"
 INT = "int"
@@ -96,6 +112,20 @@ NODE_NAME_PATTERN = r"^[A-Za-z0-9.][A-Za-z0-9_.\\/>-]*$"
 _NODE_NAME = re.compile(NODE_NAME_PATTERN)
 #: A brace that is not part of one of the two placeholders.
 _STRAY_BRACE = re.compile(r"\{[^{}]*\}|\{|\}")
+
+#: The key that marks a slot in an I/O file template; no literal may use it.
+SLOT = "$"
+#: What a slot reads from the exported model.
+TAGS = "tags"
+INPUTS = "inputs"
+OUTPUTS = "outputs"
+TENSOR = "tensor"
+#: The slots a template reads outside an ``each`` template.
+MODEL_SLOTS = (TAGS, INPUTS, OUTPUTS)
+#: Marks a list slot rendered once per element.
+EACH = "each"
+#: A plain file name: one path component of letters, digits, ``.``, ``_`` or ``-``.
+_PLAIN_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def is_node_name(value: Any) -> bool:
@@ -362,6 +392,84 @@ class EntrySpec:
     def to_json_dict(self) -> dict[str, Any]:
         return {"nodes": [node.to_json_dict() for node in self.nodes]}
 
+    @classmethod
+    def from_payload(cls, payload: Any, where: str) -> "EntrySpec":
+        """Read the entry chain; ``where`` is its JSON path."""
+        _keys(payload, where, ("nodes",))
+        nodes = payload["nodes"]
+        if not isinstance(nodes, list) or not nodes:
+            raise CommunicationContractError(
+                f"{where}.nodes must be a non-empty list of nodes"
+            )
+        specs: list[EntryNodeSpec] = []
+        for index, item in enumerate(nodes):
+            node_where = f"{where}.nodes[{index}]"
+            _keys(item, node_where, ("name", "op"), ("device", "inputs", "outputs", "attributes"))
+            name = _node_name(item["name"], f"{node_where}.name")
+            op = _name(item["op"], f"{node_where}.op")
+            device = item.get("device")
+            if device is not None and (not isinstance(device, str) or not device):
+                raise CommunicationContractError(
+                    f"{node_where}.device must be a non-empty string when present"
+                )
+            declared_inputs = item.get("inputs", [])
+            if not isinstance(declared_inputs, list) or not all(
+                isinstance(ref, str) and ref for ref in declared_inputs
+            ):
+                raise CommunicationContractError(
+                    f"{node_where}.inputs must be a list of node references"
+                )
+            earlier = {spec.name for spec in specs}
+            for ref in declared_inputs:
+                base, separator, port = ref.partition(":")
+                if base not in earlier:
+                    raise CommunicationContractError(
+                        f"{node_where}.inputs references {ref!r}, which is not an "
+                        "earlier entry node"
+                    )
+                if separator and not port.isdigit():
+                    raise CommunicationContractError(
+                        f"{node_where}.inputs port {ref!r} is not a non-negative integer"
+                    )
+            outputs = item.get("outputs")
+            if outputs is not None and outputs != {"per": "input"}:
+                raise CommunicationContractError(
+                    f"{node_where}.outputs must be {{\"per\": \"input\"}} when present"
+                )
+            specs.append(
+                EntryNodeSpec(
+                    name=name,
+                    op=op,
+                    device=device,
+                    inputs=tuple(declared_inputs),
+                    outputs_per_input=outputs is not None,
+                    attributes=_attributes(
+                        item.get("attributes", {}), f"{node_where}.attributes", call_node=False
+                    ),
+                )
+            )
+        names = [spec.name for spec in specs]
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        if repeated:
+            raise CommunicationContractError(
+                f"{where} declares entry node {repeated[0]!r} more than once"
+            )
+        heads = [spec for spec in specs if not spec.inputs]
+        fanouts = [spec for spec in specs if spec.outputs_per_input]
+        if len(heads) != 1:
+            raise CommunicationContractError(
+                f"{where} must have exactly one node without inputs; got {len(heads)}"
+            )
+        if len(fanouts) != 1:
+            raise CommunicationContractError(
+                f"{where} must have exactly one node with outputs.per=input; got {len(fanouts)}"
+            )
+        if not fanouts[0].inputs:
+            raise CommunicationContractError(
+                f"{where} fan-out node {fanouts[0].name!r} must read another entry node"
+            )
+        return cls(nodes=tuple(specs))
+
 
 @dataclass(frozen=True)
 class IoFileSpec:
@@ -382,6 +490,25 @@ class IoFileSpec:
 
     def to_json_dict(self) -> dict[str, Any]:
         return {"filename": self.filename, "document": self.template}
+
+    @classmethod
+    def from_payload(cls, payload: Any, where: str) -> "IoFileSpec":
+        """Read the I/O file section; ``where`` is its JSON path."""
+        _keys(payload, where, ("filename", "document"))
+        document = payload["document"]
+        if not isinstance(document, dict):
+            raise CommunicationContractError(f"{where}.document must be a JSON object")
+        read: dict[str, int] = {name: 0 for name in MODEL_SLOTS}
+        _document_template(document, f"{where}.document", read, in_each=False)
+        for name in (INPUTS, OUTPUTS):
+            if not read[name]:
+                raise CommunicationContractError(
+                    f'{where}.document must describe the {name} of the model with {{"{SLOT}": "{name}"}}'
+                )
+        return cls(
+            filename=_plain_filename(payload["filename"], f"{where}.filename"),
+            document=stable_json_bytes(document).decode("utf-8"),
+        )
 
 
 @dataclass(frozen=True)
@@ -410,6 +537,87 @@ class CommunicationOpSpec:
             "entry": self.entry.to_json_dict(),
             "io_file": self.io_file.to_json_dict(),
         }
+
+    @classmethod
+    def from_payload(
+        cls, payload: Any, *, path: str | None = None, source: str = ""
+    ) -> "CommunicationOpSpec":
+        """Validate one decoded description where this stage reads it."""
+        where = f"{source}operator description"
+        _keys(payload, where, ("schema_version", "kind", "call_op", "entry", "io_file"))
+        version = payload["schema_version"]
+        if type(version) is not int or version != SCHEMA_VERSION:
+            raise CommunicationContractError(
+                f"{where}.schema_version must be {SCHEMA_VERSION}, got {version!r}"
+            )
+        if payload["kind"] != SPEC_KIND:
+            raise CommunicationContractError(
+                f"{where}.kind must be {SPEC_KIND!r}, got {payload['kind']!r}"
+            )
+        return cls(
+            kind=payload["kind"],
+            call_op=CallOpSpec.from_payload(payload["call_op"], f"{source}call_op"),
+            entry=EntrySpec.from_payload(payload["entry"], f"{source}entry"),
+            io_file=IoFileSpec.from_payload(payload["io_file"], f"{source}io_file"),
+            path=path,
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> "CommunicationOpSpec":
+        """Read one description file."""
+        file_path = Path(path)
+        try:
+            raw = file_path.read_bytes()
+        except OSError as exc:
+            raise CommunicationContractError(
+                f"{file_path}: cannot read the operator description ({exc})"
+            ) from exc
+        payload = decode_standard_json(raw, f"{file_path}: operator description")
+        return cls.from_payload(payload, path=str(file_path), source=f"{file_path}: ")
+
+    @classmethod
+    def discover(
+        cls, model_path: str | Path, override: Any = None
+    ) -> "CommunicationOpSpec | None":
+        """The description in effect, or ``None`` when nothing describes the backend.
+
+        An already loaded spec or an explicit path wins; otherwise the file the
+        planner leaves next to the SavedModel is read when present.
+        """
+        if isinstance(override, cls):
+            return override
+        if isinstance(override, (str, Path)):
+            return cls.load(override)
+        if override is not None:
+            raise CommunicationContractError(
+                f"operator description override must be a {cls.__name__} or a path, "
+                f"got {type(override).__name__}"
+            )
+        path = cls.expected_path(model_path)
+        if not path.is_file():
+            logger.debug("operator description: none at %s", path)
+            return None
+        return cls.load(path)
+
+    @classmethod
+    def require(cls, model: Any, override: Any = None) -> "CommunicationOpSpec":
+        """``discover`` for one stage entry; a missing description is an error."""
+        spec = cls.discover(model.path, override)
+        if spec is None:
+            expected = cls.expected_path(model.path)
+            raise CommunicationContractError(
+                "the planner's operator description is missing: expected "
+                f"{expected} next to {model.path}; materialisation and validation "
+                "refuse to guess operator names"
+            )
+        return spec
+
+    @staticmethod
+    def expected_path(model_path: str | Path) -> Path:
+        """Where the planner's description is looked up for one model."""
+        return (
+            Path(model_path).parent / CALL_OP_SPEC_DIRNAME / CALL_OP_SPEC_FILENAME
+        )
 
 
 def set_attr(attr_value: Any, proto: str, value: Any) -> None:
@@ -653,3 +861,64 @@ def _normalise_const(value: Any, proto: str, where: str) -> Any:
             )
         shapes.append(tuple(shape))
     return tuple(shapes)
+
+
+def _document_template(value: Any, where: str, read: dict[str, int], *, in_each: bool) -> None:
+    """Check one template and count the model facts its slots read."""
+    if isinstance(value, dict):
+        if SLOT in value:
+            _slot(value, where, read, in_each=in_each)
+            return
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise CommunicationContractError(
+                    f"{where} must be JSON: object keys must be strings"
+                )
+            _document_template(item, f"{where}.{key}", read, in_each=in_each)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _document_template(item, f"{where}[{index}]", read, in_each=in_each)
+    elif value is None or isinstance(value, (str, bool, int)):
+        return
+    elif isinstance(value, float) and math.isfinite(value):
+        return
+    else:
+        raise CommunicationContractError(f"{where} must be standard JSON")
+
+
+def _slot(value: dict[str, Any], where: str, read: dict[str, int], *, in_each: bool) -> None:
+    name = value[SLOT]
+    if in_each:
+        _keys(value, where, (SLOT,))
+        if name != TENSOR:
+            raise CommunicationContractError(
+                f"{where} is inside an 'each' template, where only "
+                f'{{"{SLOT}": "{TENSOR}"}} may appear, got {name!r}'
+            )
+        read[TENSOR] += 1
+        return
+    if name not in MODEL_SLOTS:
+        raise CommunicationContractError(
+            f"{where}.{SLOT} must be one of {list(MODEL_SLOTS)}, got {name!r}"
+        )
+    if name == TAGS:
+        _keys(value, where, (SLOT,))
+    else:
+        _keys(value, where, (SLOT,), (EACH,))
+        if EACH in value:
+            inner: dict[str, int] = {TENSOR: 0}
+            _document_template(value[EACH], f"{where}.{EACH}", inner, in_each=True)
+            if not inner[TENSOR]:
+                raise CommunicationContractError(
+                    f'{where}.{EACH} must read the tensor with {{"{SLOT}": "{TENSOR}"}}'
+                )
+    read[name] += 1
+
+
+def _plain_filename(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not _PLAIN_FILENAME.fullmatch(value):
+        raise CommunicationContractError(
+            f"{label} {value!r} is not a plain file name: one path component of letters, "
+            "digits, '.', '_' or '-', not starting with a dot"
+        )
+    return value

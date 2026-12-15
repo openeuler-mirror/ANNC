@@ -10,8 +10,10 @@ from __future__ import annotations
 import copy
 import json
 import re
+import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 from tensorflow.core.framework import node_def_pb2
@@ -19,6 +21,8 @@ from tensorflow.core.framework import node_def_pb2
 from annc_partition.common.errors import CommunicationContractError
 from annc_partition.communication.target.op_spec import (
     BOOL,
+    CALL_OP_SPEC_DIRNAME,
+    CALL_OP_SPEC_FILENAME,
     INT,
     INT64_MAX,
     LIST_SHAPE,
@@ -26,6 +30,7 @@ from annc_partition.communication.target.op_spec import (
     LIST_TYPE,
     PROTOS,
     SCHEMA_VERSION,
+    SOURCES,
     SPEC_KIND,
     STRING,
     TYPE,
@@ -48,7 +53,11 @@ from annc_partition.communication.target.op_spec import (
     resolve_options,
     set_attr,
 )
-from tests.op_spec_fixture import SYNTHETIC_TARGET
+from tests.op_spec_fixture import (
+    SYNTHETIC_TARGET,
+    load_call_op_spec,
+    write_call_op_spec,
+)
 
 #: Attribute names of the synthetic call node, by the role they carry.
 DTYPES, TENSORS, ROUTE, OPTION = "InTypes", "Fields", "RouteKey", "Size"
@@ -56,40 +65,15 @@ INPUTS = (("float32", "a:0", None), ("int32", "b:1", (-1, 4)))
 OUTPUTS = (("float32", "c:0", None),)
 SYNTHETIC = json.loads(SYNTHETIC_TARGET.read_text(encoding="utf-8"))
 CALL = "call_op"
-
-
-def _described():
-    """The call-node attributes of the synthetic description, one per way to get a value."""
-    return (
-        AttributeSpec(DTYPES, LIST_TYPE, source="input_dtypes"),
-        AttributeSpec("OutTypes", LIST_TYPE, source="output_dtypes"),
-        AttributeSpec(TENSORS, LIST_STRING, source="input_tensors", suffix="@1"),
-        AttributeSpec("Shapes", LIST_SHAPE, source="input_shapes"),
-        AttributeSpec(ROUTE, STRING, template="{callee}_unit"),
-        AttributeSpec("SourceKey", STRING, template="{caller}"),
-        AttributeSpec(OPTION, INT, source="option"),
-        AttributeSpec("Mode", STRING, const="unit"),
-    )
+HEAD, PACK, FANOUT = SYNTHETIC["entry"]["nodes"]
 
 
 def _spec(*attributes):
-    """A description built in memory around the given call-node attributes."""
-    head = EntryNodeSpec(
-        name="entry/request", op="Placeholder", device=None, inputs=(),
-        outputs_per_input=False, attributes=(),
-    )
-    fanout = EntryNodeSpec(
-        name="entry/unpack", op="ExampleMergeOp", device=None,
-        inputs=("entry/request",), outputs_per_input=True, attributes=(),
-    )
-    return CommunicationOpSpec(
-        kind=SPEC_KIND,
-        call_op=CallOpSpec(
-            op_type="UnitCallOp", node_name_prefix="unit/call/", attributes=attributes
-        ),
-        entry=EntrySpec(nodes=(head, fanout)),
-        io_file=IoFileSpec(filename="io.json", document="{}"),
-    )
+    """The synthetic description loaded from its fixture, its call node replaced when given."""
+    spec = replace(load_call_op_spec(), path=None)
+    if not attributes:
+        return spec
+    return replace(spec, call_op=replace(spec.call_op, attributes=attributes))
 
 
 def _attribute(node, name):
@@ -247,6 +231,516 @@ class OpSpecJsonTests(unittest.TestCase):
         self._refused(b"{bad", "unit.json is not valid JSON")
         self._refused(b"\xff\xfe", "unit.json is not valid JSON")
         self._refused(b"\xef\xbb\xbf{}", "unit.json is not valid JSON")
+
+
+IO_DOCUMENT = SYNTHETIC["io_file"]["document"]
+
+
+def _io(mutator, filename=SYNTHETIC["io_file"]["filename"]):
+    """The synthetic description with its I/O file section replaced."""
+
+    def edit(payload):
+        section = copy.deepcopy(SYNTHETIC["io_file"])
+        mutator(section)
+        section["filename"] = filename
+        payload["io_file"] = section
+
+    return _synthetic(edit)
+
+
+class IoFileSpecTests(unittest.TestCase):
+    """The file written next to each exported model is described, not spelled."""
+
+    def _rejected(self, mutator, message, filename=SYNTHETIC["io_file"]["filename"]):
+        with self.subTest(message=message), self.assertRaisesRegex(
+            CommunicationContractError, re.escape(message)
+        ):
+            CommunicationOpSpec.from_payload(_io(mutator, filename))
+
+    def test_the_synthetic_file_is_described_as_written(self):
+        io_file = load_call_op_spec(SYNTHETIC_TARGET).io_file
+        self.assertEqual(io_file.to_json_dict(), SYNTHETIC["io_file"])
+        # The template lists plain names and carries a constant.
+        self.assertNotIn("each", json.dumps(IO_DOCUMENT))
+        self.assertEqual(IO_DOCUMENT["format"], 1)
+
+    def test_section_holds_exactly_its_two_fields(self):
+        self._rejected(
+            lambda s: s.pop("document"),
+            "io_file must hold exactly the fields filename, document: "
+            "missing ['document'], unexpected []",
+        )
+        self._rejected(lambda s: s.__setitem__("note", 1), "unexpected ['note']")
+        self._rejected(
+            lambda s: s.__setitem__("document", []), "io_file.document must be a JSON object"
+        )
+
+    def test_filename_is_one_plain_path_component(self):
+        for name in ("", ".", "..", ".hidden", "dir/io.json", "../escape.json", "a b.json", "x/y"):
+            self._rejected(
+                lambda s: None,
+                f"io_file.filename {name!r} is not a plain file name",
+                filename=name,
+            )
+
+    def test_slots(self):
+        where = "io_file.document"
+        feed = lambda s: s["document"]["feed"]
+        tags = lambda s: s["document"]["model_tags"]
+        one_of = "must be one of ['tags', 'inputs', 'outputs']"
+        self._rejected(
+            lambda s: feed(s).__setitem__("$", "input"), f"{where}.feed.$ {one_of}, got 'input'"
+        )
+        self._rejected(
+            lambda s: feed(s).__setitem__("$", "tensor"),
+            f"{where}.feed.$ {one_of}, got 'tensor'",
+        )
+        self._rejected(
+            lambda s: feed(s).__setitem__("each", {"name": "fixed"}),
+            f'{where}.feed.each must read the tensor with {{"$": "tensor"}}',
+        )
+        self._rejected(
+            lambda s: feed(s).__setitem__("each", {"name": {"$": "tags"}}),
+            f"{where}.feed.each.name is inside an 'each' template, where only "
+            f'{{"$": "tensor"}} may appear, got \'tags\'',
+        )
+        self._rejected(
+            lambda s: feed(s).__setitem__("each", {"$": "tensor", "x": 1}),
+            f"{where}.feed.each must hold exactly the fields $: missing [], unexpected ['x']",
+        )
+        self._rejected(
+            lambda s: tags(s).__setitem__("each", {}),
+            f"{where}.model_tags must hold exactly the fields $: missing [], unexpected ['each']",
+        )
+        # The inputs and the outputs of the model must both be described.
+        self._rejected(
+            lambda s: s["document"].pop("feed"),
+            f'{where} must describe the inputs of the model with {{"$": "inputs"}}',
+        )
+        self._rejected(
+            lambda s: s["document"].pop("fetch"),
+            f'{where} must describe the outputs of the model with {{"$": "outputs"}}',
+        )
+        # A tensor slot outside an each template names no model fact.
+        self._rejected(
+            lambda s: s["document"].__setitem__("solo", {"$": "tensor"}), one_of
+        )
+
+    def test_everything_else_in_the_template_is_literal_json(self):
+        where = "io_file.document"
+        self._rejected(
+            lambda s: s["document"].__setitem__("tuple", ("a",)),
+            f"{where}.tuple must be standard JSON",
+        )
+        self._rejected(
+            lambda s: s["document"].__setitem__("nan", float("nan")),
+            f"{where}.nan must be standard JSON",
+        )
+        # Decoded JSON only has string keys; a payload built in memory is held to the same rule.
+        self._rejected(
+            lambda s: s["document"].__setitem__(1, "x"),
+            f"{where} must be JSON: object keys must be strings",
+        )
+        literal = {"none": None, "yes": True, "count": 3, "ratio": 1.5, "text": "x", "list": [1, "a"]}
+        accepted = CommunicationOpSpec.from_payload(
+            _io(lambda s: s["document"].__setitem__("literal", literal))
+        ).io_file
+        self.assertEqual(accepted.template["literal"], literal)
+
+    def test_a_repeated_key_inside_the_template_is_refused(self):
+        text = SYNTHETIC_TARGET.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "repeated.json"
+            path.write_text(
+                text.replace(
+                    '"feed": {"$": "inputs"}', '"feed": {"$": "inputs"}, "feed": {"$": "inputs"}'
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(
+                CommunicationContractError,
+                r"repeated.json: operator description is not valid JSON \(duplicate object key 'feed'\)",
+            ):
+                CommunicationOpSpec.load(path)
+
+
+class OpSpecLoadTests(unittest.TestCase):
+    """A whole description reads back as written, whichever way it came in."""
+
+    def test_the_synthetic_fixture_loads_with_its_content_and_path(self):
+        spec = load_call_op_spec(SYNTHETIC_TARGET)
+        self.assertEqual((spec.path, spec.kind), (str(SYNTHETIC_TARGET), SYNTHETIC["kind"]))
+        self.assertEqual(spec.to_json_dict(), SYNTHETIC)
+        again = CommunicationOpSpec.from_payload(spec.to_json_dict())
+        self.assertEqual(again, replace(spec, path=None))
+        self.assertEqual(again.sha256, spec.sha256)
+
+    def test_synthetic_fixture_exercises_the_whole_vocabulary(self):
+        spec = load_call_op_spec(SYNTHETIC_TARGET)
+        protos = {item.proto for item in spec.call_op.attributes}
+        protos |= {item.proto for node in spec.entry.nodes for item in node.attributes}
+        self.assertEqual(protos, set(PROTOS))
+        self.assertEqual(
+            {item.source for item in spec.call_op.attributes} - {None}, set(SOURCES)
+        )
+        ways = {
+            "const" if item.is_literal else "template" if item.template else "source"
+            for item in spec.call_op.attributes
+        }
+        self.assertEqual(ways, {"const", "source", "template"})
+        # Both placeholders may be used, each by its own attribute.
+        self.assertEqual(
+            sorted(item.template for item in spec.call_op.attributes if item.template),
+            ["{callee}_unit", "{caller}"],
+        )
+
+    def test_sha256_is_the_content_identity_not_the_path(self):
+        first = load_call_op_spec(SYNTHETIC_TARGET)
+        with tempfile.TemporaryDirectory() as directory:
+            copied = Path(directory) / "elsewhere.json"
+            copied.write_text(SYNTHETIC_TARGET.read_text(encoding="utf-8"), encoding="utf-8")
+            second = CommunicationOpSpec.load(copied)
+        self.assertEqual(first.sha256, second.sha256)
+        renamed = CommunicationOpSpec.from_payload(
+            _synthetic(lambda p: p[CALL].__setitem__("op_type", "OtherCallOp"))
+        )
+        self.assertNotEqual(first.sha256, renamed.sha256)
+
+    def test_entry_chain_roles_and_normalised_literals(self):
+        spec = load_call_op_spec(SYNTHETIC_TARGET)
+        self.assertEqual(spec.entry.head.name, HEAD["name"])
+        self.assertEqual(spec.entry.fanout.name, FANOUT["name"])
+        self.assertFalse(spec.entry.head.outputs_per_input)
+        self.assertTrue(spec.entry.fanout.outputs_per_input)
+        # TensorFlow's own placeholder and pack attribute names; values are neutral.
+        self.assertEqual(
+            {item.name: item.const for item in spec.entry.head.attributes},
+            {"dtype": "int64", "_output_shapes": (None,)},
+        )
+        self.assertEqual(
+            {item.name: item.const for item in spec.entry.nodes[1].attributes},
+            {"N": 1, "T": "int64", "_output_shapes": (None,)},
+        )
+        fanout = {item.name: item for item in spec.entry.fanout.attributes}
+        for name, described in FANOUT["attributes"].items():
+            with self.subTest(attribute=name):
+                self.assertEqual(fanout[name].source, described.get("source"))
+                self.assertEqual(fanout[name].template, described.get("template"))
+                self.assertEqual(fanout[name].suffix, described.get("suffix"))
+        self.assertIs(fanout["Strict"].const, True)
+        self.assertTrue(fanout["Strict"].is_literal)
+
+
+class OpSpecStructureTests(unittest.TestCase):
+    """The root and the entry chain hold exactly their declared fields."""
+
+    def _rejected(self, mutator, message):
+        with self.subTest(message=message), self.assertRaisesRegex(
+            CommunicationContractError, re.escape(message)
+        ):
+            CommunicationOpSpec.from_payload(_synthetic(mutator))
+
+    def test_root_holds_exactly_its_five_fields(self):
+        self._rejected(lambda p: p.__setitem__("comment", "x"), "unexpected ['comment']")
+        self._rejected(lambda p: p.pop("entry"), "missing ['entry']")
+        self._rejected(lambda p: p.pop("io_file"), "missing ['io_file']")
+        self._rejected(
+            lambda p: p.pop("call_op"),
+            "operator description must hold exactly the fields schema_version, kind, "
+            "call_op, entry, io_file: missing ['call_op'], unexpected []",
+        )
+        with self.assertRaisesRegex(
+            CommunicationContractError, "operator description must be a JSON object"
+        ):
+            CommunicationOpSpec.from_payload([])
+
+    def test_version_and_kind_are_exact(self):
+        for version in (SCHEMA_VERSION - 1, float(SCHEMA_VERSION), True, str(SCHEMA_VERSION)):
+            with self.subTest(version=version), self.assertRaisesRegex(
+                CommunicationContractError,
+                f"operator description.schema_version must be {SCHEMA_VERSION}, got {version!r}",
+            ):
+                CommunicationOpSpec.from_payload(
+                    _synthetic(lambda p, v=version: p.__setitem__("schema_version", v))
+                )
+        self._rejected(
+            lambda p: p.__setitem__("kind", "other"),
+            "operator description.kind must be 'target_call', got 'other'",
+        )
+
+    def test_entry_topology(self):
+        nodes = lambda p: p["entry"]["nodes"]
+        self._rejected(
+            lambda p: p["entry"].__setitem__("nodes", []),
+            "entry.nodes must be a non-empty list of nodes",
+        )
+        self._rejected(
+            lambda p: p["entry"].__setitem__("note", 1),
+            "entry must hold exactly the fields nodes: missing [], unexpected ['note']",
+        )
+        self._rejected(
+            lambda p: nodes(p).__setitem__(1, "bad"), "entry.nodes[1] must be a JSON object"
+        )
+        self._rejected(
+            lambda p: nodes(p)[1].__setitem__("extra", 1),
+            "entry.nodes[1] must hold exactly the fields name, op, device?, inputs?, "
+            "outputs?, attributes?: missing [], unexpected ['extra']",
+        )
+        self._rejected(
+            lambda p: nodes(p)[1].__setitem__("inputs", [FANOUT["name"]]),
+            f"entry.nodes[1].inputs references {FANOUT['name']!r}, which is not an "
+            "earlier entry node",
+        )
+        self._rejected(
+            lambda p: nodes(p)[1].__setitem__("inputs", [HEAD["name"] + ":x"]),
+            f"entry.nodes[1].inputs port {HEAD['name'] + ':x'!r} is not a non-negative integer",
+        )
+        self._rejected(
+            lambda p: nodes(p)[1].__setitem__("inputs", HEAD["name"]),
+            "entry.nodes[1].inputs must be a list of node references",
+        )
+        self._rejected(
+            lambda p: nodes(p)[1].__setitem__("inputs", []),
+            "entry must have exactly one node without inputs; got 2",
+        )
+        self._rejected(
+            lambda p: nodes(p)[1].__setitem__("outputs", {"per": "input"}),
+            "entry must have exactly one node with outputs.per=input; got 2",
+        )
+        self._rejected(
+            lambda p: nodes(p)[2].pop("outputs"),
+            "entry must have exactly one node with outputs.per=input; got 0",
+        )
+        self._rejected(
+            lambda p: nodes(p)[2].__setitem__("outputs", {"per": "output"}),
+            "entry.nodes[2].outputs must be",
+        )
+        self._rejected(
+            lambda p: nodes(p)[2].__setitem__("name", PACK["name"]),
+            f"entry declares entry node {PACK['name']!r} more than once",
+        )
+        self._rejected(
+            lambda p: nodes(p)[2].__setitem__("name", "bad:name"),
+            "entry.nodes[2].name 'bad:name' is not a valid TensorFlow node name",
+        )
+        self._rejected(
+            lambda p: nodes(p)[0].__setitem__("op", ""),
+            "entry.nodes[0].op must be a non-empty string",
+        )
+        self._rejected(
+            lambda p: nodes(p)[0].__setitem__("device", ""),
+            "entry.nodes[0].device must be a non-empty string when present",
+        )
+        self._rejected(
+            lambda p: nodes(p)[0].__setitem__("attributes", []),
+            "entry.nodes[0].attributes must be a JSON object",
+        )
+        self._rejected(
+            lambda p: nodes(p)[0]["attributes"].__setitem__("dtype", "int64"),
+            "entry.nodes[0].attributes.dtype must be a JSON object",
+        )
+        self._rejected(
+            lambda p: p["entry"].__setitem__(
+                "nodes", [{"name": "solo", "op": "Placeholder", "outputs": {"per": "input"}}]
+            ),
+            "entry fan-out node 'solo' must read another entry node",
+        )
+
+        # A longer chain is fine with one head and one fan-out; ports may be named.
+        def longer(p):
+            p["entry"]["nodes"].insert(
+                2, {"name": "entry/middle", "op": "Identity", "inputs": [HEAD["name"] + ":0"]}
+            )
+            p["entry"]["nodes"][3]["inputs"] = ["entry/middle"]
+
+        spec = CommunicationOpSpec.from_payload(_synthetic(longer))
+        self.assertEqual(
+            [(node.name, node.inputs) for node in spec.entry.nodes][1:],
+            [
+                (PACK["name"], (HEAD["name"],)),
+                ("entry/middle", (HEAD["name"] + ":0",)),
+                (FANOUT["name"], ("entry/middle",)),
+            ],
+        )
+
+    def test_entry_attributes(self):
+        merge = lambda p: p["entry"]["nodes"][2]["attributes"]
+        head = lambda p: p["entry"]["nodes"][0]["attributes"]
+        one = "takes exactly one of const, source and template"
+        self._rejected(
+            lambda p: merge(p)["T"].pop("proto"),
+            "entry.nodes[2].attributes.T must hold exactly the fields proto, const?, "
+            "source?, template?, suffix?: missing ['proto'], unexpected []",
+        )
+        # An entry-chain node may not take a run-time option.
+        self._rejected(
+            lambda p: merge(p)["T"].__setitem__("source", "option"),
+            "entry.nodes[2].attributes.T.source 'option' applies to the call node only",
+        )
+        self._rejected(
+            lambda p: merge(p)["T"].__setitem__("source", "mood"),
+            "entry.nodes[2].attributes.T.source must be one of",
+        )
+        self._rejected(
+            lambda p: merge(p)["T"].__setitem__("proto", INT),
+            "entry.nodes[2].attributes.T.proto must be 'list(type)' for source "
+            "'input_dtypes', got 'int'",
+        )
+        self._rejected(
+            lambda p: merge(p)["T"].__setitem__("const", 1),
+            f"entry.nodes[2].attributes.T {one}",
+        )
+        self._rejected(
+            lambda p: merge(p)["T"].pop("source"), f"entry.nodes[2].attributes.T {one}"
+        )
+        self._rejected(
+            lambda p: merge(p)["Fields"].__setitem__("suffix", ""),
+            "entry.nodes[2].attributes.Fields.suffix must be a non-empty string",
+        )
+        self._rejected(
+            lambda p: merge(p)["T"].__setitem__("suffix", ":0"),
+            "entry.nodes[2].attributes.T.suffix applies to source 'input_tensors' only",
+        )
+        # The attribute name is the object key; it cannot be repeated inside.
+        self._rejected(
+            lambda p: head(p)["dtype"].__setitem__("name", "x"),
+            "entry.nodes[0].attributes.dtype must hold exactly the fields proto, const?, "
+            "source?, template?, suffix?: missing [], unexpected ['name']",
+        )
+        self._rejected(
+            lambda p: head(p)["dtype"].pop("const"),
+            f"entry.nodes[0].attributes.dtype {one}",
+        )
+        # A template is as good on an entry node as on the call node.
+        spec = CommunicationOpSpec.from_payload(
+            _synthetic(
+                lambda p: head(p).__setitem__("lit", {"proto": STRING, "template": "{caller}"})
+            )
+        )
+        self.assertEqual(spec.entry.head.attributes[-1].template, "{caller}")
+        spec = CommunicationOpSpec.from_payload(
+            _synthetic(lambda p: merge(p)["Fields"].pop("suffix"))
+        )
+        self.assertIsNone(spec.entry.fanout.attributes[0].suffix)
+
+
+class OpSpecFileTests(unittest.TestCase):
+    """A description file is read strictly, and its path leads every diagnostic."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / "description.json"
+
+    def _load(self, text):
+        self.path.write_text(text, encoding="utf-8")
+        return CommunicationOpSpec.load(self.path)
+
+    def _refused(self, text, message):
+        with self.subTest(message=message), self.assertRaisesRegex(
+            CommunicationContractError, re.escape(message)
+        ):
+            self._load(text)
+
+    def test_a_repeated_key_is_refused_at_every_level(self):
+        text = SYNTHETIC_TARGET.read_text(encoding="utf-8")
+        self._refused(
+            text.replace(
+                f'"schema_version": {SCHEMA_VERSION}',
+                f'"schema_version": 2, "schema_version": {SCHEMA_VERSION}',
+            ),
+            f"{self.path}: operator description is not valid JSON "
+            "(duplicate object key 'schema_version')",
+        )
+        self._refused(
+            text.replace('"const": 1}', '"const": 1, "const": 2}'),
+            "duplicate object key 'const'",
+        )
+        # Two attributes of one node cannot share a name.
+        self._refused(
+            text.replace(
+                '"OutTypes": {',
+                '"InTypes": {"proto": "list(type)", "source": "input_dtypes"}, "OutTypes": {',
+            ),
+            "duplicate object key 'InTypes'",
+        )
+        # Without the repeat the very same content loads.
+        self.assertEqual(self._load(text).kind, SYNTHETIC["kind"])
+
+    def test_non_standard_numbers_are_refused(self):
+        text = SYNTHETIC_TARGET.read_text(encoding="utf-8")
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            self._refused(
+                text.replace('"const": 1}', f'"const": {literal}}}'),
+                f"{literal} is not standard JSON",
+            )
+
+    def test_malformed_files_are_contract_errors(self):
+        self._refused("{bad", "operator description is not valid JSON")
+        self._refused(
+            "\ufeff" + SYNTHETIC_TARGET.read_text(encoding="utf-8"), "not valid JSON"
+        )
+        self._refused(
+            json.dumps({"schema_version": SCHEMA_VERSION}),
+            "missing ['call_op', 'entry', 'io_file', 'kind']",
+        )
+        with self.assertRaisesRegex(
+            CommunicationContractError, "cannot read the operator description"
+        ):
+            CommunicationOpSpec.load(self.path.with_name("missing.json"))
+        with self.assertRaisesRegex(
+            CommunicationContractError, "cannot read the operator description"
+        ):
+            CommunicationOpSpec.load(self._tmp.name)
+        self.path.write_bytes(b"\xff\xfe")
+        with self.assertRaisesRegex(CommunicationContractError, "not valid JSON"):
+            CommunicationOpSpec.load(self.path)
+
+
+class OpSpecDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.directory = Path(self._tmp.name)
+        self.model = self.directory / "saved_model.pb"
+        self.model.write_bytes(b"not read by discover")
+
+    def test_sidecar_next_to_the_model_is_discovered(self):
+        path = write_call_op_spec(self.directory)
+        self.assertEqual(path.parent.name, CALL_OP_SPEC_DIRNAME)
+        self.assertEqual(path.name, CALL_OP_SPEC_FILENAME)
+        self.assertEqual(CommunicationOpSpec.expected_path(self.model), path)
+        spec = CommunicationOpSpec.discover(self.model)
+        self.assertEqual(spec.path, str(path))
+        self.assertEqual(spec.sha256, load_call_op_spec().sha256)
+
+    def test_explicit_path_or_object_wins(self):
+        write_call_op_spec(self.directory)
+        explicit = self.directory / "explicit.json"
+        explicit.write_text(SYNTHETIC_TARGET.read_text(encoding="utf-8"), encoding="utf-8")
+        discovered = CommunicationOpSpec.discover(self.model, explicit)
+        self.assertEqual(discovered.path, str(explicit))
+        loaded = load_call_op_spec(SYNTHETIC_TARGET)
+        self.assertIs(CommunicationOpSpec.discover(self.model, loaded), loaded)
+        with self.assertRaisesRegex(
+            CommunicationContractError,
+            "override must be a CommunicationOpSpec or a path, got int",
+        ):
+            CommunicationOpSpec.discover(self.model, 42)
+
+    def test_absent_description_is_none_and_require_names_the_path(self):
+        self.assertIsNone(CommunicationOpSpec.discover(self.model))
+        with self.assertRaisesRegex(
+            CommunicationContractError,
+            r"operator description is missing: expected .*callcontract/target.json "
+            r"next to .*saved_model\.pb",
+        ):
+            CommunicationOpSpec.require(SimpleNamespace(path=str(self.model)))
+
+    def test_require_returns_the_description_found_next_to_the_model(self):
+        path = write_call_op_spec(self.directory)
+        spec = CommunicationOpSpec.require(SimpleNamespace(path=str(self.model)))
+        self.assertEqual((spec.path, spec.sha256), (str(path), load_call_op_spec().sha256))
 
 
 class OpSpecCallNodeTests(unittest.TestCase):
@@ -490,7 +984,7 @@ class OpSpecModelTests(unittest.TestCase):
     """The description is an immutable value whose identity is its content."""
 
     def test_to_json_dict_is_keyed_by_attribute_name(self):
-        payload = _spec(*_described()).to_json_dict()
+        payload = _spec().to_json_dict()
         self.assertEqual(
             set(payload), {"schema_version", "kind", "call_op", "entry", "io_file"}
         )
@@ -504,9 +998,9 @@ class OpSpecModelTests(unittest.TestCase):
         self.assertEqual(attributes[ROUTE], {"proto": STRING, "template": "{callee}_unit"})
         self.assertEqual(
             [node["name"] for node in payload["entry"]["nodes"]],
-            ["entry/request", "entry/unpack"],
+            [HEAD["name"], PACK["name"], FANOUT["name"]],
         )
-        self.assertEqual(payload["io_file"], {"filename": "io.json", "document": {}})
+        self.assertEqual(payload["io_file"], SYNTHETIC["io_file"])
 
     def test_a_literal_keeps_its_presence_and_lists_become_json(self):
         spec = _spec(
@@ -522,19 +1016,9 @@ class OpSpecModelTests(unittest.TestCase):
     def test_entry_chain_roles_and_optional_fields(self):
         spec = _spec()
         self.assertIs(spec.entry.head, spec.entry.nodes[0])
-        self.assertIs(spec.entry.fanout, spec.entry.nodes[1])
-        head, fanout = spec.to_json_dict()["entry"]["nodes"]
-        self.assertEqual(head, {"name": "entry/request", "op": "Placeholder", "attributes": {}})
-        self.assertEqual(
-            fanout,
-            {
-                "name": "entry/unpack",
-                "op": "ExampleMergeOp",
-                "inputs": ["entry/request"],
-                "outputs": {"per": "input"},
-                "attributes": {},
-            },
-        )
+        self.assertIs(spec.entry.fanout, spec.entry.nodes[-1])
+        # A node reads back as written; device, inputs and outputs appear only where described.
+        self.assertEqual(spec.to_json_dict()["entry"], SYNTHETIC["entry"])
         placed = EntryNodeSpec(
             name="entry/bundle",
             op="Pack",
@@ -559,11 +1043,11 @@ class OpSpecModelTests(unittest.TestCase):
         )
 
     def test_sha256_is_the_identity_of_the_content_not_the_path(self):
-        first = _spec(*_described())
+        first = _spec()
         self.assertEqual(first.sha256, replace(first, path="elsewhere.json").sha256)
-        self.assertEqual(first.sha256, _spec(*_described()).sha256)
         relabelled = tuple(
-            replace(item, const="other") if item.is_literal else item for item in _described()
+            replace(item, const="other") if item.is_literal else item
+            for item in first.call_op.attributes
         )
         self.assertNotEqual(first.sha256, _spec(*relabelled).sha256)
 
@@ -572,7 +1056,7 @@ class OpSpecValueTests(unittest.TestCase):
     """Each described attribute takes its value from the call it is written for."""
 
     def setUp(self):
-        self.spec = _spec(*_described())
+        self.spec = _spec()
         self.size = _by_name(self.spec, OPTION)
 
     def _without_option(self):

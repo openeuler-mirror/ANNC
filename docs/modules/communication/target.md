@@ -24,13 +24,13 @@ related:
 - 输出：改写后的 caller/callee 模型、每个模型旁的 I/O 文件与复核报告。
 - 边界：本包只做静态改写与复核，不加载、不执行图；描述文件不描述 TensorFlow 算子 ABI，也不表示这些算子已注册。
 
-本页随实现分步落地。当前已实现描述文件的词表、描述模型、属性取值与调用节点的读取（§3）；入口链与整份描述的加载、I/O 文件渲染、图重写与复核随后续变更补齐，届时同步本页。
+本页随实现分步落地。当前已实现描述文件的完整读取：词表、描述模型、属性取值、调用节点、入口链与 I/O 节的严格加载，以及模型旁描述的发现（§3）；I/O 文件渲染、图重写与复核随后续变更补齐，届时同步本页。
 
 ## 2. 目录与关键文件
 
 | 文件 | 角色 |
 |---|---|
-| `target/op_spec.py` | 通信算子描述的唯一读者。当前提供描述文件的词表、描述模型、属性取值与调用节点的读取。 |
+| `target/op_spec.py` | 通信算子描述的唯一读者。当前提供描述文件的词表、描述模型、属性取值与严格加载。 |
 
 ## 3. 公共接口
 
@@ -117,6 +117,30 @@ related:
 - 入口链节点上的属性写法相同，只是不得使用 `option`（`AttributeSpec.from_payload(..., call_node=False)`）。
 - 不满足任一规则即抛 `CommunicationContractError`，消息带 JSON 路径，例如 `call_op.attributes.<name>.template`。
 
+### 3.8 读取入口链、I/O 节与整份描述
+
+| 接口 | 作用 |
+|---|---|
+| `EntrySpec.from_payload(payload, where)` | 读入 `entry` 一节。 |
+| `IoFileSpec.from_payload(payload, where)` | 读入 `io_file` 一节。 |
+| `CommunicationOpSpec.from_payload(payload, path=None, source="")` | 读入整份描述；`source` 是加在每条诊断前面的来源前缀。 |
+| `CommunicationOpSpec.load(path)` | 从文件读取，诊断消息以文件路径开头。 |
+| `CommunicationOpSpec.expected_path(model_path)` | 约定位置 `<模型目录>/callcontract/target.json`。 |
+| `CommunicationOpSpec.discover(model_path, override=None)` | 生效的描述；没有时返回 `None`。 |
+| `CommunicationOpSpec.require(model, override=None)` | 同上，缺失即报错并给出期望路径。 |
+
+| 位置 | 规则 |
+|---|---|
+| 根 | 恰含 `schema_version`、`kind`、`call_op`、`entry`、`io_file`。`schema_version` 必须是整数且等于 `4`；`kind` 固定为 `"target_call"`。 |
+| `entry.nodes` | 非空列表。每个节点恰含 `name`、`op`，可选 `device`、`inputs`、`outputs`、`attributes`。节点名须合法且链内不重复；`inputs` 只能引用更早的入口节点，可带非负整数端口；`outputs` 只能是 `{"per": "input"}`。链头与扇出节点各恰一个，扇出节点必须读取另一个入口节点。 |
+| `entry.nodes[].attributes` | 写法与调用节点相同，只是不得使用 `option`。 |
+| `io_file` | 恰含 `filename`、`document`。`filename` 是一个普通文件名：只含字母、数字、`.`、`_`、`-`，以字母或数字开头。`document` 是对象，其中只能出现标准 JSON 值。 |
+| `document` 里的槽位 | 以 `$` 为唯一键的对象。`{"$": "tags"}` 不得带别的键；`{"$": "inputs"}` 与 `{"$": "outputs"}` 可带 `each`，其模板必须且只能用 `{"$": "tensor"}`。`inputs` 与 `outputs` 至少各描述一次。 |
+
+- 文件须是标准 JSON（§3.6），读不到文件也是 `CommunicationContractError`。
+- 发现顺序：已加载的 `CommunicationOpSpec` 或显式路径优先；否则读模型旁的约定文件，不存在时返回 `None`。
+- `require` 用于必须知道算子名字的入口：描述缺失时拒绝工作，不退回任何内置名字。
+
 ## 4. 不变量与跨模块约束
 
 - 描述文件是算子名、属性名、节点名与设备信息的唯一来源；本包的 Python 代码不拼写其中任何一项。
@@ -124,6 +148,7 @@ related:
 - 写入与读回保持同形：列表读回为元组，未知的秩与维度读回为 `None`，不补造维度。
 - `option` 来源的属性没有默认值，缺失即为契约错误。
 - 加载是严格的：每个对象恰好包含声明的键，缺键与多键都拒绝；`option` 只能用于调用节点。
+- 描述缺失时，需要它的入口拒绝工作并给出期望路径，不猜测任何算子名字。
 - 节点名规则与 dtype 名称都取自 TensorFlow，本包不另存一份。
 - 测试与示例只使用合成的算子、属性与节点名。
 
@@ -138,7 +163,7 @@ related:
 
 | 测试文件 | 覆盖内容 |
 |---|---|
-| `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝。 |
+| `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝；根、入口链与 I/O 节的字段与槽位规则，整份描述从内存与文件加载，路径诊断，模型旁描述的发现与显式覆盖。 |
 
 ```bash
 python -m unittest tests.test_op_spec -v
