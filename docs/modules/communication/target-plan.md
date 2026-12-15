@@ -28,7 +28,7 @@ related:
 
 ### 2.1 模块边界
 
-实线表示当前实现的数据流，虚线表示后续模块的协作关系。当前 `target` CLI 交付通过复核的计划文件和审计文件。
+实线表示当前实现的数据流，虚线表示后续模块的协作关系。当前 `target` CLI 带 `--plan-only` 时交付通过复核的计划文件和审计文件；不带时接着按下文的描述文件改写两侧模型（Connect 已实现，见 [target.md](target.md)）。
 
 ```mermaid
 flowchart TB
@@ -55,8 +55,8 @@ flowchart TB
 | [Planner](../../../src/annc_partition/communication/target/planner.py) | 从候选边界和公开接口归纳一次调用 | 经独立复核的 `TargetCommunicationPlan` |
 | [Validator](../../../src/annc_partition/communication/target/validate.py) | 从源图和节点归属重算边界，验证计划与原始依赖一致 | 成功返回 `None`，失败抛出异常 |
 | [Output](../output.md) | 校验模型身份和标签，再次复核待写计划，原子发布 | 计划、分区、拓扑、校验报告及清单 |
-| Binder（待实现） | 由通信模块调用外部插件，结合计划和配置生成静态描述 | 下游定义格式的算子静态描述 |
-| Connect（下游） | 结合源模型、切分结果、计划和静态描述生成节点并重连边 | 连接后的模型 |
+| Binder（未实现） | 在模型旁产出通信算子描述文件，格式见 [call-op-spec.md](call-op-spec.md)；目前由使用者按所用的通信算子提供 | 算子描述文件 |
+| Connect（[target.md](target.md) §3.10） | 结合源模型、切分结果、计划和描述文件生成节点并重连边 | 改写后的两侧模型 |
 
 ### 2.2 关键设计决策
 
@@ -251,7 +251,7 @@ sequenceDiagram
 
 ### 4.2 下游交接与身份校验
 
-在切分命令中指定 `--granularity target -o out` 后，输出目录包含 `communication-plan.json`、`partition-spec.json`、`partition-graph.json`、`validation-report.json` 和 `output-manifest.json`。当前阶段不生成两侧 SavedModel，清单中 `states.models_generated=false`。
+在切分命令中指定 `--granularity target --plan-only -o out` 后，输出目录包含 `communication-plan.json`、`partition-spec.json`、`partition-graph.json`、`validation-report.json` 和 `output-manifest.json`，不生成两侧 SavedModel，清单中 `states.models_generated=false`。不带 `--plan-only` 时，命令行在计划复核通过后接着按模型旁的描述文件改写两侧并复核，输出两侧模型，见 [target 粒度调用导出](target.md)；其中的 `communication-plan.json` 与下面读取的是同一份。
 
 ```python
 import hashlib

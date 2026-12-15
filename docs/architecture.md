@@ -23,7 +23,7 @@ annc_partition 将一份 TensorFlow 2.20 SavedModel 转换为可独立加载的 
 
 - 默认输入单个 `saved_model.pb`；可通过 `--merge` 和显式契约先组合两个图式 SavedModel。源文件与资源不可变，见 [合并模块](modules/merge.md)。
 - 合并模式会校验并原子更新用户切分配置中的 `model.graph_sha256`，将内存中已绑定的 PartitionSpec 交给切分；普通模式保持只读配置及严格身份检查。
-- CLI 默认按区域生成通信模型对。选择 `--granularity target` 时仅导出通信计划和审计文件。
+- CLI 默认按区域生成通信模型对。选择 `--granularity target` 时，每个非 host 目标整体作为一次调用，按模型旁的通信算子描述文件改写两侧；加 `--plan-only` 则只导出通信计划和审计文件。
 - 通信支持两个目标。三目标的 PartitionSpec、解析和独立校验保留用于后续多 callee 扩展，当前不写三目标模型。
 - 公开接口自动选择 `serving_default` 或唯一 SignatureDef；没有独立接口配置，也不猜测公开输入输出。
 - TensorFlow 未注册的算子可以由 customop 契约描述；切分只读取契约 `io` 里的输出 dtype，它是这类算子跨目标边界的证据。
@@ -32,7 +32,7 @@ annc_partition 将一份 TensorFlow 2.20 SavedModel 转换为可独立加载的 
 
 ## 2. 处理管线
 
-下图展示默认的 `region` 路径。`--granularity target` 在独立切分校验后生成 [Target 通信计划](modules/communication/target-plan.md)，复核并输出计划和切分证据。算子绑定与模型连接由后续环节承担。
+下图展示默认的 `region` 路径。`--granularity target` 在独立切分校验后生成并复核 [Target 通信计划](modules/communication/target-plan.md)，再按[通信算子描述文件](modules/communication/call-op-spec.md)改写两侧模型并复核，见 [target 粒度调用导出](modules/communication/target.md)；`--plan-only` 止于计划和切分证据。
 
 ```text
 SavedModelFile + PartitionSpec
@@ -230,3 +230,4 @@ manifest 的顶层 `interface` 记录接口来源、签名名和规范化映射�
 | 补充文档 frontmatter、模块地图入口与门户链接 | 2026-11-30 | @li-yancheng |
 | 将显式接口、独立校验与审计决策并入架构；记录硬件 SPEC 投影限制 | 2026-12-02 | @li-yancheng |
 | 新增自定义算子契约读取：复用 `config/customop` 模板并在其 `io` 增加 `output_dtypes`，为 TensorFlow 未注册的算子提供输出 dtype，作为跨边界证据并记入 manifest | 2026-12-07 | @zcode |
+| `--granularity target` 接入模型导出：读取模型旁的通信算子描述文件，按描述改写 caller/callee 两侧并独立复核后写出；`--plan-only` 保留只导出计划与审计文件的路径，`--call-option` 为描述里的选项属性提供整数 | 2026-12-15 | @zcode |

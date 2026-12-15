@@ -136,13 +136,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan = draft.validated(report)
     model = draft.model
 
-    # Step 5: target planning stops at the operator-independent contract.
+    # Step 5: plan the calls, then rewrite and recheck both sides. With
+    # --plan-only a target run stops at the operator-independent plan.
+    plan_only = granularity is SplitGranularity.TARGET and cli.get_plan_only()
     try:
         inserter = CommunicationInserter(granularity)
-        if granularity is SplitGranularity.TARGET:
+        if plan_only:
             communication = inserter.plan(model, plan, custom_ops=custom_ops)
         else:
-            connected = inserter.insert(model, plan, custom_ops=custom_ops)
+            connected = inserter.insert(
+                model, plan, custom_ops=custom_ops, options=cli.get_call_options()
+            )
     except (
         CommunicationContractError,
         CommunicationCapabilityError,
@@ -158,7 +162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Step 6: publish the validated artifacts atomically.
     output = cli.get_output()
     try:
-        if granularity is SplitGranularity.TARGET:
+        if plan_only:
             write_communication_plan(model, plan, output, communication=communication)
         else:
             write_partitioned_model(

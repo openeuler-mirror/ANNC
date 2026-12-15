@@ -54,7 +54,7 @@ write_partitioned_model(model, plan, output_dir, connected=connected)
 
 ### 3.3 产物
 
-`--granularity target` 通过 `write_communication_plan(model, validated, output_dir, communication=plan)` 复核并写出 [v3 计划和审计文件](communication/target-plan.md)，清单固定记录 `split_granularity="target"` 和 `states.models_generated=false`。写出器复用切分绑定的源图自定义算子契约，也接受显式的 `custom_ops`。两者同时提供时摘要须一致。实际用于复核的契约记录在清单中。两条写出路径均使用独立创建的随机暂存目录，并在同一文件系统内原子发布。下图展示默认 `region` 路径。
+`--granularity target` 默认与 `region` 一样走 `write_partitioned_model()`：传入的是按通信算子描述文件改写出的两侧模型，清单的 `communication` 带 `kind: "target"`。加 `--plan-only` 时改走 `write_communication_plan(model, validated, output_dir, communication=plan)`，复核并只写出 [v3 计划和审计文件](communication/target-plan.md)，清单固定记录 `split_granularity="target"` 和 `states.models_generated=false`。该写出器复用切分绑定的源图自定义算子契约，也接受显式的 `custom_ops`；两者同时提供时摘要须一致，实际用于复核的契约记录在清单中。两条写出路径均使用独立创建的随机暂存目录，并在同一文件系统内原子发布。下图展示默认 `region` 路径。
 
 ```text
 out-connected/

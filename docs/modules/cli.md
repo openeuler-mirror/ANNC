@@ -52,7 +52,9 @@ related:
 | `--skip-finerank-filter` | 否 | 跳过[精排分支提取](partition/README.md#32-graphpartitioner)，保留全局剪枝。回放映射后的完整图 SPEC 时加此选项。 |
 | `--op-affinity PATH` | 否 | 覆盖包内算子亲和策略的 JSON，仅与 `-g scope` 搭配。 |
 | `--custom-ops PATH` | 否 | TensorFlow 未注册算子的 customop 契约：`PATH` 为单个契约文件或契约目录；缺省读取被切分模型同目录的 `customop/`（未给 `--merge` 时即 `SAVED_MODEL` 同目录），两种来源都可缺省。 |
-| `--granularity {region,target}` | 否 | 默认 `region` 导出连接模型，`target` 导出[通信计划](communication/target-plan.md)和审计文件。 |
+| `--granularity {region,target}` | 否 | 默认 `region` 按区域调用改写并导出两侧模型；`target` 把每个非 host 目标整体作为一次调用，按模型旁的[通信算子描述文件](communication/call-op-spec.md)改写并导出两侧模型，见 [target 粒度调用导出](communication/target.md)。 |
+| `--plan-only` | 否 | 仅配合 `--granularity target`：只导出算子无关的[通信计划](communication/target-plan.md)和审计文件，不读描述文件，也不生成模型。 |
+| `--call-option TARGET=INT` | 否 | 为某个非 host 目标提供一个整数，供调用算子描述里 `option` 来源的属性取值，如 `gpu=8`；可重复，每个目标至多一次。仅配合 `--granularity target`，且不能与 `--plan-only` 同用。 |
 | `-o`、`--output DIR` | 是 | 产物目录；每次运行原子发布一份完整结果。 |
 | `-v`、`--verbose` | 否 | 可重复；`-v` 输出 INFO，`-vv` 输出 DEBUG。 |
 | `-V`、`--version` | 否 | 输出版本号并退出。 |
@@ -73,8 +75,8 @@ related:
 2. `SavedModelReader().read()` 静态读取模型；`CustomOpCatalog.discover()` 加载自定义算子契约，契约不合法时以 `PartitionSpecError` 退出。
 3. `GraphPartitioner().plan(..., prune_dead=True)` 先按公开接口剪枝，再按需提取规划分支，将解析后的设备归属映射回活跃图。
 4. `PartitionValidator().validate()` 独立重算；存在 error 时在通信前终止。
-5. `region` 调用 `insert()` 生成和复核连接模型。`target` 调用 `plan()` 生成和复核计划。
-6. 分别通过 `write_partitioned_model()` 或 `write_communication_plan()` 原子发布，成功后调用 `emit_result()`。
+5. 两种粒度都调用 `insert()`：`region` 生成并复核按区域调用的连接模型；`target` 读取描述文件，生成[算子无关的计划](communication/target-plan.md)，按描述改写两侧并复核。`--plan-only` 时 `target` 只调用 `plan()`，止于计划。
+6. 通过 `write_partitioned_model()` 原子发布模型与审计文件；`--plan-only` 时通过 `write_communication_plan()` 只发布计划与审计文件。成功后调用 `emit_result()`。
 
 ### 可选 Sketch 二进制
 
@@ -116,7 +118,8 @@ python -m annc_partition saved_model.pb -g sketch-v2 \
 
 ## 4. 不变量与跨模块约束
 
-- 参数来源互斥：`-c` 与 `-g` 恰好提供一个；`--hardware` 与 `--op-affinity` 仅配合 `-g scope` 使用。
+- 参数来源互斥：`-c` 与 `-g` 恰好提供一个；`--hardware` 与 `--op-affinity` 仅配合 `-g scope` 使用；`--plan-only` 与 `--call-option` 仅配合 `--granularity target`，且两者互斥。
+- `--granularity target` 不带 `--plan-only` 时必须有描述文件：模型旁的 `callcontract/target.json` 缺失即报错，不退回任何内置算子名。
 - `--custom-ops` 对配置与启发式两种来源都生效；它与同目录的缺省 `customop/` 只能二选一，显式路径优先。
 - `--heuristic` 的取值来自 `partition.BUILTIN_HEURISTICS`，新增启发式通过注册表扩展，CLI 不维护独立名单。
 - 参数解析成功后立即配置日志；`src/annc_partition` 内只通过 `common/log.py` 输出，禁止 `print` 与自建 handler。
@@ -135,7 +138,7 @@ python -m annc_partition saved_model.pb -g sketch-v2 \
 
 | 测试文件 | 覆盖内容 |
 |---|---|
-| `tests/test_cli.py` | 选项解析、互斥与必填、访问器、`-v` 分级、退出码、stdout/stderr 契约。 |
+| `tests/test_cli.py` | 选项解析、互斥与必填、访问器、`-v` 分级、退出码、stdout/stderr 契约；`--call-option` 与 `--plan-only` 的解析与误用；`--granularity target` 的端到端：按描述导出两侧模型与 I/O 文件且可复现，`--plan-only` 只导出计划，缺描述文件或缺选项时退出码 `2` 且不留输出目录。 |
 | `tests/test_log.py` | `[annc]` 格式、级别映射、`configure()` 与 `emit_result()`。 |
 | `tests/test_scope_cli.py`、`tests/test_sketch.py` | Sketch 参数透传、种子选择开关、来源记录和配置回放。 |
 | `tests/test_custom_ops.py` | `--custom-ops` 解析、同目录 `customop/` 的查找、契约出错时的退出码与输出原子性。 |

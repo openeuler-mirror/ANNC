@@ -25,7 +25,7 @@ related:
 - 输出：改写后的 caller/callee 模型、每个模型旁的 I/O 文件与复核报告。
 - 边界：本包只做静态改写与复核，不加载、不执行图；描述文件不描述 TensorFlow 算子 ABI，也不表示这些算子已注册。
 
-本页随实现分步落地。当前已实现描述文件的完整读取、I/O 文件的渲染与落盘、caller 与 callee 两侧的改写（§3.10），以及两侧的复核（§3.11）；命令行接线随后续变更补齐，届时同步本页。
+本页描述的链路已完整落地：描述文件的读取（§3.6–§3.9）、两侧的改写（§3.10）、两侧的复核（§3.11）与命令行接线（§3.12）。
 
 ## 2. 目录与关键文件
 
@@ -200,6 +200,24 @@ callee 侧的规则：
 
 - 复核不改图、不加载图，只读取改写结果；每条诊断同时带 `code`、`subject` 与说明。
 
+### 3.12 命令行接线
+
+`CommunicationInserter(granularity).insert(model, validated, custom_ops=..., options=...)` 是两种粒度共用的入口，命令行在两种粒度下都调用它：
+
+- `region`：按区域调用改写并复核，行为与以前一致；传入描述或选项是契约错误。
+- `target`：先读模型旁的描述文件（缺失即报错，不退回任何内置名字），生成算子无关的计划并复核，再按 §3.10 改写两侧、按 §3.11 复核，返回绑定报告的 `ConnectedPlan`，由 `output/` 写出两侧模型。`options` 为每个非 host 目标提供一个整数：描述需要而未提供，或提供了没有调用的目标，都是契约错误。
+
+```bash
+# 模型旁需要有 callcontract/target.json；描述含 option 来源的属性时必须给 --call-option
+annc-partition SAVED_MODEL -g scope --hardware hardware.json --granularity target \
+  --call-option gpu=8 -o out
+# 只导出算子无关的计划与审计文件：不读描述文件，也不生成模型
+annc-partition SAVED_MODEL -g scope --hardware hardware.json --granularity target \
+  --plan-only -o out
+```
+
+`--call-option TARGET=INT` 可重复，每个目标至多一次，仅配合 `--granularity target`，且不能与 `--plan-only` 同用。选项的完整说明见 [cli.md](../cli.md)。
+
 ## 4. 不变量与跨模块约束
 
 - 描述文件是算子名、属性名、节点名与设备信息的唯一来源；本包的 Python 代码不拼写其中任何一项。
@@ -231,6 +249,7 @@ callee 侧的规则：
 |---|---|
 | `tests/target_fixtures.py` | 合成模型、planner 产出的计划与从描述里读出来的名字，改写与复核的测试共用；不是测试模块。 |
 | `tests/test_target_connected.py` | caller 复核：改写结果零错误；计划被校验器拒绝、调用 id 无法命名节点、换了别的描述、选项整数不同、计划携带 endpoint；目标集合不符与模型解码失败；调用节点的算子、输入、属性集合与取值；残留节点、消费者改接与悬空引用；控制边；`SignatureDef` 与 I/O 文件的名字、形式与逐值内容。callee 复核：换了别的描述；缺少调用节点与输出生产者、残留 host 节点、消费者没有改读扇出节点、入口链每个节点的算子/设备/输入/属性、外部控制输入；`SignatureDef` 与 I/O 文件。 |
+| `tests/test_target_communication.py`、`tests/test_cli.py` | 门面 `insert()` 在 target 粒度下规划、改写、复核与检查选项；命令行端到端：按描述导出两侧模型与 I/O 文件且可复现，`--plan-only` 只导出计划，缺描述或缺选项时退出码 `2` 且不留输出目录。 |
 | `tests/test_target_transform.py` | caller 改写：调用节点的输入与属性、消费者改接、控制边合并、公开输入重建、I/O 文件内容、与区域粒度 caller 的对照、确定性与输入不变、显式描述优先、缺描述与缺选项时拒绝、无法物化的计划被拒绝。callee 改写：入口链的节点与属性、输入改接到扇出端口、I/O 文件内容、多端口张量的后缀标注、无数据输入时省略入口链，以及不属于该目标的节点、错位的控制边、不在 callee 上的输出与入口节点重名被拒绝。 |
 | `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝；根、入口链与 I/O 节的字段与槽位规则，整份描述从内存与文件加载，路径诊断，模型旁描述的发现与显式覆盖；I/O 文件按描述的模板渲染（列表槽位、`each`、重复槽位、字面量原样、规范字节）。 |
 
