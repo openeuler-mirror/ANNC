@@ -2,7 +2,8 @@
 
 Every name and value here is synthetic. What the description is expected to
 hold is read back from its JSON fixture, and rejection cases mutate that
-fixture.
+fixture. Reading a description checks dtype names with TensorFlow, so only the
+strict JSON cases run where TensorFlow is not installed.
 """
 
 from __future__ import annotations
@@ -15,8 +16,6 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-
-from tensorflow.core.framework import node_def_pb2
 
 from annc_partition.common.errors import CommunicationContractError, stable_json_bytes
 from annc_partition.communication.target.op_spec import (
@@ -60,6 +59,16 @@ from tests.op_spec_fixture import (
     load_call_op_spec,
     write_call_op_spec,
 )
+
+try:
+    import tensorflow  # noqa: F401
+
+    HAS_TF = True
+except ImportError:
+    HAS_TF = False
+
+if HAS_TF:
+    from tensorflow.core.framework import node_def_pb2
 
 #: Attribute names of the synthetic call node, by the role they carry.
 DTYPES, TENSORS, ROUTE, OPTION = "InTypes", "Fields", "RouteKey", "Size"
@@ -110,6 +119,7 @@ def _call(inputs=(), outputs=(), caller="cpu", callee="gpu"):
     )
 
 
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class OpSpecCodecTests(unittest.TestCase):
     """A value goes into a NodeDef attribute and comes back unchanged."""
 
@@ -250,6 +260,7 @@ def _io(mutator, filename=SYNTHETIC["io_file"]["filename"]):
     return _synthetic(edit)
 
 
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class IoFileSpecTests(unittest.TestCase):
     """The file written next to each exported model is described, not spelled."""
 
@@ -366,6 +377,7 @@ class IoFileSpecTests(unittest.TestCase):
                 CommunicationOpSpec.load(path)
 
 
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class OpSpecLoadTests(unittest.TestCase):
     """A whole description reads back as written, whichever way it came in."""
 
@@ -433,6 +445,7 @@ class OpSpecLoadTests(unittest.TestCase):
         self.assertTrue(fanout["Strict"].is_literal)
 
 
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class OpSpecStructureTests(unittest.TestCase):
     """The root and the entry chain hold exactly their declared fields."""
 
@@ -626,6 +639,7 @@ class OpSpecStructureTests(unittest.TestCase):
         self.assertIsNone(spec.entry.fanout.attributes[0].suffix)
 
 
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class OpSpecFileTests(unittest.TestCase):
     """A description file is read strictly, and its path leads every diagnostic."""
 
@@ -699,6 +713,7 @@ class OpSpecFileTests(unittest.TestCase):
             CommunicationOpSpec.load(self.path)
 
 
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class OpSpecDiscoveryTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -745,6 +760,7 @@ class OpSpecDiscoveryTests(unittest.TestCase):
         self.assertEqual((spec.path, spec.sha256), (str(path), load_call_op_spec().sha256))
 
 
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class OpSpecCallNodeTests(unittest.TestCase):
     """The call node holds exactly its fields, and each attribute one way to get a value."""
 
@@ -982,6 +998,7 @@ class OpSpecCallNodeTests(unittest.TestCase):
                 self.assertEqual(described.const, normalised)
 
 
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class OpSpecModelTests(unittest.TestCase):
     """The description is an immutable value whose identity is its content."""
 
@@ -1054,6 +1071,7 @@ class OpSpecModelTests(unittest.TestCase):
         self.assertNotEqual(first.sha256, _spec(*relabelled).sha256)
 
 
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class OpSpecValueTests(unittest.TestCase):
     """Each described attribute takes its value from the call it is written for."""
 
@@ -1144,6 +1162,7 @@ class OpSpecValueTests(unittest.TestCase):
         self.assertEqual(option_values_from(self._without_option(), calls, {}), {"gpu": {}})
 
 
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
 class IoFileRenderingTests(unittest.TestCase):
     """The I/O file of a model is its description's template with the slots filled."""
 
