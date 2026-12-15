@@ -41,6 +41,9 @@ class ConnectedModel:
     collections_removed: tuple[str, ...]
     boundary_inputs: tuple[str, ...]
     call_ids: tuple[str, ...]
+    #: Names of the call nodes a rewrite generated on this side; empty where
+    #: the plan already names them.
+    call_nodes: tuple[str, ...] = ()
     #: The JSON file written next to this model, for the runtime that serves
     #: it: its file name and its content, both described by the operator
     #: description.
@@ -56,6 +59,8 @@ class ConnectedModel:
             "boundary_inputs": list(self.boundary_inputs),
             "call_ids": list(self.call_ids),
         }
+        if self.call_nodes:
+            payload["call_nodes"] = list(self.call_nodes)
         if self.io_file is not None:
             name, content = self.io_file
             payload["io_file_name"] = name
