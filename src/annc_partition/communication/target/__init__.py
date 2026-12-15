@@ -31,6 +31,7 @@ from .op_spec import (
     option_values_from,
 )
 from .transform import TargetCallTransformer
+from .validate_connected import TargetCallConnectedValidator
 
 __all__ = [
     "AttributeSpec",
@@ -48,6 +49,7 @@ __all__ = [
     "TargetCommunicationPlan",
     "TargetCommunicationPlanValidator",
     "TargetCommunicationPlanner",
+    "TargetCallConnectedValidator",
     "TargetCallTransformer",
     "TensorConsumerRef",
     "io_file_bytes",

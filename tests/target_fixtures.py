@@ -8,6 +8,7 @@ planner in the tree hands over.
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 
 from tensorflow.core.protobuf import saved_model_pb2
 
@@ -135,6 +136,24 @@ def sides(connected):
     caller, caller_meta = side(connected, "cpu")
     callee, callee_meta = side(connected, "gpu")
     return caller, caller_meta, callee, callee_meta
+
+
+def edited(model, edit):
+    """A copy of one rewritten model whose graph ``edit`` has tampered with."""
+    saved_model = saved_model_pb2.SavedModel()
+    saved_model.ParseFromString(model.saved_model_bytes)
+    meta = saved_model.meta_graphs[0]
+    edit({node.name: node for node in meta.graph_def.node}, meta)
+    return replace(
+        model, saved_model_bytes=saved_model.SerializeToString(deterministic=True)
+    )
+
+
+def drop(meta, name):
+    """Remove one node from a MetaGraphDef."""
+    kept = [node for node in meta.graph_def.node if node.name != name]
+    del meta.graph_def.node[:]
+    meta.graph_def.node.extend(kept)
 
 
 def suffixed(*tensors):
