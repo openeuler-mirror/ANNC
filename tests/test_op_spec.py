@@ -1,4 +1,4 @@
-"""Operator description: the vocabulary a description is written in.
+"""Operator description: vocabulary, model, value resolution and the AttrValue codec.
 
 Every name and value in this module is synthetic; none of them mirrors a
 deployed operator.
@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import re
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
 
 from tensorflow.core.framework import node_def_pb2
 
@@ -20,16 +22,84 @@ from annc_partition.communication.target.op_spec import (
     LIST_STRING,
     LIST_TYPE,
     PROTOS,
+    SCHEMA_VERSION,
+    SPEC_KIND,
     STRING,
     TYPE,
+    AttributeSpec,
+    CallOpSpec,
+    CommunicationOpSpec,
+    EntryNodeSpec,
+    EntrySpec,
+    IoFileSpec,
     append_suffix,
+    attribute_value,
+    boundary_value,
     call_node_name,
     decode_standard_json,
+    derived_value,
     is_node_name,
+    option_values_from,
     read_attr,
     render_template,
+    resolve_options,
     set_attr,
 )
+
+#: Attribute names of the synthetic call node, by the role they carry.
+DTYPES, TENSORS, ROUTE, OPTION = "InTypes", "Fields", "RouteKey", "Size"
+INPUTS = (("float32", "a:0", None), ("int32", "b:1", (-1, 4)))
+OUTPUTS = (("float32", "c:0", None),)
+
+
+def _described():
+    """The call-node attributes of the synthetic description, one per way to get a value."""
+    return (
+        AttributeSpec(DTYPES, LIST_TYPE, source="input_dtypes"),
+        AttributeSpec("OutTypes", LIST_TYPE, source="output_dtypes"),
+        AttributeSpec(TENSORS, LIST_STRING, source="input_tensors", suffix="@1"),
+        AttributeSpec("Shapes", LIST_SHAPE, source="input_shapes"),
+        AttributeSpec(ROUTE, STRING, template="{callee}_unit"),
+        AttributeSpec("SourceKey", STRING, template="{caller}"),
+        AttributeSpec(OPTION, INT, source="option"),
+        AttributeSpec("Mode", STRING, const="unit"),
+    )
+
+
+def _spec(*attributes):
+    """A description built in memory around the given call-node attributes."""
+    head = EntryNodeSpec(
+        name="entry/request", op="Placeholder", device=None, inputs=(),
+        outputs_per_input=False, attributes=(),
+    )
+    fanout = EntryNodeSpec(
+        name="entry/unpack", op="ExampleMergeOp", device=None,
+        inputs=("entry/request",), outputs_per_input=True, attributes=(),
+    )
+    return CommunicationOpSpec(
+        kind=SPEC_KIND,
+        call_op=CallOpSpec(
+            op_type="UnitCallOp", node_name_prefix="unit/call/", attributes=attributes
+        ),
+        entry=EntrySpec(nodes=(head, fanout)),
+        io_file=IoFileSpec(filename="io.json", document="{}"),
+    )
+
+
+def _by_name(spec, name):
+    return next(item for item in spec.call_op.attributes if item.name == name)
+
+
+def _call(inputs=(), outputs=(), caller="cpu", callee="gpu"):
+    def tensor(item):
+        return SimpleNamespace(dtype=item[0], tensor=item[1], shape=item[2])
+
+    return SimpleNamespace(
+        caller=caller,
+        callee=callee,
+        inputs=tuple(map(tensor, inputs)),
+        outputs=tuple(map(tensor, outputs)),
+    )
 
 
 class OpSpecCodecTests(unittest.TestCase):
@@ -155,6 +225,178 @@ class OpSpecJsonTests(unittest.TestCase):
         self._refused(b"{bad", "unit.json is not valid JSON")
         self._refused(b"\xff\xfe", "unit.json is not valid JSON")
         self._refused(b"\xef\xbb\xbf{}", "unit.json is not valid JSON")
+
+
+class OpSpecModelTests(unittest.TestCase):
+    """The description is an immutable value whose identity is its content."""
+
+    def test_to_json_dict_is_keyed_by_attribute_name(self):
+        payload = _spec(*_described()).to_json_dict()
+        self.assertEqual(
+            set(payload), {"schema_version", "kind", "call_op", "entry", "io_file"}
+        )
+        self.assertEqual((payload["schema_version"], payload["kind"]), (SCHEMA_VERSION, SPEC_KIND))
+        attributes = payload["call_op"]["attributes"]
+        self.assertEqual(
+            attributes[TENSORS],
+            {"proto": LIST_STRING, "source": "input_tensors", "suffix": "@1"},
+        )
+        self.assertEqual(attributes["Mode"], {"proto": STRING, "const": "unit"})
+        self.assertEqual(attributes[ROUTE], {"proto": STRING, "template": "{callee}_unit"})
+        self.assertEqual(
+            [node["name"] for node in payload["entry"]["nodes"]],
+            ["entry/request", "entry/unpack"],
+        )
+        self.assertEqual(payload["io_file"], {"filename": "io.json", "document": {}})
+
+    def test_a_literal_keeps_its_presence_and_lists_become_json(self):
+        spec = _spec(
+            AttributeSpec("Rank", LIST_SHAPE, const=(None, (2,))),
+            AttributeSpec("Names", LIST_STRING, const=()),
+            AttributeSpec("Unit", STRING, const=""),
+        )
+        attributes = spec.to_json_dict()["call_op"]["attributes"]
+        self.assertEqual(attributes["Rank"], {"proto": LIST_SHAPE, "const": [None, [2]]})
+        self.assertEqual(attributes["Names"], {"proto": LIST_STRING, "const": []})
+        self.assertEqual(attributes["Unit"], {"proto": STRING, "const": ""})
+
+    def test_entry_chain_roles_and_optional_fields(self):
+        spec = _spec()
+        self.assertIs(spec.entry.head, spec.entry.nodes[0])
+        self.assertIs(spec.entry.fanout, spec.entry.nodes[1])
+        head, fanout = spec.to_json_dict()["entry"]["nodes"]
+        self.assertEqual(head, {"name": "entry/request", "op": "Placeholder", "attributes": {}})
+        self.assertEqual(
+            fanout,
+            {
+                "name": "entry/unpack",
+                "op": "ExampleMergeOp",
+                "inputs": ["entry/request"],
+                "outputs": {"per": "input"},
+                "attributes": {},
+            },
+        )
+        placed = EntryNodeSpec(
+            name="entry/bundle",
+            op="Pack",
+            device="/job:unit/device:CPU:0",
+            inputs=("entry/request",),
+            outputs_per_input=False,
+            attributes=(AttributeSpec("N", INT, const=1),),
+        )
+        self.assertEqual(
+            placed.to_json_dict(),
+            {
+                "name": "entry/bundle",
+                "op": "Pack",
+                "device": "/job:unit/device:CPU:0",
+                "inputs": ["entry/request"],
+                "attributes": {"N": {"proto": INT, "const": 1}},
+            },
+        )
+        self.assertEqual(
+            IoFileSpec(filename="io.json", document='{"format": 1}').to_json_dict(),
+            {"filename": "io.json", "document": {"format": 1}},
+        )
+
+    def test_sha256_is_the_identity_of_the_content_not_the_path(self):
+        first = _spec(*_described())
+        self.assertEqual(first.sha256, replace(first, path="elsewhere.json").sha256)
+        self.assertEqual(first.sha256, _spec(*_described()).sha256)
+        relabelled = tuple(
+            replace(item, const="other") if item.is_literal else item for item in _described()
+        )
+        self.assertNotEqual(first.sha256, _spec(*relabelled).sha256)
+
+
+class OpSpecValueTests(unittest.TestCase):
+    """Each described attribute takes its value from the call it is written for."""
+
+    def setUp(self):
+        self.spec = _spec(*_described())
+        self.size = _by_name(self.spec, OPTION)
+
+    def _without_option(self):
+        """The description with every option-sourced call attribute removed."""
+        kept = tuple(item for item in self.spec.call_op.attributes if item.source != "option")
+        return replace(self.spec, call_op=replace(self.spec.call_op, attributes=kept))
+
+    def test_each_attribute_derives_its_value_from_the_call(self):
+        call = _call(INPUTS, OUTPUTS)
+        from_boundary = {
+            "input_dtypes": ("float32", "int32"),
+            "output_dtypes": ("float32",),
+            "input_tensors": ("a:0", "b:1"),
+            "input_shapes": (None, (-1, 4)),
+        }
+        for item in self.spec.call_op.attributes:
+            with self.subTest(attribute=item.name):
+                value = attribute_value(call, item, 8)
+                if item.is_literal:
+                    self.assertEqual(value, item.const)
+                elif item.template is not None:
+                    wanted = item.template.replace("{caller}", "cpu").replace("{callee}", "gpu")
+                    self.assertEqual(value, wanted)
+                elif item.source == "option":
+                    self.assertEqual(value, 8)
+                else:
+                    wanted = from_boundary[item.source]
+                    if item.suffix:
+                        wanted = tuple(append_suffix(tensor, item.suffix) for tensor in wanted)
+                    self.assertEqual(value, wanted)
+
+    def test_the_option_value_must_be_a_64_bit_integer(self):
+        for bad in (None, True, "8", 8.0, 2**63, -2**63 - 1):
+            with self.subTest(value=bad), self.assertRaisesRegex(
+                CommunicationContractError,
+                f"option {self.size.name!r} for target 'gpu' must be supplied "
+                "as a 64-bit integer",
+            ):
+                attribute_value(_call(), self.size, bad)
+        self.assertEqual(attribute_value(_call(), self.size, -2**63), -2**63)
+
+    def test_boundary_values(self):
+        call = _call(INPUTS, OUTPUTS)
+        self.assertEqual(boundary_value(call, "input_tensors"), ("a:0", "b:1"))
+        self.assertEqual(derived_value(call, "input_tensors", "@1"), ("a:0@1", "b:1@1"))
+        self.assertEqual(derived_value(call, "input_tensors", None), ("a:0", "b:1"))
+        with self.assertRaisesRegex(
+            CommunicationContractError, "unsupported boundary source 'mood'"
+        ):
+            boundary_value(call, "mood")
+
+    def test_resolve_options_returns_exactly_what_is_declared(self):
+        name = self.size.name
+        call = _call()
+        self.assertEqual(resolve_options(self.spec, call, {"gpu": {name: 8}}), {name: 8})
+        for supplied, message in (
+            (None, "must be supplied as a 64-bit integer"),
+            ({"gpu": {name: True}}, "must be supplied as a 64-bit integer"),
+            ({"gpu": {name: 2**63}}, "must be supplied as a 64-bit integer"),
+            (
+                {"gpu": {name: 8, "extra": 1}},
+                "options for target 'gpu' contain attributes the description does not "
+                "source from options: extra",
+            ),
+            ({"gpu": {name: 8}, "other": {name: 1}}, "options contain undeclared targets: other"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(
+                CommunicationContractError, message
+            ):
+                resolve_options(self.spec, call, supplied)
+        without = self._without_option()
+        self.assertEqual(resolve_options(without, call, None), {})
+        self.assertEqual(resolve_options(without, call, {"gpu": {}}), {})
+
+    def test_one_integer_per_target_becomes_the_options(self):
+        name = self.size.name
+        calls = (SimpleNamespace(callee="gpu"), SimpleNamespace(callee="gpu"))
+        self.assertEqual(option_values_from(self.spec, calls, {"gpu": 8}), {"gpu": {name: 8}})
+        with self.assertRaisesRegex(
+            CommunicationContractError, "target 'gpu' has no caller-supplied integer"
+        ):
+            option_values_from(self.spec, calls, {})
+        self.assertEqual(option_values_from(self._without_option(), calls, {}), {"gpu": {}})
 
 
 if __name__ == "__main__":

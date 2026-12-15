@@ -24,13 +24,13 @@ related:
 - 输出：改写后的 caller/callee 模型、每个模型旁的 I/O 文件与复核报告。
 - 边界：本包只做静态改写与复核，不加载、不执行图；描述文件不描述 TensorFlow 算子 ABI，也不表示这些算子已注册。
 
-本页随实现分步落地。当前已实现描述文件的词表（§3）；描述模型、加载、I/O 文件渲染、图重写与复核随后续变更补齐，届时同步本页。
+本页随实现分步落地。当前已实现描述文件的词表、描述模型与属性取值（§3）；从文件加载、I/O 文件渲染、图重写与复核随后续变更补齐，届时同步本页。
 
 ## 2. 目录与关键文件
 
 | 文件 | 角色 |
 |---|---|
-| `target/op_spec.py` | 通信算子描述的唯一读者。当前提供描述文件的词表：AttrValue 编解码、节点名规则、模板占位符与严格 JSON 解码。 |
+| `target/op_spec.py` | 通信算子描述的唯一读者。当前提供描述文件的词表、描述模型与属性取值。 |
 
 ## 3. 公共接口
 
@@ -59,27 +59,68 @@ related:
 - `render_template(template, caller=..., callee=...)`：把 `{caller}`、`{callee}` 原样替换为本次调用的两个 target，没有转义写法，其余字符不特殊。
 - `append_suffix(tensor, suffix)`：在完整的 `node:port` 之后原样追加后缀，`a:1` 因此与 `a` 的端口保持区分。
 
-### 3.3 严格 JSON
+### 3.3 描述模型
+
+`CommunicationOpSpec` 是一份读入内存的描述，由以下不可变结构组成：
+
+| 结构 | 字段 | 含义 |
+|---|---|---|
+| `CommunicationOpSpec` | `kind`、`call_op`、`entry`、`io_file`、`path`、`sha256` | 一份描述。`sha256` 是 `to_json_dict()` 规范字节的哈希，与文件路径无关。 |
+| `CallOpSpec` | `op_type`、`node_name_prefix`、`attributes` | caller 侧的调用算子与生成节点名的约定。 |
+| `AttributeSpec` | `name`、`proto`、`const`、`source`、`template`、`suffix` | 一个属性：占哪种 AttrValue 字段，以及唯一的取值方式（§3.4）。 |
+| `EntrySpec` | `nodes` | callee 侧入口链。`head` 是无输入的链头，`fanout` 是逐输入扇出的节点。 |
+| `EntryNodeSpec` | `name`、`op`、`device`、`inputs`、`outputs_per_input`、`attributes` | 入口链上的一个节点。 |
+| `IoFileSpec` | `filename`、`document` | 导出模型旁的 JSON 文件：文件名与作为规范文本保存的内容模板。 |
+
+- `AttributeSpec.is_literal` 为真表示字面量（`const`）；否则 `source` 与 `template` 二选一。
+- `to_json_dict()` 回到描述的 JSON 形状：属性以名为键，元组写成数组，shape 的未知秩与未知维度写成 `null`，可选字段缺省时不出现。
+
+### 3.4 属性取值
+
+`attribute_value(call, spec, option_value)` 给出一个属性在一次调用上的值。`call` 只需提供 `caller`、`callee`、`inputs` 与 `outputs`，其元素带 `dtype`、`tensor`、`shape`。
+
+| 写法 | 取值 |
+|---|---|
+| `const` | 字面量原样。 |
+| `source = input_dtypes` / `output_dtypes` | `call.inputs` / `call.outputs` 各张量的 dtype 名。 |
+| `source = input_tensors` | `call.inputs` 各张量的规范化 `node:port`；带 `suffix` 时逐个追加。 |
+| `source = input_shapes` | `call.inputs` 各张量的 shape，未知秩为 `None`。 |
+| `template` | `{caller}`、`{callee}` 换成本次调用的两个 target。 |
+| `source = option` | 调用方为该 callee 提供的一个 64 位整数（§3.5）；没有默认值。 |
+
+`boundary_value(call, source)` 与 `derived_value(call, source, suffix)` 是其中边界来源的部分。
+
+### 3.5 选项
+
+`option` 来源的属性没有默认值。调用方通过 `options` 提供恰好是描述所声明的那些整数，形如 `{"<callee>": {"<属性名>": <整数>}}`。
+
+- `resolve_options(op_spec, call, options)`：返回这次调用声明的选项。缺失、布尔、超出 64 位、多出的属性名或 target 都抛 `CommunicationContractError`，不回退到任何猜测值。
+- `option_values_from(op_spec, calls, values)`：只掌握“每个 target 一个整数”的调用方用它换算出每次调用的 `options`；描述没有 `option` 属性时得到空对象。
+
+### 3.6 严格 JSON
 
 `decode_standard_json(raw, label)` 解码 UTF-8 JSON 字节，拒绝同一对象内重复的键，拒绝 `NaN`、`Infinity` 与 `-Infinity`；任何不合法之处都抛 `CommunicationContractError`，消息以 `label` 开头。
 
 ## 4. 不变量与跨模块约束
 
 - 描述文件是算子名、属性名、节点名与设备信息的唯一来源；本包的 Python 代码不拼写其中任何一项。
+- 描述是不可变值；它的身份是内容的哈希，与读取它的路径无关。
 - 写入与读回保持同形：列表读回为元组，未知的秩与维度读回为 `None`，不补造维度。
+- `option` 来源的属性没有默认值，缺失即为契约错误。
 - 节点名规则与 dtype 名称都取自 TensorFlow，本包不另存一份。
 - 测试与示例只使用合成的算子、属性与节点名。
 
 ## 5. 修改与扩展指引
 
 - 新增一种 `proto`：同步 `PROTOS`、`_PROTO_FIELDS`、`set_attr` 与 `read_attr`，并在 `tests/test_op_spec.py` 的往返用例里加上它。
+- 新增一种取值来源：同步 `SOURCES`、`boundary_value` 与本页 §3.4。
 - 节点名规则随 TensorFlow 版本变化时，更新 `NODE_NAME_PATTERN` 与它的正反例。
 
 ## 6. 测试与验证
 
 | 测试文件 | 覆盖内容 |
 |---|---|
-| `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝。 |
+| `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算。 |
 
 ```bash
 python -m unittest tests.test_op_spec -v

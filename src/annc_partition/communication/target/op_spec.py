@@ -1,26 +1,47 @@
-"""Communication operator description: the vocabulary a description is written in.
+"""Communication operator description: the planner-side JSON contract for this stage.
 
-At ``target`` granularity the planner hands this stage an operator-independent
-plan plus one JSON file that names everything this stage materialises: the
-caller-side operator and its attributes, the generated node-name convention
-and the callee-side entry chain. No code in this package spells an operator,
-attribute or node name of its own; the description is the only place they
-live, and this module is its only reader.
+Upstream hands this stage an operator-independent plan plus one JSON file that
+names everything this stage materialises: the caller-side operator and its
+attributes, the generated node-name convention, and the callee-side entry
+chain (node names, operators, devices, literal attributes and which boundary
+facts feed each derived one). No code in this package spells an operator,
+attribute or node name, a device, a template or a suffix rule; this module is
+the description's only reader.
 
-The parts that need nothing else come first: the AttrValue fields a described
-attribute may occupy and how a value goes in and comes back out, the
-TensorFlow node-name rule, the two placeholders of a template, and JSON
-decoding that refuses a repeated key or a non-standard number.
+An attribute is described the same way on the call node and on an entry-chain
+node: the AttrValue field (``proto``) it occupies and exactly one way to get
+its value.
+
+``const``
+    A literal typed by ``proto``.
+``source``
+    A boundary role: ``input_dtypes`` / ``output_dtypes`` are the dtype names
+    of the ordered call inputs / outputs, ``input_tensors`` their canonical
+    ``node:port`` (optionally with a ``suffix`` appended to every entry) and
+    ``input_shapes`` their shapes with ``null`` for an unknown rank. On the
+    call node only, ``option`` is one 64-bit integer the caller supplies per
+    target; never a default.
+``template``
+    A string whose ``{caller}`` and ``{callee}`` are replaced by the call's
+    two targets.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Mapping
 
-from annc_partition.common.errors import CommunicationContractError
+from annc_partition.common.errors import (
+    CommunicationContractError,
+    stable_json_bytes,
+)
 from annc_partition.communication.tensors import tensor_shape_proto
+
+SCHEMA_VERSION = 4
+SPEC_KIND = "target_call"
 
 TYPE = "type"
 INT = "int"
@@ -42,6 +63,16 @@ _PROTO_FIELDS = {
     LIST_SHAPE: "list",
 }
 
+INPUT_DTYPES = "input_dtypes"
+OUTPUT_DTYPES = "output_dtypes"
+INPUT_TENSORS = "input_tensors"
+INPUT_SHAPES = "input_shapes"
+OPTION = "option"
+#: Where a sourced attribute takes its value from.
+SOURCES = (INPUT_DTYPES, OUTPUT_DTYPES, INPUT_TENSORS, INPUT_SHAPES, OPTION)
+#: Every ``int`` attribute occupies a protobuf int64.
+INT64_MIN, INT64_MAX = -(2**63), 2**63 - 1
+
 #: The two placeholders a template may contain.
 TEMPLATE_FIELDS = ("caller", "callee")
 #: TensorFlow's own rule for a node name (``python/framework/ops.py``).
@@ -59,6 +90,95 @@ def call_node_name(prefix: str, call_id: str) -> str:
     return f"{prefix}{call_id}"
 
 
+def boundary_value(call: Any, source: str) -> Any:
+    """The value one boundary-derived source carries for ``call``."""
+    if source == INPUT_DTYPES:
+        return tuple(item.dtype for item in call.inputs)
+    if source == OUTPUT_DTYPES:
+        return tuple(item.dtype for item in call.outputs)
+    if source == INPUT_TENSORS:
+        return tuple(item.tensor for item in call.inputs)
+    if source == INPUT_SHAPES:
+        return tuple(item.shape for item in call.inputs)
+    raise CommunicationContractError(f"unsupported boundary source {source!r}")
+
+
+def derived_value(call: Any, source: str, suffix: str | None) -> Any:
+    """The boundary value of ``source`` for ``call``, suffixed when described."""
+    value = boundary_value(call, source)
+    if suffix is not None:
+        value = tuple(append_suffix(item, suffix) for item in value)
+    return value
+
+
+def attribute_value(call: Any, spec: "AttributeSpec", option_value: Any) -> Any:
+    """The value one described attribute takes for ``call``.
+
+    A literal is written as described. A source reads the plan's ordered
+    boundaries, a template has its placeholders replaced by the call's
+    targets, and ``option`` takes its value from the caller-supplied
+    integers, where a missing or out-of-range value is a contract error,
+    never a default.
+    """
+    if spec.is_literal:
+        return spec.const
+    if spec.template is not None:
+        return render_template(spec.template, caller=call.caller, callee=call.callee)
+    if spec.source == OPTION:
+        if not _is_int64(option_value):
+            raise CommunicationContractError(
+                f"option {spec.name!r} for target {call.callee!r} must be supplied "
+                "as a 64-bit integer"
+            )
+        return option_value
+    return derived_value(call, spec.source, spec.suffix)
+
+
+def resolve_options(
+    op_spec: "CommunicationOpSpec", call: Any, options: Mapping[str, Mapping[str, int]] | None
+) -> dict[str, int]:
+    """The caller-supplied integers of one call, nothing more or less."""
+    declared = tuple(item.name for item in op_spec.call_op.attributes if item.source == OPTION)
+    supplied = dict((options or {}).get(call.callee, {}))
+    extras = sorted(set(options or {}) - {call.callee})
+    if extras:
+        raise CommunicationContractError(
+            "options contain undeclared targets: " + ", ".join(extras)
+        )
+    unknown = sorted(set(supplied) - set(declared))
+    if unknown:
+        raise CommunicationContractError(
+            f"options for target {call.callee!r} contain attributes the "
+            "description does not source from options: " + ", ".join(unknown)
+        )
+    for name in declared:
+        if not _is_int64(supplied.get(name)):
+            raise CommunicationContractError(
+                f"option {name!r} for target {call.callee!r} must be supplied "
+                "as a 64-bit integer"
+            )
+    return supplied
+
+
+def option_values_from(
+    op_spec: "CommunicationOpSpec", calls: Any, values: Mapping[str, int]
+) -> dict[str, dict[str, int]]:
+    """One integer per target as the ``options`` of every call.
+
+    A caller that knows a single integer per target gets, for each call,
+    exactly the attributes the description sources from options.
+    """
+    names = tuple(item.name for item in op_spec.call_op.attributes if item.source == OPTION)
+    resolved: dict[str, dict[str, int]] = {}
+    for call in calls:
+        if names and call.callee not in values:
+            raise CommunicationContractError(
+                f"target {call.callee!r} has no caller-supplied integer"
+            )
+        resolved[call.callee] = {name: values[call.callee] for name in names}
+    return resolved
+
+
 def append_suffix(tensor: str, suffix: str) -> str:
     """Append the described suffix after the complete tensor reference.
 
@@ -71,6 +191,142 @@ def append_suffix(tensor: str, suffix: str) -> str:
 def render_template(template: str, *, caller: str, callee: str) -> str:
     """Replace the two placeholders of a template with the call's targets."""
     return template.replace("{caller}", caller).replace("{callee}", callee)
+
+
+@dataclass(frozen=True)
+class AttributeSpec:
+    """One described attribute: a literal, a boundary role or a template."""
+
+    name: str
+    proto: str
+    const: Any = None
+    source: str | None = None
+    template: str | None = None
+    suffix: str | None = None
+
+    @property
+    def is_literal(self) -> bool:
+        return self.source is None and self.template is None
+
+    def to_json_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"proto": self.proto}
+        if self.is_literal:
+            payload["const"] = _const_to_json(self.const, self.proto)
+        elif self.source is not None:
+            payload["source"] = self.source
+        else:
+            payload["template"] = self.template
+        if self.suffix is not None:
+            payload["suffix"] = self.suffix
+        return payload
+
+
+@dataclass(frozen=True)
+class CallOpSpec:
+    """The caller-side operator and the generated node-name convention."""
+
+    op_type: str
+    node_name_prefix: str
+    attributes: tuple[AttributeSpec, ...]
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return {
+            "op_type": self.op_type,
+            "node_name_prefix": self.node_name_prefix,
+            "attributes": {item.name: item.to_json_dict() for item in self.attributes},
+        }
+
+
+@dataclass(frozen=True)
+class EntryNodeSpec:
+    """One entry-chain node: the request carrier, a packer or the field fan-out."""
+
+    name: str
+    op: str
+    device: str | None
+    inputs: tuple[str, ...]
+    outputs_per_input: bool
+    attributes: tuple[AttributeSpec, ...]
+
+    def to_json_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"name": self.name, "op": self.op}
+        if self.device is not None:
+            payload["device"] = self.device
+        if self.inputs:
+            payload["inputs"] = list(self.inputs)
+        if self.outputs_per_input:
+            payload["outputs"] = {"per": "input"}
+        payload["attributes"] = {item.name: item.to_json_dict() for item in self.attributes}
+        return payload
+
+
+@dataclass(frozen=True)
+class EntrySpec:
+    """The callee-side chain in topological order."""
+
+    nodes: tuple[EntryNodeSpec, ...]
+
+    @property
+    def head(self) -> EntryNodeSpec:
+        """The node fed by the runtime; its port 0 is the callee's stream input."""
+        return next(node for node in self.nodes if not node.inputs)
+
+    @property
+    def fanout(self) -> EntryNodeSpec:
+        """The node whose output port ``i`` feeds ``call.inputs[i]``."""
+        return next(node for node in self.nodes if node.outputs_per_input)
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return {"nodes": [node.to_json_dict() for node in self.nodes]}
+
+
+@dataclass(frozen=True)
+class IoFileSpec:
+    """The JSON file written next to each exported model.
+
+    ``filename`` is its name; ``document`` is a JSON template held as canonical
+    text. Everything in the template is written as it stands, except slots:
+    objects whose only key is ``$``, filled from the exported model.
+    """
+
+    filename: str
+    document: str
+
+    @property
+    def template(self) -> Any:
+        """The decoded template."""
+        return json.loads(self.document)
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return {"filename": self.filename, "document": self.template}
+
+
+@dataclass(frozen=True)
+class CommunicationOpSpec:
+    """One validated description; its identity is the hash of what this stage reads."""
+
+    kind: str
+    call_op: CallOpSpec
+    entry: EntrySpec
+    io_file: IoFileSpec
+    path: str | None = None
+    sha256: str = field(init=False, default="")
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "sha256",
+            hashlib.sha256(stable_json_bytes(self.to_json_dict())).hexdigest(),
+        )
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "kind": self.kind,
+            "call_op": self.call_op.to_json_dict(),
+            "entry": self.entry.to_json_dict(),
+            "io_file": self.io_file.to_json_dict(),
+        }
 
 
 def set_attr(attr_value: Any, proto: str, value: Any) -> None:
@@ -167,3 +423,19 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _standard_numbers_only(name: str) -> None:
     """Refuse the non-standard ``NaN`` and ``Infinity`` literals."""
     raise ValueError(f"{name} is not standard JSON")
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_int64(value: Any) -> bool:
+    return _is_int(value) and INT64_MIN <= value <= INT64_MAX
+
+
+def _const_to_json(value: Any, proto: str) -> Any:
+    if proto == LIST_SHAPE:
+        return [None if shape is None else list(shape) for shape in value]
+    if isinstance(value, tuple):
+        return list(value)
+    return value
