@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [module, communication, target, operator-description]
 related:
   - README.md
@@ -102,7 +102,7 @@ related:
 
 ### 3.6 严格 JSON
 
-`decode_standard_json(raw, label)` 解码 UTF-8 JSON 字节，拒绝同一对象内重复的键，拒绝 `NaN`、`Infinity` 与 `-Infinity`；任何不合法之处都抛 `CommunicationContractError`，消息以 `label` 开头。
+`decode_standard_json(raw, label)` 解码 UTF-8 JSON 字节，拒绝同一对象内重复的键，拒绝 `NaN`、`Infinity` 与 `-Infinity`，嵌套深度超出解释器递归上限的文档同样拒绝；任何不合法之处都抛 `CommunicationContractError`，消息以 `label` 开头。
 
 ### 3.7 读取调用节点
 
@@ -180,7 +180,7 @@ callee 侧的规则：
 - 来自其它目标的控制边在数据改接之后去掉；输出张量保持原名，不加别名节点。
 - 清空全部 `SignatureDef`，并渲染 I/O 文件：`inputs` 是入口链头的 `:0`（没有数据输入时为空），`outputs` 是该调用的全部输出张量。
 
-以下情况拒绝改写，抛 `CommunicationTransformError`：调用不是来自 host；调用要替换的节点仍留在 host 上，或包含不属于 callee 的节点；生成的节点名不合法，或与原图节点、保留节点重名；入口链节点与 callee 已有节点重名；控制边记录的位置与原图不符；公开输出在 caller 上、或调用的输出在 callee 上没有对应张量；图里有引用指向不存在的节点。
+以下情况拒绝改写，抛 `CommunicationTransformError`：调用不是来自 host；调用要替换的节点仍留在 host 上，或包含不属于 callee 的节点；生成的节点名不合法，或与原图节点、保留节点重名；入口链节点与 callee 已有节点重名；控制边记录的位置与原图不符，或入向控制边的目标不在 callee 保留的节点里；公开输出在 caller 上、或调用的输出在 callee 上没有对应张量；图里有引用指向不存在的节点。
 
 ### 3.11 复核 caller 与 callee
 
@@ -193,7 +193,7 @@ callee 侧的规则：
 | `communication_callee_mismatch` | 改写出的目标集合与计划不一致。 |
 | `communication_saved_model` | 某一侧的模型字节解码不出来。 |
 | `communication_graph_reference` | 图里有引用指向不存在的节点。 |
-| `communication_call_node_mismatch` | 调用节点缺失；算子与描述不符；输入与计划的顺序不符；属性集合与描述不符，或某个属性的值、字段与按计划重算的结果不符。 |
+| `communication_call_node_mismatch` | 调用节点缺失；算子与描述不符；输入与计划的顺序不符；属性集合与描述不符，或某个属性的值、字段与按计划重算的结果不符；调用方没有提供描述要求的选项，或提供的不是 64 位整数，同样记在这里。 |
 | `communication_caller_graph` | caller 残留调用涉及的节点；消费者没有改读调用节点的输出；控制边的目标缺失、仍指向原节点，或对调用节点的控制依赖不是恰好一条。 |
 | `communication_callee_graph` | callee 缺少调用涉及的节点或某个输出的生产者；残留 host 的计算节点；入口链节点缺失，或算子、设备、输入、属性集合与取值与描述不符；消费调用输入的节点缺失、输入位置不存在或没有改读扇出节点；仍带着来自外部的控制输入。 |
 | `communication_signature_mismatch` | caller 或 callee 仍带 `SignatureDef`；I/O 文件缺失、改名、不是标准 JSON、不是规范形式，或内容与按描述重新渲染的结果不符，消息给出第一处不一致的 JSON 路径。 |
@@ -232,6 +232,7 @@ annc-partition SAVED_MODEL -g scope --hardware hardware.json --granularity targe
 - 改写只作用于模型的独立副本，输入模型不变；同一份计划与描述的改写结果是确定的。
 - 生成的节点名必须是合法的 TensorFlow 节点名，且不与原图节点、保留节点重名。
 - 复核不复用改写产出的中间结果：期望值由计划与描述重新计算，命名与取值的规则函数两边共用。
+- 改写与复核复用区域粒度模块的私有助手：`communication/transform.py` 的 `_placeholder`、`_rewrite_inputs`、`_replace_nodes`、`_reject_dangling`、`_original_signatures`，以及 `communication/validate.py` 的 `_error`、`_parse_connected`。它们没有公开归属，区域模块改名或改动签名时必须同步本包；集合过滤直接使用 `common/graph_metadata.filter_collections`。
 
 ## 5. 修改与扩展指引
 
@@ -248,10 +249,10 @@ annc-partition SAVED_MODEL -g scope --hardware hardware.json --granularity targe
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `tests/target_fixtures.py` | 合成模型、planner 产出的计划与从描述里读出来的名字，改写与复核的测试共用；不是测试模块。 |
-| `tests/test_target_connected.py` | caller 复核：改写结果零错误；计划被校验器拒绝、调用 id 无法命名节点、换了别的描述、选项整数不同、计划携带 endpoint；目标集合不符与模型解码失败；调用节点的算子、输入、属性集合与取值；残留节点、消费者改接与悬空引用；控制边；`SignatureDef` 与 I/O 文件的名字、形式与逐值内容。callee 复核：换了别的描述；缺少调用节点与输出生产者、残留 host 节点、消费者没有改读扇出节点、入口链每个节点的算子/设备/输入/属性、外部控制输入；`SignatureDef` 与 I/O 文件。 |
+| `tests/test_target_connected.py` | caller 复核：改写结果零错误；计划被校验器拒绝、调用 id 无法命名节点、换了别的描述、选项整数不同、选项缺失或不是整数时报出诊断而不抛异常、计划携带 endpoint；目标集合不符与模型解码失败；调用节点的算子、输入、属性集合与取值；残留节点、消费者改接与悬空引用；控制边；`SignatureDef` 与 I/O 文件的名字、形式与逐值内容。callee 复核：换了别的描述；缺少调用节点与输出生产者、残留 host 节点、消费者没有改读扇出节点、入口链每个节点的算子/设备/输入/属性、外部控制输入；`SignatureDef` 与 I/O 文件。 |
 | `tests/test_target_communication.py`、`tests/test_cli.py` | 门面 `insert()` 在 target 粒度下规划、改写、复核与检查选项；命令行端到端：按描述导出两侧模型与 I/O 文件且可复现，`--plan-only` 只导出计划，缺描述或缺选项时退出码 `2` 且不留输出目录。 |
-| `tests/test_target_transform.py` | caller 改写：调用节点的输入与属性、消费者改接、控制边合并、公开输入重建、I/O 文件内容、与区域粒度 caller 的对照、确定性与输入不变、显式描述优先、缺描述与缺选项时拒绝、无法物化的计划被拒绝。callee 改写：入口链的节点与属性、输入改接到扇出端口、I/O 文件内容、多端口张量的后缀标注、无数据输入时省略入口链，以及不属于该目标的节点、错位的控制边、不在 callee 上的输出与入口节点重名被拒绝。 |
-| `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝；根、入口链与 I/O 节的字段与槽位规则，整份描述从内存与文件加载，路径诊断，模型旁描述的发现与显式覆盖；I/O 文件按描述的模板渲染（列表槽位、`each`、重复槽位、字面量原样、规范字节）。 |
+| `tests/test_target_transform.py` | caller 改写：调用节点的输入与属性、消费者改接、控制边合并、公开输入重建、I/O 文件内容、与区域粒度 caller 的对照、确定性与输入不变、显式描述优先、缺描述与缺选项时拒绝、无法物化的计划被拒绝。callee 改写：入口链的节点与属性、输入改接到扇出端口、I/O 文件内容、多端口张量的后缀标注、无数据输入时省略入口链，以及不属于该目标的节点、错位或指向未保留节点的控制边、不在 callee 上的输出与入口节点重名被拒绝。 |
+| `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝（含过深嵌套）；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝；根、入口链与 I/O 节的字段与槽位规则，整份描述从内存与文件加载，路径诊断，模型旁描述的发现与显式覆盖；I/O 文件按描述的模板渲染（列表槽位、`each`、重复槽位、字面量原样、规范字节）。 |
 
 ```bash
 python -m unittest tests.test_op_spec tests.test_target_transform tests.test_target_connected -v

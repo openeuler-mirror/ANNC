@@ -232,6 +232,9 @@ class OpSpecJsonTests(unittest.TestCase):
             b'{"outer": {"a": [{"x": 1, "x": 2}]}}', "duplicate object key 'x'"
         )
 
+    def test_nesting_beyond_the_decoder_limit_is_refused(self):
+        self._refused(b"[" * 100000 + b"]" * 100000, "unit.json is not valid JSON")
+
     def test_non_standard_numbers_are_refused(self):
         for literal in ("NaN", "Infinity", "-Infinity"):
             self._refused(

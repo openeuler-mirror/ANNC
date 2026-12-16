@@ -7,6 +7,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+from annc_partition.common.errors import PlannerError
 from annc_partition.partition import GraphPartitioner, ScopeHeuristic
 from annc_partition.reader import SavedModelReader
 from annc_partition.output import (
@@ -43,6 +44,17 @@ class ViewerGraphTests(unittest.TestCase):
         self.plan = GraphPartitioner().design(
             self.model, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware())
         )
+
+    def test_a_node_outside_every_side_is_reported(self):
+        # The viewer names the side of every node; a cut that leaves one out
+        # is the plan's fault to report, not a lookup to fail.
+        cpu, gpu = self.plan.candidate.sides
+        starved = replace(
+            self.plan,
+            candidate=replace(self.plan.candidate, sides=(replace(cpu, nodes=()), gpu)),
+        )
+        with self.assertRaisesRegex(PlannerError, "does not cover"):
+            build_partition_graph(self.model, starved)
 
     def test_graph_contains_all_nodes_and_original_internal_edges(self):
         graph = build_partition_graph(self.model, self.plan)

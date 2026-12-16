@@ -591,6 +591,14 @@ class TargetCallCalleeTests(_RewriteTestCase):
             model, validated, replace(plan, calls=(edged,)),
             r"'gpu/gemm' input #2 is not the control edge \^cpu/pre recorded by call",
         )
+        # A recorded control edge may name a node the callee does not keep;
+        # the plan model refuses that edge itself, and the stage does not rely on it.
+        stray = unchecked(call, control_inputs=(ControlEdgeRef("cpu/pre", "cpu/post", 0),))
+        self._refused(
+            model, validated, replace(plan, calls=(stray,)),
+            r"control edge 'cpu/pre' -> 'cpu/post' of call '\w+' ends at a node "
+            r"that is not kept on 'gpu'",
+        )
         ghost = BoundaryTensor(
             "ghost", "ghost:0", "float32", None, "observed",
             consumers=(TensorConsumerRef("cpu/post", 5),),

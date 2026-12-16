@@ -4,7 +4,7 @@ type: module
 status: implemented
 owner: "@li-yancheng"
 created: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-16
 tags: [module, communication, operator-description, contract]
 related:
   - README.md
@@ -208,7 +208,7 @@ related:
 加载是严格的：不满足任一条即抛 `CommunicationContractError`，消息带 JSON 路径（如 `call_op.attributes.<name>.template`）。
 
 1. 每个对象恰好包含 §3 声明的键：缺键、多键都拒绝，没有可以自由添加的字段。
-2. 文件须是标准 JSON：UTF-8、无 BOM；同一对象内不得重复键；不得出现 `NaN`、`Infinity`、`-Infinity`。
+2. 文件须是标准 JSON：UTF-8、无 BOM；同一对象内不得重复键；不得出现 `NaN`、`Infinity`、`-Infinity`；嵌套深度不得超过解释器的递归上限。
 3. `schema_version` 必须是整数且等于 `4`；`kind` 必须是 `"target_call"`。
 4. 名字合法：`node_name_prefix` 与入口链每个节点的 `name` 必须符合 TensorFlow 的节点名规则 `^[A-Za-z0-9.][A-Za-z0-9_.\\/>-]*$`（首字符不能是 `_` 或 `-`）。生成出的调用节点名按同一规则复核。
 5. 每个属性恰含 `const`、`source`、`template` 三者之一；`suffix` 只属于 `source = "input_tensors"`；`option` 只能用于调用节点。

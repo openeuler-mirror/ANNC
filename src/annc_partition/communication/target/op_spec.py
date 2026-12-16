@@ -725,14 +725,15 @@ def _name_of(enum: int) -> str:
 
 
 def decode_standard_json(raw: bytes, label: str) -> Any:
-    """Decode UTF-8 JSON without a repeated key or a non-standard number."""
+    """Decode UTF-8 JSON without a repeated key, a non-standard number or
+    nesting past the interpreter's recursion limit."""
     try:
         return json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_unique_keys,
             parse_constant=_standard_numbers_only,
         )
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise CommunicationContractError(f"{label} is not valid JSON ({exc})") from exc
 
 

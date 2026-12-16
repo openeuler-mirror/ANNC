@@ -43,6 +43,7 @@ import logging
 from typing import Any, Mapping
 
 from annc_partition.common.errors import CommunicationTransformError
+from annc_partition.common.graph_metadata import filter_collections
 from annc_partition.communication.target.op_spec import (
     CommunicationOpSpec,
     attribute_value,
@@ -60,7 +61,6 @@ from annc_partition.communication.tensors import canonical_tensor, parse_tensor
 from annc_partition.communication.transform import (
     ConnectedModel,
     ConnectedPlan,
-    _filter_collections,
     _original_signatures,
     _placeholder,
     _reject_dangling,
@@ -283,7 +283,7 @@ def _caller_model(
     meta.ClearField("signature_def")
     inputs, outputs = _caller_stream(plan, keep, mapping)
     io = io_file_bytes(op_spec.io_file, tags=source.tags, inputs=inputs, outputs=outputs)
-    removed_collections = _filter_collections(meta, keep)
+    removed_collections = filter_collections(meta, keep)
     data = saved_model.SerializeToString(deterministic=True)
     return ConnectedModel(
         target=caller,
@@ -423,7 +423,7 @@ def _callee_model(
     io = io_file_bytes(
         op_spec.io_file, tags=source.tags, inputs=entry_inputs, outputs=tuple(call_outputs)
     )
-    removed_collections = _filter_collections(meta, set(keep) | set(added))
+    removed_collections = filter_collections(meta, set(keep) | set(added))
     data = saved_model.SerializeToString(deterministic=True)
     return ConnectedModel(
         target=target,
@@ -442,7 +442,12 @@ def _drop_control_inputs(call: TargetCall, by_name: dict[str, Any]) -> None:
     """Remove control inputs whose source is outside the callee graph."""
     dropped: dict[str, list[int]] = {}
     for edge in call.control_inputs:
-        node = by_name[edge.target]
+        node = by_name.get(edge.target)
+        if node is None:
+            raise CommunicationTransformError(
+                f"control edge {edge.source!r} -> {edge.target!r} of call "
+                f"{call.id!r} ends at a node that is not kept on {call.callee!r}"
+            )
         if edge.index >= len(node.input) or node.input[edge.index] != f"^{edge.source}":
             raise CommunicationTransformError(
                 f"{edge.target!r} input #{edge.index} is not the control edge "

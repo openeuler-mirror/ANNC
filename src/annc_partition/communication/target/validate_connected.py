@@ -413,7 +413,12 @@ def _check_call_attrs(
     if missing:
         fault(f"call node lacks the attribute(s) {missing}")
         return
-    option_value = resolve_options(op_spec, call, options)
+    try:
+        option_value = resolve_options(op_spec, call, options)
+    except CommunicationContractError as exc:
+        # An option the caller left out or mistyped is a finding like any other.
+        fault(str(exc))
+        return
     for spec in op_spec.call_op.attributes:
         try:
             actual = read_attr(node.attr[spec.name], spec.proto, label=spec.name)
