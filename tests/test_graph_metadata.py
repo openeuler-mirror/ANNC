@@ -138,6 +138,22 @@ class GraphMetadataTests(unittest.TestCase):
                         [raw, invalid] if nested_present else [invalid],
                     )
 
+    def test_repeated_context_names_are_references(self):
+        loop = control_flow_pb2.WhileContextDef(
+            context_name="loop-label-is-not-a-reference",
+            loop_enter_names=["Enter:0"], loop_exit_names=["Exit:0", "Exit_1:0"],
+        )
+        self.assertEqual(control_flow_refs(loop), {"Enter:0", "Exit:0", "Exit_1:0"})
+        raw = loop.SerializeToString(deterministic=True)
+        for exits_present in (True, False):
+            with self.subTest(exits_present=exits_present):
+                meta = self._meta()
+                meta.collection_def["while_context"].bytes_list.value.append(raw)
+                present = {"Enter"} | ({"Exit", "Exit_1"} if exits_present else set())
+                removed = filter_collections(meta, present)
+                # A loop whose exits were pruned must not stay in the export.
+                self.assertEqual(removed, () if exits_present else ("while_context",))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,8 @@ related:
 3. `CommunicationValidator().validate()` 独立复核。
 4. 存在 error 时抛 `CommunicationValidationError`；通过后返回绑定报告的 `ConnectedPlan`。
 
+`CommunicationInserter(SplitGranularity.TARGET).insert(model, validated, options=...)` 走另一条路：读取模型旁的通信算子描述文件，生成算子无关的计划，按描述改写两侧并复核，见 [target 粒度调用导出](target.md)；`options` 为每个非 host 目标提供一个整数。
+
 `CommunicationInserter(SplitGranularity.TARGET).plan(model, validated)` 返回 `TargetCommunicationPlan`。类图、边界推演和交互时序见 [Target 通信计划详细设计](target-plan.md)。以下章节说明默认 `region` 路径。
 
 ### 3.2 契约结构

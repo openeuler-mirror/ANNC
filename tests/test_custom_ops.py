@@ -869,7 +869,7 @@ class CustomOpsCliTests(unittest.TestCase):
         out = self.directory / "target-out"
         result = self.cli(
             "-c", self.spec,
-            "--granularity", "target",
+            "--granularity", "target", "--plan-only",
             "-o", out,
         )
         self.assertEqual(result.returncode, 0, result.stderr)

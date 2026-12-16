@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from collections.abc import Sequence
 from typing import Any, NoReturn
@@ -107,8 +108,25 @@ class Cli(argparse.ArgumentParser):
             "--granularity",
             choices=[item.value for item in SplitGranularity],
             default=DEFAULT_GRANULARITY.value,
-            help="region exports connected models (default), target exports "
-            "a static communication plan with one call per non-host target",
+            help="region exports connected models (default); target rewrites "
+            "both sides around one call per non-host target, as the operator "
+            "description next to SAVED_MODEL says",
+        )
+        self.add_argument(
+            "--plan-only",
+            action="store_true",
+            help="with --granularity target, write only the operator-independent "
+            "communication plan and its audit files: no operator description "
+            "is read and no model is generated",
+        )
+        self.add_argument(
+            "--call-option",
+            action="append",
+            default=[],
+            metavar="TARGET=INT",
+            help="integer handed to one non-host target for every attribute its "
+            "call operator sources from options, e.g. gpu=8 (repeatable; "
+            "requires --granularity target without --plan-only)",
         )
         self.add_argument(
             "-o",
@@ -174,6 +192,14 @@ class Cli(argparse.ArgumentParser):
     def get_granularity(self) -> str:
         return self._options["granularity"]
 
+    def get_plan_only(self) -> bool:
+        """Whether a target run stops at the plan instead of rewriting models."""
+        return self._options["plan_only"]
+
+    def get_call_options(self) -> dict[str, int]:
+        """One caller-supplied integer per non-host target, keyed by target."""
+        return dict(self._options["call_options"])
+
     def get_output(self) -> str | None:
         """Return the artifact output directory, or None when unset."""
         return self._options["output"]
@@ -209,6 +235,19 @@ class Cli(argparse.ArgumentParser):
             self.error("--merge-verify-load requires --merge-recover")
         if args.op_affinity is not None and args.heuristic != "scope":
             self.error("--op-affinity requires --heuristic scope")
+        target_run = args.granularity == SplitGranularity.TARGET.value
+        call_options: dict[str, int] = {}
+        for item in args.call_option:
+            target, separator, value = item.partition("=")
+            if not separator or not target or re.fullmatch(r"-?\d+", value) is None:
+                self.error(f"--call-option expects TARGET=INT, got {item!r}")
+            if target in call_options:
+                self.error(f"--call-option repeats target {target!r}")
+            call_options[target] = int(value)
+        if args.plan_only and not target_run:
+            self.error("--plan-only requires --granularity target")
+        if call_options and not (target_run and not args.plan_only):
+            self.error("--call-option requires --granularity target without --plan-only")
         self._options = {
             "sketch_options": sketch_options,
             "fetches": args.fetch or [],
@@ -223,6 +262,8 @@ class Cli(argparse.ArgumentParser):
             "merge_options": {"secondary": args.merge_model, "contract": args.merge_config, "output": args.merge_output} if args.merge else None,
             "custom_ops": args.custom_ops,
             "granularity": args.granularity,
+            "plan_only": args.plan_only,
+            "call_options": call_options,
         }
         if args.merge_recover:
             self._options["merge_options"].update(recover=True, validation=args.merge_validation,

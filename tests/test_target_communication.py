@@ -31,6 +31,7 @@ from annc_partition.granularity import SplitGranularity
 from annc_partition.communication.target import (
     TargetCommunicationPlanner,
 )
+from annc_partition.communication.target.transform import plan_call_node
 from annc_partition.communication.target.planner import (
     _collect_control_edges,
 )
@@ -65,23 +66,97 @@ except ImportError:
 if HAS_TF:
     try:
         from tests.helpers import write_inference_model, write_model
+        from tests.op_spec_fixture import SYNTHETIC_TARGET, write_call_op_spec
+        from tests.target_fixtures import (
+            HEAD,
+            SIZE,
+            SPEC,
+            SINGLE_TARGET,
+            SINGLE_TARGET_SIGNATURE,
+            cut,
+            sides,
+        )
     except ImportError:
         from helpers import write_inference_model, write_model
+        from op_spec_fixture import SYNTHETIC_TARGET, write_call_op_spec
+        from target_fixtures import (
+            HEAD,
+            SIZE,
+            SPEC,
+            SINGLE_TARGET,
+            SINGLE_TARGET_SIGNATURE,
+            cut,
+            sides,
+        )
 
 
 class TargetCommunicationEntryPointTests(unittest.TestCase):
-    def test_target_plan_never_inserts_nodes(self):
+    def test_target_insert_needs_the_operator_description(self):
+        # insert() rewrites both sides of a target call and never guesses
+        # operator names: without a description it refuses before planning.
         for granularity in (SplitGranularity.TARGET, "target"):
             with self.subTest(granularity=granularity), self.assertRaisesRegex(
-                CommunicationContractError, r"insert\(\) requires region granularity"
+                CommunicationContractError,
+                r"operator description is missing: expected .*callcontract/target.json",
             ):
-                CommunicationInserter(granularity).insert(None, None)
+                CommunicationInserter(granularity).insert(
+                    SimpleNamespace(path="model/saved_model.pb"), None
+                )
+
+    def test_region_insert_refuses_the_description_arguments(self):
+        for keywords in ({"op_spec": object()}, {"options": {"gpu": 8}}):
+            with self.subTest(keywords=keywords), self.assertRaisesRegex(
+                CommunicationContractError,
+                "an operator description and options apply to target granularity only",
+            ):
+                CommunicationInserter().insert(None, None, **keywords)
 
     def test_unknown_granularity_is_rejected_at_the_public_entry_points(self):
         with self.assertRaisesRegex(CommunicationContractError, "unsupported granularity 'node'"):
             CommunicationInserter("node")
         with self.assertRaisesRegex(CommunicationContractError, "unsupported granularity 'node'"):
             plan_communication(None, None, granularity="node")
+
+
+@unittest.skipUnless(HAS_TF, "TensorFlow is not installed")
+class TargetInsertTests(unittest.TestCase):
+    """insert() at target granularity: plan, rewrite from the description, recheck."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        # The description sits next to the model, where insert() looks for it.
+        write_call_op_spec(directory.name)
+        self.model = SavedModelReader().read(
+            write_model(directory.name, SINGLE_TARGET, signature=SINGLE_TARGET_SIGNATURE)
+        )
+        self.validated = cut(self.model)
+
+    def test_insert_rewrites_and_rechecks_both_sides(self):
+        connected = CommunicationInserter(SplitGranularity.TARGET).insert(
+            self.model, self.validated, options={"gpu": 8}
+        )
+
+        self.assertEqual(connected.report.errors, ())
+        self.assertEqual(connected.targets(), ("cpu", "gpu"))
+        call, = connected.plan.calls
+        call_node = plan_call_node(SPEC, call)
+        caller, _, callee, _ = sides(connected)
+        self.assertEqual(caller[call_node].attr[SIZE].i, 8)
+        self.assertEqual(connected.model("cpu").call_nodes, (call_node,))
+        self.assertIn(HEAD, callee)
+        self.assertIsNotNone(connected.model("gpu").io_file)
+
+    def test_insert_checks_the_call_options(self):
+        inserter = CommunicationInserter(SplitGranularity.TARGET)
+        with self.assertRaisesRegex(
+            CommunicationContractError, "target 'gpu' has no caller-supplied integer"
+        ):
+            inserter.insert(self.model, self.validated)
+        with self.assertRaisesRegex(
+            CommunicationContractError, "options name targets without a call: tpu"
+        ):
+            inserter.insert(self.model, self.validated, options={"gpu": 8, "tpu": 1})
 
 
 def _boundary(source_side, target_side, source, target, *, control=False, index=0):

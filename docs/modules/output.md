@@ -54,7 +54,7 @@ write_partitioned_model(model, plan, output_dir, connected=connected)
 
 ### 3.3 产物
 
-`--granularity target` 通过 `write_communication_plan(model, validated, output_dir, communication=plan)` 复核并写出 [v3 计划和审计文件](communication/target-plan.md)，清单固定记录 `split_granularity="target"` 和 `states.models_generated=false`。写出器复用切分绑定的源图自定义算子契约，也接受显式的 `custom_ops`。两者同时提供时摘要须一致。实际用于复核的契约记录在清单中。两条写出路径均使用独立创建的随机暂存目录，并在同一文件系统内原子发布。下图展示默认 `region` 路径。
+`--granularity target` 默认与 `region` 一样走 `write_partitioned_model()`：传入的是按通信算子描述文件改写出的两侧模型，清单的 `communication` 带 `kind: "target"`。加 `--plan-only` 时改走 `write_communication_plan(model, validated, output_dir, communication=plan)`，复核并只写出 [v3 计划和审计文件](communication/target-plan.md)，清单固定记录 `split_granularity="target"` 和 `states.models_generated=false`。该写出器复用切分绑定的源图自定义算子契约，也接受显式的 `custom_ops`；两者同时提供时摘要须一致，实际用于复核的契约记录在清单中。两条写出路径均使用独立创建的随机暂存目录，并在同一文件系统内原子发布。下图展示默认 `region` 路径。
 
 ```text
 out-connected/
@@ -78,11 +78,11 @@ out-connected/
 | `deployable` | 固定为 `false`。 |
 | `sides` | 每侧 `saved_model_sha256`、计算/基础设施节点数、边界输入、删除的签名与 collection。 |
 | `resources` | 每侧资源文件路径、大小与 SHA256。 |
-| `communication` | 计划哈希、call 列表、callee 身份、模型哈希与四态状态。某侧携带 `io_file` 时，`communication.models.<target>` 另记 `io_file_name` 与 `io_file_sha256`。 |
+| `communication` | 计划哈希、call 列表、callee 身份、模型哈希与四态状态。某侧携带 `io_file` 时，`communication.models.<target>` 另记 `io_file_name` 与 `io_file_sha256`。写入的是 target 粒度的算子无关计划时另带 `kind: "target"`：`op_names` 取改写时生成的调用节点名，`callees` 列出非 host 一侧的目标与其模型哈希。 |
 | `device_bindings` | 仅静态产物记录每侧机器、逻辑到本地设备映射及绑定文件哈希。 |
 | `pruning` | 删除节点数与删除名单哈希；无删除时省略。 |
 | `custom_ops` | 自定义算子契约的来源路径（文件或目录）、所读取内容的 SHA256 与算子名单；默认取计划携带的契约，计划没有契约时省略。 |
-| `notes` | 静态结论边界与部署提示；使用契约时追加一行说明。 |
+| `notes` | 静态结论边界与部署提示；使用契约时追加一行说明。通信产物的第一句按计划类型各不相同：区域计划提到 `AnncRemoteCall`，target 计划提到按描述文件写出的调用节点。 |
 
 `communication.states` 固定记录 `partition_validated=true`、`communication_validated=true`、`runtime_ready=false`、`numerically_validated=false`；后两项由真实执行报告独立更新。
 
@@ -116,7 +116,7 @@ out-connected/
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `tests/test_static_output.py` | 静态设备绑定、边界 Placeholder 与元数据映射、manifest、资源复制及失败路径。 |
-| `tests/test_output.py` | ConnectedPlan 原始字节、双侧写出、通信 manifest、资源与原子发布；携带 I/O 文件的一侧与其不合规文件名。 |
+| `tests/test_output.py` | ConnectedPlan 原始字节、双侧写出、通信 manifest、资源与原子发布；携带 I/O 文件的一侧与其不合规文件名；按 target 粒度的计划改写出的一对模型及其清单摘要。 |
 | `tests/test_custom_ops.py` | manifest 的 `custom_ops` 键与 `notes` 说明在有无描述时的差别。 |
 | `tests/test_viewer.py`、`tests/test_viewer_html.py` | 图 JSON 完整性、哈希一致性与查看器契约。 |
 

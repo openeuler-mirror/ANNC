@@ -26,10 +26,22 @@ except ImportError:
     HAS_TF = False
 
 if HAS_TF:
+    from tensorflow.core.protobuf import saved_model_pb2
+
     try:
         from tests.helpers import ACYCLIC_PIPELINE, write_inference_model, write_model
+        from tests.op_spec_fixture import write_call_op_spec
+        from tests.target_fixtures import SPEC
     except ImportError:  # discovered as top-level modules
         from helpers import ACYCLIC_PIPELINE, write_inference_model, write_model
+        from op_spec_fixture import write_call_op_spec
+        from target_fixtures import SPEC
+
+
+def _nodes(path: Path) -> dict:
+    saved_model = saved_model_pb2.SavedModel()
+    saved_model.ParseFromString(path.read_bytes())
+    return {node.name: node for node in saved_model.meta_graphs[0].graph_def.node}
 
 
 class CliRunnerMixin:
@@ -142,6 +154,41 @@ class CliTests(CliRunnerMixin, unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("invalid choice", result.stderr)
+
+    def test_call_options_and_plan_only_are_parsed(self):
+        cli = Cli().parse(
+            ["model.pb", "-g", "scope", "-o", "out", "--granularity", "target",
+             "--call-option", "gpu=8", "--call-option", "npu=-3"]
+        )
+        self.assertEqual(cli.get_call_options(), {"gpu": 8, "npu": -3})
+        self.assertFalse(cli.get_plan_only())
+        cli = Cli().parse(
+            ["model.pb", "-g", "scope", "-o", "out", "--granularity", "target", "--plan-only"]
+        )
+        self.assertTrue(cli.get_plan_only())
+        self.assertEqual(cli.get_call_options(), {})
+        cli = Cli().parse(["model.pb", "-g", "scope", "-o", "out"])
+        self.assertEqual((cli.get_plan_only(), cli.get_call_options()), (False, {}))
+
+    def test_call_option_and_plan_only_misuse_fails_at_parse(self):
+        for options, message in (
+            (["--granularity", "target", "--call-option", "gpu"], "TARGET=INT"),
+            (["--granularity", "target", "--call-option", "gpu=8.0"], "TARGET=INT"),
+            (["--granularity", "target", "--call-option", "=8"], "TARGET=INT"),
+            (["--granularity", "target", "--call-option", "gpu=8", "--call-option", "gpu=9"],
+             "repeats target 'gpu'"),
+            (["--call-option", "gpu=8"], "requires --granularity target"),
+            (["--plan-only"], "requires --granularity target"),
+            (["--granularity", "target", "--plan-only", "--call-option", "gpu=8"],
+             "without --plan-only"),
+        ):
+            with self.subTest(options=options):
+                result = self.run_cli(
+                    "/definitely/missing/model.pb", "--heuristic", "scope", "-o", "out",
+                    *options,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
 
     def test_option_accessors(self):
         cli = Cli().parse(["model.pb", "-g", "scope", "-o", "out-g"])
@@ -348,7 +395,7 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         for output in (first, second):
             result = self.run_cli(
                 self.model_path, "--config", str(spec), "--granularity", "target",
-                "--output", str(output),
+                "--plan-only", "--output", str(output),
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("deployable=false", result.stdout)
@@ -373,6 +420,83 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
         self.assertEqual(manifest["communication"]["call_ids"], [call["id"]])
         self.assertNotIn("op_names", manifest["communication"])
         self.assertFalse(manifest["states"]["models_generated"])
+
+    def test_target_granularity_writes_both_sides_from_the_description(self):
+        spec = self._write_default_spec()
+        # The description sits next to the model, where the CLI looks for it.
+        write_call_op_spec(self.directory)
+        first = self.directory / "out-target-models"
+        second = self.directory / "out-target-models-repeat"
+        for output in (first, second):
+            result = self.run_cli(
+                self.model_path, "--config", str(spec), "--granularity", "target",
+                "--call-option", "gpu=8", "--output", str(output),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("deployable=false", result.stdout)
+            self.assertEqual({path.name for path in output.iterdir()}, {
+                "cpu", "gpu", "communication-plan.json", "output-manifest.json",
+                "partition-graph.json", "partition-spec.json", "validation-report.json",
+            })
+            for side in ("cpu", "gpu"):
+                self.assertEqual(
+                    {path.name for path in (output / side).iterdir()},
+                    {"saved_model.pb", SPEC.io_file.filename},
+                )
+        for name in ("cpu/saved_model.pb", "gpu/saved_model.pb", "cpu/io.json",
+                     "gpu/io.json", "communication-plan.json", "output-manifest.json"):
+            self.assertEqual((first / name).read_bytes(), (second / name).read_bytes(), name)
+
+        call, = json.loads((first / "communication-plan.json").read_bytes())["calls"]
+        call_node = SPEC.call_op.node_name_prefix + call["id"]
+        caller = _nodes(first / "cpu" / "saved_model.pb")
+        self.assertEqual([name for name in caller if name.startswith("gpu/")], [])
+        self.assertEqual(caller[call_node].op, SPEC.call_op.op_type)
+        option = next(item.name for item in SPEC.call_op.attributes if item.source == "option")
+        self.assertEqual(caller[call_node].attr[option].i, 8)
+        callee = _nodes(first / "gpu" / "saved_model.pb")
+        self.assertEqual([name for name in callee if name.startswith("cpu/")], [])
+        self.assertIn(SPEC.entry.head.name, callee)
+        io_file = json.loads((first / "gpu" / SPEC.io_file.filename).read_bytes())
+        self.assertEqual(io_file["feed"], [f"{SPEC.entry.head.name}:0"])
+
+        manifest = json.loads((first / "output-manifest.json").read_bytes())
+        self.assertFalse(manifest["deployable"])
+        self.assertEqual(manifest["communication"]["kind"], "target")
+        self.assertEqual(manifest["communication"]["call_ids"], [call["id"]])
+        self.assertEqual(manifest["communication"]["op_names"], [call_node])
+        self.assertTrue(manifest["communication"]["states"]["communication_validated"])
+        self.assertIn(
+            "call nodes written from the operator description replace "
+            "cross-target Placeholder inputs",
+            manifest["notes"],
+        )
+
+    def test_target_granularity_refuses_to_guess_the_call_operator(self):
+        spec = self._write_default_spec()
+        output = self.directory / "out-without-description"
+        result = self.run_cli(
+            self.model_path, "--config", str(spec), "--granularity", "target",
+            "--call-option", "gpu=8", "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("[annc] error: main:", result.stderr)
+        self.assertIn("operator description is missing", result.stderr)
+        self.assertIn("callcontract/target.json", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(output.exists())
+
+    def test_target_granularity_requires_every_call_option(self):
+        spec = self._write_default_spec()
+        write_call_op_spec(self.directory)
+        output = self.directory / "out-without-option"
+        result = self.run_cli(
+            self.model_path, "--config", str(spec), "--granularity", "target",
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("target 'gpu' has no caller-supplied integer", result.stderr)
+        self.assertFalse(output.exists())
 
     def test_missing_signature_fails_before_output(self):
         model_path = write_model(

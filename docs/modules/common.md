@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-11
+updated: 2026-12-15
 tags: [module, common]
 related:
   - README.md
@@ -65,7 +65,7 @@ related:
 - `filter_collections(meta, present, *, check_placeholder_ports=False)`：原地过滤传入 MetaGraph 副本的 collection，返回排序后的已删除 collection 名称元组；调用方负责提供独立副本。
 - 默认只检查节点是否保留，供 communication 复用现有行为。显式启用 `check_placeholder_ports=True` 时，node_list 与控制流上下文中指向 `Placeholder`、`PlaceholderWithDefault` 非零端口的引用视为缺失；原始节点仍可引用非零端口。
 - `VALUE_COLLECTIONS` 中的变量、资源与初始化 collection 保持原样；一般 bytes 条目沿用节点名检查，opaque 值与无法解析的控制流上下文保留，数值与 any 列表保持原样。
-- `tensor_node()`、`tensor_port()` 与 `reference_present()` 处理张量引用；`control_flow_refs()` 递归提取控制流上下文、嵌套上下文与映射中的引用，忽略 `context_name` 和 `branch`。
+- `tensor_node()`、`tensor_port()` 与 `reference_present()` 处理张量引用；`control_flow_refs()` 递归提取控制流上下文、嵌套上下文与映射中的引用，忽略 `context_name` 和 `branch`。重复的字符串字段（如 `WhileContextDef` 的 `loop_enter_names`、`loop_exit_names`）逐项计入，所以出口或入口节点已被剪枝的循环，其上下文会随 collection 一起删除，导出的模型里不会留下指向不存在节点的引用。
 
 ## 4. 不变量与跨模块约束
 
@@ -88,7 +88,7 @@ related:
 |---|---|
 | `tests/test_log.py` | 级别映射、格式、`configure()` 幂等、`emit_result()` 通道。 |
 | `tests/test_spec.py` | 默认 collection、稳定序列化、错误摘要。 |
-| `tests/test_graph_metadata.py` | 默认与严格端口策略、collection 保留与删除、嵌套控制流、opaque 值与解析失败。 |
+| `tests/test_graph_metadata.py` | 默认与严格端口策略、collection 保留与删除、嵌套控制流、opaque 值与解析失败、重复的循环入口与出口引用。 |
 | `tests/test_cli.py` | 错误到退出码的映射、stdout/stderr 分流。 |
 
 ```bash

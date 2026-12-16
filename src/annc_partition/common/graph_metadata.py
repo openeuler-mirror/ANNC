@@ -111,8 +111,9 @@ def control_flow_refs(message: Any) -> set[str]:
         if field.name in {"context_name", "branch"}:
             continue
         if field.type in (field.TYPE_STRING, field.TYPE_BYTES):
-            if isinstance(value, str) and value:
-                refs.add(value)
+            # A repeated field such as loop_exit_names holds many names.
+            values = value if field.is_repeated else (value,)
+            refs.update(item for item in values if isinstance(item, str) and item)
         elif field.type == field.TYPE_MESSAGE:
             if field.is_repeated:
                 if field.message_type.GetOptions().map_entry:

@@ -196,7 +196,7 @@ related:
 
 ## 4. 取值规则（本工具如何使用描述）
 
-属性取值与 I/O 文件已经实现；调用节点与入口链的物化、物化后的联合复核由图重写阶段完成，该阶段接入时在这里补齐细则。
+属性取值、I/O 文件、调用节点与入口链的物化以及物化后的联合复核均已实现；命令行加 `--granularity target` 即走完这条链路，见 [target.md](target.md)。
 
 - **属性值**：`const` 原样取用；`source`、`template` 按 §3.4、§3.5 派生；`option` 取自调用方提供的 `options`（§6）。缺失或越界的选项是契约错误，没有默认值。
 - **I/O 文件**：每个导出模型按 `io_file` 的模板渲染一份（§3.6），以 `io_file.filename` 为名写在该侧模型旁边，manifest 记下它的文件名与内容哈希。喂给模板的张量按上面 caller、callee 两侧的约定。
@@ -219,7 +219,7 @@ related:
 
 ## 6. 运行时需要提供的整数
 
-`source` 为 `option` 的属性没有默认值。跑工具的人通过 `options` 为每个 call 提供恰好是描述所声明的那些整数，形如 `{"<callee>": {"<option-attr>": <int>}}`。缺失、超出 64 位、多出的属性名或 target 都拒绝，不会回退到任何猜测值。只掌握“每个 target 一个整数”的调用方由 `option_values_from()` 按描述换算。
+`source` 为 `option` 的属性没有默认值。跑工具的人通过 `options` 为每个 call 提供恰好是描述所声明的那些整数，形如 `{"<callee>": {"<option-attr>": <int>}}`。缺失、超出 64 位、多出的属性名或 target 都拒绝，不会回退到任何猜测值。只掌握“每个 target 一个整数”的调用方由 `option_values_from()` 按描述换算；命令行用 `--call-option <target>=<整数>` 提供，每个非 host 目标至多给一次。
 
 ## 7. 版本与扩展
 

@@ -25,13 +25,15 @@ related:
 - 输出：改写后的 caller/callee 模型、每个模型旁的 I/O 文件与复核报告。
 - 边界：本包只做静态改写与复核，不加载、不执行图；描述文件不描述 TensorFlow 算子 ABI，也不表示这些算子已注册。
 
-本页随实现分步落地。当前已实现描述文件的完整读取，以及 I/O 文件的渲染与落盘（§3）；图重写与复核随后续变更补齐，届时同步本页。
+本页描述的链路已完整落地：描述文件的读取（§3.6–§3.9）、两侧的改写（§3.10）、两侧的复核（§3.11）与命令行接线（§3.12）。
 
 ## 2. 目录与关键文件
 
 | 文件 | 角色 |
 |---|---|
 | `target/op_spec.py` | 通信算子描述的唯一读者。当前提供描述文件的词表、描述模型、属性取值、严格加载与 I/O 文件渲染。 |
+| `target/transform.py` | `TargetCallTransformer`：按描述把算子无关的计划物化成改写后的模型副本。 |
+| `target/validate_connected.py` | `TargetCallConnectedValidator`：先跑计划校验器，再按同一份描述独立复核改写后的模型。 |
 
 ## 3. 公共接口
 
@@ -158,6 +160,64 @@ related:
 - 落盘由 `output/` 完成：渲染结果以 `(文件名, 内容)` 放进 `ConnectedModel.io_file`，随该侧模型一起写出并记入 manifest，见 [output 模块](../output.md) §3。
 - 文件名与文件格式都由上游在描述里定义，见 [call-op-spec.md](call-op-spec.md) §3.6；文件名不能与导出目录里模型自己的文件重名，`output/` 写出前会再校验一次。
 
+### 3.10 改写 caller 与 callee
+
+`TargetCallTransformer().connect(model, validated, plan, op_spec=None, options=None)` 读入 planner 交来的算子无关的计划，返回两侧改写后的模型副本（`ConnectedPlan`）。`op_spec` 省略时读模型旁的约定描述文件；`options` 提供 `option` 来源的整数（§3.5）。
+
+caller 侧的规则：
+
+- 保留 host 的计算节点与共享基础设施，调用涉及的节点全部移除。
+- 每个调用生成一个节点：名字是 `node_name_prefix + call.id`，算子是描述里的 `op_type`，输入是计划的有序边界张量，后接排序去重的控制源；属性逐个按描述取值（§3.4）。
+- 原先消费调用输出的 host 节点改读 `<调用节点>:<序号>`；`control_outputs` 记录的控制边在原输入位置改成 `^<调用节点>`，同一节点上重复的控制输入合并为一条。
+- 公开输入的生产者属于 callee 时，在 host 上重建同名的 Placeholder。
+- 清空全部 `SignatureDef`，并按 `io_file` 模板渲染 I/O 文件（§3.9）：`inputs` 是公开输入张量，`outputs` 是公开输出，其中由 callee 计算的已换成调用节点的输出端口。
+- `ConnectedModel` 记下生成的调用节点名（`call_nodes`）、被清空的签名与 I/O 文件。
+
+callee 侧的规则：
+
+- 保留该目标的计算节点与共享基础设施。调用没有数据输入时不插入入口链。
+- 有数据输入时，按描述的 `entry.nodes` 顺序插入入口链，每个节点的输入、设备与属性都来自描述；callee 中原本消费 `call.inputs[i]` 的节点改读扇出节点的第 i 个输出端口。
+- 来自其它目标的控制边在数据改接之后去掉；输出张量保持原名，不加别名节点。
+- 清空全部 `SignatureDef`，并渲染 I/O 文件：`inputs` 是入口链头的 `:0`（没有数据输入时为空），`outputs` 是该调用的全部输出张量。
+
+以下情况拒绝改写，抛 `CommunicationTransformError`：调用不是来自 host；调用要替换的节点仍留在 host 上，或包含不属于 callee 的节点；生成的节点名不合法，或与原图节点、保留节点重名；入口链节点与 callee 已有节点重名；控制边记录的位置与原图不符；公开输出在 caller 上、或调用的输出在 callee 上没有对应张量；图里有引用指向不存在的节点。
+
+### 3.11 复核 caller 与 callee
+
+`TargetCallConnectedValidator().validate(model, validated, connected, op_spec=None, options=None)` 返回一份 `ValidationReport`。它先运行 planner 的 `TargetCommunicationPlanValidator`（计划的身份、边界重算与调用环），再独立解码改写后的模型，按同一份描述逐项重算比对。
+
+| 诊断码 | 判定内容 |
+|---|---|
+| `communication_contract_mismatch` | 计划校验器拒绝了这份计划，错误记在 `plan` 上。 |
+| `communication_plan_environment` | 计划里出现 endpoint、凭证、超时或传输名。 |
+| `communication_callee_mismatch` | 改写出的目标集合与计划不一致。 |
+| `communication_saved_model` | 某一侧的模型字节解码不出来。 |
+| `communication_graph_reference` | 图里有引用指向不存在的节点。 |
+| `communication_call_node_mismatch` | 调用节点缺失；算子与描述不符；输入与计划的顺序不符；属性集合与描述不符，或某个属性的值、字段与按计划重算的结果不符。 |
+| `communication_caller_graph` | caller 残留调用涉及的节点；消费者没有改读调用节点的输出；控制边的目标缺失、仍指向原节点，或对调用节点的控制依赖不是恰好一条。 |
+| `communication_callee_graph` | callee 缺少调用涉及的节点或某个输出的生产者；残留 host 的计算节点；入口链节点缺失，或算子、设备、输入、属性集合与取值与描述不符；消费调用输入的节点缺失、输入位置不存在或没有改读扇出节点；仍带着来自外部的控制输入。 |
+| `communication_signature_mismatch` | caller 或 callee 仍带 `SignatureDef`；I/O 文件缺失、改名、不是标准 JSON、不是规范形式，或内容与按描述重新渲染的结果不符，消息给出第一处不一致的 JSON 路径。 |
+
+- 复核不改图、不加载图，只读取改写结果；每条诊断同时带 `code`、`subject` 与说明。
+
+### 3.12 命令行接线
+
+`CommunicationInserter(granularity).insert(model, validated, custom_ops=..., options=...)` 是两种粒度共用的入口，命令行在两种粒度下都调用它：
+
+- `region`：按区域调用改写并复核，行为与以前一致；传入描述或选项是契约错误。
+- `target`：先读模型旁的描述文件（缺失即报错，不退回任何内置名字），生成算子无关的计划并复核，再按 §3.10 改写两侧、按 §3.11 复核，返回绑定报告的 `ConnectedPlan`，由 `output/` 写出两侧模型。`options` 为每个非 host 目标提供一个整数：描述需要而未提供，或提供了没有调用的目标，都是契约错误。
+
+```bash
+# 模型旁需要有 callcontract/target.json；描述含 option 来源的属性时必须给 --call-option
+annc-partition SAVED_MODEL -g scope --hardware hardware.json --granularity target \
+  --call-option gpu=8 -o out
+# 只导出算子无关的计划与审计文件：不读描述文件，也不生成模型
+annc-partition SAVED_MODEL -g scope --hardware hardware.json --granularity target \
+  --plan-only -o out
+```
+
+`--call-option TARGET=INT` 可重复，每个目标至多一次，仅配合 `--granularity target`，且不能与 `--plan-only` 同用。选项的完整说明见 [cli.md](../cli.md)。
+
 ## 4. 不变量与跨模块约束
 
 - 描述文件是算子名、属性名、节点名与设备信息的唯一来源；本包的 Python 代码不拼写其中任何一项。
@@ -169,6 +229,9 @@ related:
 - I/O 文件的名字与内容只来自描述；本包不内置任何文件名或文件格式。
 - 节点名规则与 dtype 名称都取自 TensorFlow，本包不另存一份。
 - 测试与示例只使用合成的算子、属性与节点名。
+- 改写只作用于模型的独立副本，输入模型不变；同一份计划与描述的改写结果是确定的。
+- 生成的节点名必须是合法的 TensorFlow 节点名，且不与原图节点、保留节点重名。
+- 复核不复用改写产出的中间结果：期望值由计划与描述重新计算，命名与取值的规则函数两边共用。
 
 ## 5. 修改与扩展指引
 
@@ -177,15 +240,21 @@ related:
 - 新增一条读取规则：在 `tests/test_op_spec.py` 里补上它的拒绝用例，并更新本页对应的表。
 - 新增一种 I/O 文件槽位：同步 `MODEL_SLOTS`、`_slot`、`_render`、测试与 [call-op-spec.md](call-op-spec.md) §3.6。
 - 节点名规则随 TensorFlow 版本变化时，更新 `NODE_NAME_PATTERN` 与它的正反例。
+- 调整改写规则：同步 `tests/test_target_transform.py` 与本页 §3.10。
+- 新增或调整一条复核：在 `tests/test_target_connected.py` 里补上它的诊断用例，同时断言 `code`、`subject` 与消息，并更新本页 §3.11 的表。
 
 ## 6. 测试与验证
 
 | 测试文件 | 覆盖内容 |
 |---|---|
+| `tests/target_fixtures.py` | 合成模型、planner 产出的计划与从描述里读出来的名字，改写与复核的测试共用；不是测试模块。 |
+| `tests/test_target_connected.py` | caller 复核：改写结果零错误；计划被校验器拒绝、调用 id 无法命名节点、换了别的描述、选项整数不同、计划携带 endpoint；目标集合不符与模型解码失败；调用节点的算子、输入、属性集合与取值；残留节点、消费者改接与悬空引用；控制边；`SignatureDef` 与 I/O 文件的名字、形式与逐值内容。callee 复核：换了别的描述；缺少调用节点与输出生产者、残留 host 节点、消费者没有改读扇出节点、入口链每个节点的算子/设备/输入/属性、外部控制输入；`SignatureDef` 与 I/O 文件。 |
+| `tests/test_target_communication.py`、`tests/test_cli.py` | 门面 `insert()` 在 target 粒度下规划、改写、复核与检查选项；命令行端到端：按描述导出两侧模型与 I/O 文件且可复现，`--plan-only` 只导出计划，缺描述或缺选项时退出码 `2` 且不留输出目录。 |
+| `tests/test_target_transform.py` | caller 改写：调用节点的输入与属性、消费者改接、控制边合并、公开输入重建、I/O 文件内容、与区域粒度 caller 的对照、确定性与输入不变、显式描述优先、缺描述与缺选项时拒绝、无法物化的计划被拒绝。callee 改写：入口链的节点与属性、输入改接到扇出端口、I/O 文件内容、多端口张量的后缀标注、无数据输入时省略入口链，以及不属于该目标的节点、错位的控制边、不在 callee 上的输出与入口节点重名被拒绝。 |
 | `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝；根、入口链与 I/O 节的字段与槽位规则，整份描述从内存与文件加载，路径诊断，模型旁描述的发现与显式覆盖；I/O 文件按描述的模板渲染（列表槽位、`each`、重复槽位、字面量原样、规范字节）。 |
 
 ```bash
-python -m unittest tests.test_op_spec -v
+python -m unittest tests.test_op_spec tests.test_target_transform tests.test_target_connected -v
 ```
 
 夹具 `tests/fixtures/callcontract/synthetic-target.json` 是一份全合成的描述：算子名、节点名前缀和属性名都是它自己的，并且用上了属性的每一种取值方式。
