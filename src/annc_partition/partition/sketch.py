@@ -29,6 +29,40 @@ _POSITIVE_COST_OPTIONS = {
 }
 
 
+def _gpu_target_groups(view, members, gpu_nodes, gpu_device, cpus):
+    """Keep the remote cut intact and split only scopes with mixed placement."""
+    from tensorflow import DeviceSpec
+
+    cpu = next((d for d in cpus if d.machine_id == gpu_device.machine_id), None)
+    if cpu is None:
+        return (DeviceGroupSpec(gpu_device.id, tuple(members)),)
+
+    devices = {}
+    for name in sorted(gpu_nodes):
+        binding = view.nodes[name].device
+        try:
+            on_cpu = binding and DeviceSpec.from_string(binding).device_type == "CPU"
+        except ValueError as exc:
+            raise PartitionSpecError(f"Sketch node {name!r} has invalid device {binding!r}") from exc
+        devices[name] = cpu.id if on_cpu else gpu_device.id
+
+    groups = {cpu.id: set(), gpu_device.id: set()}
+    remaining = gpu_nodes.copy()
+    for unit, expanded in members.items():
+        names = expanded & gpu_nodes
+        owners = {devices[name] for name in names}
+        if len(owners) == 1:
+            groups[owners.pop()].add(unit)
+            remaining.difference_update(names)
+    # Mixed scopes and implicit control-flow members need explicit node ownership.
+    for name in remaining:
+        groups[devices[name]].add(PartitionUnitSpec("node", name))
+    return tuple(
+        DeviceGroupSpec(device, tuple(sorted(units, key=PartitionUnitSpec.key)))
+        for device, units in sorted(groups.items()) if units
+    )
+
+
 class SketchHeuristic:
     OPTION_NAMES = frozenset(_POSITIVE_COST_OPTIONS | {
         "gpu_preset", "gpu_arch", "unknown_dim", "ops", "ignore_device", "threshold",
@@ -163,13 +197,14 @@ class SketchHeuristic:
                 gpu_nodes.update(set(region) & nodes)
         cpu_units = tuple(PartitionUnitSpec("node", name) for name in sorted(nodes - gpu_nodes))
         cpu_group = DeviceGroupSpec(host_device.id, cpu_units)
-        gpu_group = DeviceGroupSpec(gpu_device.id, selected)
         if host_device.machine_id == gpu_device.machine_id:
+            gpu_group = DeviceGroupSpec(gpu_device.id, selected)
             targets = (TargetSpec("cpu", host_device.machine_id, (cpu_group, gpu_group)),)
         else:
+            groups = _gpu_target_groups(view, members, gpu_nodes, gpu_device, cpus)
             targets = (
                 TargetSpec("cpu", host_device.machine_id, (cpu_group,)),
-                TargetSpec("gpu", gpu_device.machine_id, (gpu_group,)),
+                TargetSpec("gpu", gpu_device.machine_id, groups),
             )
         # Preserve the public ANNC audit fields. The original CLI also emits
         # internal thresholds and diagnostics in its temporary candidate.
