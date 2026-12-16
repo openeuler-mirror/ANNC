@@ -269,6 +269,30 @@ class BoundaryDtypeTests(unittest.TestCase):
         with self.assertRaisesRegex(PartitionResolveError, "requests port 9"):
             interface_from_fetches(model, ("bad=parse:9",))
 
+    def test_resource_read_can_cross_but_handle_flow_and_variant_cannot(self):
+        for ref, dtype in (("read", 1), ("read:0", 1), ("ta:0", 20), ("ta:1", 1), ("read", 21)):
+            with self.subTest(ref=ref, dtype=dtype):
+                element_type = dtype if ref.startswith("read") else 1
+                model, candidate, report = self._design([
+                    {"name": "size", "op": "Placeholder", "attrs": {"dtype": 3}},
+                    {"name": "indices", "op": "Placeholder", "attrs": {"dtype": 3}},
+                    {"name": "ta", "op": "TensorArrayV3", "inputs": ["size"], "attrs": {"dtype": element_type}},
+                    {"name": "read", "op": "TensorArrayGatherV3", "inputs": ["ta", "indices", "ta:1"],
+                     "attrs": {"dtype": element_type}},
+                    {"name": "gpu/out", "op": "Identity", "inputs": [ref], "attrs": {"T": dtype}},
+                ])
+                if ref.startswith("read") and dtype == 1:
+                    self.assertEqual(report.errors, ())
+                    edge, = candidate.boundary_edges
+                    for bad in (replace(edge, dtype="int32"), replace(edge, evidence="unknown")):
+                        self.assertIn("resource_crossing", self._codes(
+                            model, replace(candidate, boundary_edges=(bad,))
+                        ))
+                else:
+                    error, = report.errors
+                    self.assertEqual((error.code, error.subject), ("resource_crossing", ref.split(":")[0]))
+                    self.assertIn(ref, error.message)
+
     def test_a_reference_handle_is_never_transferred(self):
         # A queue handle is a reference to a string, not a string: read as one
         # it crossed the boundary and wrote a callee TensorFlow cannot import.

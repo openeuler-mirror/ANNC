@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-11
+updated: 2026-12-16
 tags: [module, validate]
 related:
   - README.md
@@ -75,7 +75,7 @@ if report.errors:
 | `colocation_cut` | 同置组跨目标或跨设备。共享变量的只读查表按下文条件逐目标检查。 |
 | `boundary_edge_mismatch` | 候选边界边与重算边集合不一致。 |
 | `control_flow_crossing` | 控制边跨越目标边界。 |
-| `resource_crossing` | resource/variant 句柄跨越目标边界。 |
+| `resource_crossing` | 资源算子的输出默认不能跨目标。仅允许 `TensorArrayGatherV3`、`TensorArrayReadV3`、`TensorArraySizeV3`、`ReadVariableOp`、`LookupTableFindV2` 和 `VarIsInitializedOp` 的普通数据输出，且 `observed` 类型须与原图 OpDef 一致。句柄、TensorArray 的 `flow` 和资源算子的控制边仍须留在本地。 |
 | `save_restore_crossing` | save/restore 结构跨越目标边界。 |
 | `custom_crossing` | 自定义算子跨越目标边界且没有可用的契约证据：没有契约、跨界的是控制边、或端口超出契约声明的输出数；消息给出原因。 |
 | `boundary_dtype_conflict` | 边界张量的 dtype 与消费端 OpDef 对该数据输入要求的类型不一致：生产者是有契约的自定义算子时，消息指明算子与契约类型；是其他算子时，指明生产节点与边界张量。消费端未注册、输入类型无法确定，或该槽位是控制输入时不判定。有契约的自定义算子，其边界边声明的 dtype 与契约不一致时同样报出。 |
