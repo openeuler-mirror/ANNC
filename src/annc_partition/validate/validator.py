@@ -14,12 +14,20 @@ from annc_partition.reader.graph import (
     shared_infrastructure_nodes,
     tensor_live_nodes,
 )
-from annc_partition.reader.tensors import canonical_tensor, node_defs, parse_tensor, tensor_port
+from annc_partition.reader.tensors import (
+    _op_defined_dtype, canonical_tensor, node_defs, parse_tensor, serialisable_dtype, tensor_port,
+)
 
 if TYPE_CHECKING:
     from annc_partition.partition import CutCandidate
 
 logger = logging.getLogger(__name__)
+
+# Match Scope's resource reads. Each returns one value at port 0, never a flow token.
+_RESOURCE_READS = frozenset({
+    "TensorArrayGatherV3", "TensorArrayReadV3", "TensorArraySizeV3",
+    "ReadVariableOp", "LookupTableFindV2", "VarIsInitializedOp",
+})
 
 
 @dataclass(frozen=True)
@@ -400,6 +408,12 @@ class PartitionValidator:
             if source is None:
                 continue
             code = code_by_category.get(source.category)
+            if (source.category == OpCategory.RESOURCE and source.op in _RESOURCE_READS
+                    and not edge.control and edge.tensor in (edge.source, f"{edge.source}:0")
+                    and edge.evidence == "observed" and edge.dtype is not None
+                    and serialisable_dtype(edge.dtype)
+                    and edge.source in defs and edge.dtype == _op_defined_dtype(defs[edge.source], 0)):
+                continue
             if source.described:
                 fault = _contract_fault(edge, source, defs.get(edge.target))
                 if fault is None:
