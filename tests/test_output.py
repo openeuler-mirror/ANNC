@@ -509,6 +509,27 @@ class OutputTests(unittest.TestCase):
             write_partitioned_model(other, other_plan, output, connected=connected)
         self.assertFalse(output.exists())
 
+    def test_a_connected_plan_is_written_only_with_the_plan_s_model(self):
+        # A plan may carry no bound model; the model handed in beside it is
+        # then what the export is published from, so it has to be the one cut.
+        model, plan, connected = self._connected(name="bound.pb")
+        unbound = replace(plan, model=None)
+        output = self.directory / "unbound"
+        write_partitioned_model(model, unbound, output, connected=connected)
+        manifest = json.loads((output / "output-manifest.json").read_text())
+        self.assertEqual(manifest["source"]["sha256"], model.sha256)
+
+        # Same node names, another graph: nothing else in the writer would notice.
+        foreign_pipeline = [dict(node) for node in ACYCLIC_PIPELINE]
+        foreign_pipeline[1]["device"] = "/device:GPU:1"
+        foreign = SavedModelReader().read(
+            write_inference_model(self.directory, foreign_pipeline, name="foreign.pb")
+        )
+        output = self.directory / "foreign"
+        with self.assertRaisesRegex(OutputError, "connected export model identity"):
+            write_partitioned_model(foreign, unbound, output, connected=connected)
+        self.assertFalse(output.exists())
+
     def test_a_connected_plan_is_written_only_once_rechecked_clean(self):
         model, plan, connected = self._connected(name="rechecked.pb")
         for index, report in enumerate((None, SimpleNamespace(errors=(object(),)))):

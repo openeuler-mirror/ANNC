@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-16
+updated: 2026-12-17
 tags: [module, output, artifacts]
 related:
   - README.md
@@ -42,9 +42,11 @@ write_partitioned_model(model, plan, output_dir, connected=connected)
 
 `connected` 是仅限关键字的可选参数，默认 `None`。只有 `connected is None` 时使用静态路径；传入 `ConnectedPlan` 时原样写入其模型字节和通信审计产物，不绑定设备或生成 `device-binding.json`。默认 CLI 路径显式传入 `ConnectedPlan`，通信生成或校验失败时直接报错。
 
-输出目录须与输入目录不同且不存在或为空。两条路径共用资源复制、哈希、manifest/staging 与原子发布流程；失败时清理暂存目录。发布后的输出目录按进程 umask 创建，权限与手工建目录一致。
+输出目录须与输入目录不同且不存在或为空。两条路径共用资源复制、哈希、manifest/staging 与原子发布流程；失败时清理暂存目录。发布后的输出目录按进程 umask 创建，权限与手工建目录一致。导出目录里可能有模型权重等敏感内容：共享主机上它默认按 umask 可读，需要保密时请收紧 umask，或在写出后调整目录权限。
 
-传入 `ConnectedPlan` 时，写出前先核对它与随行的 `ValidatedPlan` 配套，任一条不满足即报 `OutputError`，不创建输出目录：
+写出前先核对手头的模型就是切分时所用的那个：`plan.model`，计划没有绑定模型时则是传入的 `model`。它的 SHA256 须与计划和 PartitionSpec 记录的图哈希一致，tags 一致；静态写出与只写计划的写出一向如此，传入 `ConnectedPlan` 时同样核对。
+
+传入 `ConnectedPlan` 时，还要核对它与随行的 `ValidatedPlan` 配套，任一条不满足即报 `OutputError`，不创建输出目录：
 
 - 两份计划记录的图哈希与 PartitionSpec 哈希一致；
 - 每个 target 只出现一次，且是安全的目录名；I/O 文件名合规；
@@ -112,7 +114,7 @@ out-connected/
 - `deployable` 固定为 `false`；通信计划保持部署无关。
 - 目标 id 作为子目录名前先经过 `is_valid_target_id()` 校验。
 - `io_file` 的文件名在写出前再校验一次：只能是一个普通文件名，不带路径分隔符，并且不是该侧目录为模型自己保留的名字（`saved_model.pb`、`device-binding.json`、`variables`、`assets`、`assets.extra`）；不合规时拒绝写出，不留下输出目录。
-- 传入的 `ConnectedPlan` 必须与 `ValidatedPlan` 配套并带着无 error 的复核报告；清单里的 `saved_model_sha256` 在写出前对模型字节重算核对。
+- 手头的模型（`plan.model`，未绑定时是传入的 `model`）必须是计划与 PartitionSpec 所切的那个，三条写出路径都先核对；传入的 `ConnectedPlan` 必须与 `ValidatedPlan` 配套并带着无 error 的复核报告；清单里的 `saved_model_sha256` 在写出前对模型字节重算核对。
 - 输出目录按进程 umask 创建，发布不改变其权限；资源文件就地分块计算 SHA256，不整体读入内存。
 
 ## 5. 修改与扩展指引
@@ -127,7 +129,7 @@ out-connected/
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `tests/test_static_output.py` | 静态设备绑定、边界 Placeholder 与元数据映射、manifest、资源复制及失败路径。 |
-| `tests/test_output.py` | ConnectedPlan 原始字节、双侧写出、通信 manifest、资源与原子发布；携带 I/O 文件的一侧与其不合规文件名；按 target 粒度的计划改写出的一对模型及其清单摘要；`ConnectedPlan` 与切分不配套、没有无 error 的复核报告、同一 target 出现两次、某侧哈希不描述其字节、切分未覆盖图中节点时拒绝写出且不留输出目录；发布目录权限跟随 umask。 |
+| `tests/test_output.py` | ConnectedPlan 原始字节、双侧写出、通信 manifest、资源与原子发布；携带 I/O 文件的一侧与其不合规文件名；按 target 粒度的计划改写出的一对模型及其清单摘要；`ConnectedPlan` 与切分不配套、没有无 error 的复核报告、同一 target 出现两次、某侧哈希不描述其字节、切分未覆盖图中节点时拒绝写出且不留输出目录；计划未绑定模型时，传入的模型不是计划所切的那个则拒绝写出；发布目录权限跟随 umask。 |
 | `tests/test_custom_ops.py` | manifest 的 `custom_ops` 键与 `notes` 说明在有无描述时的差别。 |
 | `tests/test_viewer.py`、`tests/test_viewer_html.py` | 图 JSON 完整性、哈希一致性与查看器契约；节点不属于任何一侧时报 `PlannerError`。 |
 

@@ -120,8 +120,11 @@ def write_partitioned_model(
     source_model = plan.model if plan.model is not None else model
     bindings = None
     hardware = plan.hardware
+    # Either way, the model at hand is the one the plan was cut from.
+    _check_model_identity(
+        source_model, plan, "static export" if connected is None else "connected export"
+    )
     if connected is None:
-        _check_static_binding(source_model, plan)
         try:
             bindings = prepare_bindings(plan, hardware, device_bindings)
         except DeviceBindingError as exc:
@@ -249,7 +252,7 @@ def write_communication_plan(
     ):
         raise OutputError("expected a target communication plan")
     source_model = plan.model if plan.model is not None else model
-    _check_static_binding(source_model, plan)
+    _check_model_identity(source_model, plan, "plan-only export")
     try:
         custom_ops = plan_contracts(plan, custom_ops)
         TargetCommunicationPlanValidator().validate(
@@ -426,11 +429,15 @@ def _partition_graph(source_model: SavedModelFile, plan: ValidatedPlan) -> bytes
         raise OutputError(str(exc)) from exc
 
 
-def _check_static_binding(model: SavedModelFile, plan: ValidatedPlan) -> None:
+def _check_model_identity(model: SavedModelFile, plan: ValidatedPlan, export: str) -> None:
+    """The model is the one the validated plan and its spec were cut from.
+
+    ``export`` names the writer in the two diagnoses.
+    """
     if not (model.sha256 == plan.graph_sha256
             == plan.candidate.spec.graph_sha256):
         raise OutputError(
-            "static export model identity must match the validated plan and spec"
+            f"{export} model identity must match the validated plan and spec"
         )
     source_tags = set(model.tags)
     spec_tags = plan.candidate.spec.tags
@@ -438,7 +445,7 @@ def _check_static_binding(model: SavedModelFile, plan: ValidatedPlan) -> None:
             or spec_tags is not None and source_tags != set(spec_tags)
             or source_tags != set(model.meta_graph.meta_info_def.tags)):
         raise OutputError(
-            "static export tags must match the selected model, validated plan "
+            f"{export} tags must match the selected model, validated plan "
             "and spec"
         )
 
