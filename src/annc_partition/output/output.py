@@ -6,8 +6,8 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import shutil
-import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -120,12 +120,17 @@ def write_partitioned_model(
     source_model = plan.model if plan.model is not None else model
     bindings = None
     hardware = plan.hardware
+    # Either way, the model at hand is the one the plan was cut from.
+    _check_model_identity(
+        source_model, plan, "static export" if connected is None else "connected export"
+    )
     if connected is None:
-        _check_static_binding(source_model, plan)
         try:
             bindings = prepare_bindings(plan, hardware, device_bindings)
         except DeviceBindingError as exc:
             raise OutputError(str(exc)) from exc
+    else:
+        _check_connected(plan, connected)
     target = Path(output_dir)
     _ensure_available(target, source_model.path)
     with _stage_output(target) as staging:
@@ -135,7 +140,7 @@ def write_partitioned_model(
         )
         report_bytes = plan.serialize()
         (staging / "validation-report.json").write_bytes(report_bytes)
-        graph_bytes = partition_graph_bytes(source_model, plan)
+        graph_bytes = _partition_graph(source_model, plan)
         (staging / "partition-graph.json").write_bytes(graph_bytes)
         notes = [
             "cross-target tensors are exposed as Placeholder inputs; no "
@@ -247,7 +252,7 @@ def write_communication_plan(
     ):
         raise OutputError("expected a target communication plan")
     source_model = plan.model if plan.model is not None else model
-    _check_static_binding(source_model, plan)
+    _check_model_identity(source_model, plan, "plan-only export")
     try:
         custom_ops = plan_contracts(plan, custom_ops)
         TargetCommunicationPlanValidator().validate(
@@ -263,7 +268,7 @@ def write_communication_plan(
         )
         report_bytes = plan.serialize()
         (staging / "validation-report.json").write_bytes(report_bytes)
-        graph_bytes = partition_graph_bytes(source_model, plan)
+        graph_bytes = _partition_graph(source_model, plan)
         (staging / "partition-graph.json").write_bytes(graph_bytes)
         plan_bytes = communication.serialize()
         (staging / "communication-plan.json").write_bytes(plan_bytes)
@@ -348,7 +353,7 @@ def write_communication_plan(
 def _stage_output(target: Path):
     """Publish beside the destination and clean up only our own staging directory."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
+    staging = _staging_directory(target)
     try:
         yield staging
         # Replacing an empty directory is atomic and never removes a nonempty one.
@@ -358,11 +363,81 @@ def _stage_output(target: Path):
         raise
 
 
-def _check_static_binding(model: SavedModelFile, plan: ValidatedPlan) -> None:
+def _staging_directory(target: Path) -> Path:
+    """A new directory beside ``target`` that only this run writes into.
+
+    It is made the way any directory is, so the umask, not the staging step,
+    decides who may enter the published output; a name already in use is
+    never taken over.
+    """
+    while True:
+        staging = target.parent / f".{target.name}.tmp-{secrets.token_hex(4)}"
+        try:
+            staging.mkdir()
+        except FileExistsError:
+            continue
+        return staging
+
+
+def _check_connected(plan: ValidatedPlan, connected: "ConnectedPlan") -> None:
+    """Write a connected plan only with its own cut and a clean recheck.
+
+    The model bytes are opaque here, so what ties them to ``plan`` is the
+    identity their own plan records and the digest each side claims. A side
+    that could not be placed on disk is refused before anything is staged.
+    """
+    recorded = connected.plan
+    if (
+        recorded.graph_sha256 != plan.graph_sha256
+        or recorded.partition_spec_sha256 != spec_sha256(plan.candidate.spec)
+    ):
+        raise OutputError(
+            "the connected models were rewritten from another model or cut; "
+            "pass the ValidatedPlan they were built from"
+        )
+    targets = [item.target for item in connected.models]
+    for item in connected.models:
+        _safe_side_name(item.target)
+        _checked_io_file(item, connected, item.target)
+        if hashlib.sha256(item.saved_model_bytes).hexdigest() != item.sha256:
+            raise OutputError(
+                f"{item.target}: saved_model_sha256 does not describe the "
+                "rewritten model bytes"
+            )
+    repeated = sorted({side for side in targets if targets.count(side) > 1})
+    if repeated:
+        raise OutputError(f"target {repeated[0]!r} appears more than once")
+    if connected.report is None or connected.report.errors:
+        raise OutputError(
+            "the connected plan was not rechecked clean; validate it before "
+            "writing it"
+        )
+
+
+def _safe_side_name(side: str) -> None:
+    if not is_valid_target_id(side):
+        raise OutputError(
+            f"target id {side!r} is not a safe output directory name"
+        )
+
+
+def _partition_graph(source_model: SavedModelFile, plan: ValidatedPlan) -> bytes:
+    """The graph JSON; a node left outside every side is an output fault."""
+    try:
+        return partition_graph_bytes(source_model, plan)
+    except PlannerError as exc:
+        raise OutputError(str(exc)) from exc
+
+
+def _check_model_identity(model: SavedModelFile, plan: ValidatedPlan, export: str) -> None:
+    """The model is the one the validated plan and its spec were cut from.
+
+    ``export`` names the writer in the two diagnoses.
+    """
     if not (model.sha256 == plan.graph_sha256
             == plan.candidate.spec.graph_sha256):
         raise OutputError(
-            "static export model identity must match the validated plan and spec"
+            f"{export} model identity must match the validated plan and spec"
         )
     source_tags = set(model.tags)
     spec_tags = plan.candidate.spec.tags
@@ -370,7 +445,7 @@ def _check_static_binding(model: SavedModelFile, plan: ValidatedPlan) -> None:
             or spec_tags is not None and source_tags != set(spec_tags)
             or source_tags != set(model.meta_graph.meta_info_def.tags)):
         raise OutputError(
-            "static export tags must match the selected model, validated plan "
+            f"{export} tags must match the selected model, validated plan "
             "and spec"
         )
 
@@ -493,10 +568,7 @@ def _write_sides(
     items = plan.candidate.sides if connected is None else connected.models
     for item in items:
         side = item.id if connected is None else item.target
-        if not is_valid_target_id(side):
-            raise OutputError(
-                f"target id {side!r} is not a safe output directory name"
-            )
+        _safe_side_name(side)
         io_file = _checked_io_file(item, connected, side)
         side_dir = staging / side
         side_dir.mkdir()
@@ -915,12 +987,14 @@ def _copy_resources(source_dir: Path, side_dir: Path) -> list[dict[str, Any]]:
         for path in sorted(destination.rglob("*")):
             if not path.is_file():
                 continue
-            data = path.read_bytes()
+            # Hash in place: a checkpoint shard may be far larger than memory.
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
             copied.append(
                 {
                     "path": str(path.relative_to(side_dir)),
-                    "size_bytes": len(data),
-                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "size_bytes": path.stat().st_size,
+                    "sha256": digest,
                 }
             )
     return copied

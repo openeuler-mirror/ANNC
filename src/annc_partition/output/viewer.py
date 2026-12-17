@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from annc_partition.common.errors import stable_json_bytes
+from annc_partition.common.errors import PlannerError, stable_json_bytes
 from annc_partition.partition import ValidatedPlan
 from annc_partition.reader import SavedModelFile
 from annc_partition.reader.graph import GraphView
@@ -87,6 +87,14 @@ def build_partition_graph(
         for side in plan.candidate.sides
         for name in side.nodes
     }
+    # Every node is shown on a side; a cut that leaves one out is a fault to
+    # name, not a lookup to fail.
+    uncovered = sorted(set(view.nodes) - shared - set(side_of))
+    if uncovered:
+        raise PlannerError(
+            f"the partition does not cover {len(uncovered)} node(s) of the "
+            f"graph, e.g. {uncovered[:3]}"
+        )
     nodes = []
     for item in _topology_nodes(view):
         name = item["name"]

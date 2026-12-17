@@ -3,13 +3,18 @@
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 from annc_partition.communication import CommunicationInserter
-from annc_partition.communication.target import TargetCallTransformer
+from annc_partition.communication.target import (
+    TargetCallConnectedValidator,
+    TargetCallTransformer,
+)
 from annc_partition.granularity import SplitGranularity
 from annc_partition.output import OutputError, write_communication_plan, write_partitioned_model
 from annc_partition.partition import GraphPartitioner, ScopeHeuristic
@@ -447,6 +452,13 @@ class OutputTests(unittest.TestCase):
         validated = cut(model)
         plan = target_plan(model, validated)
         connected = TargetCallTransformer().connect(model, validated, plan, options=options(plan))
+        # The writer publishes a rewrite only once it has been rechecked.
+        connected = replace(
+            connected,
+            report=TargetCallConnectedValidator().validate(
+                model, validated, connected, options=options(plan)
+            ),
+        )
 
         output = self.directory / "out"
         write_partitioned_model(model, validated, output, connected=connected)
@@ -479,3 +491,99 @@ class OutputTests(unittest.TestCase):
         self.assertNotIn(
             "AnncRemoteCall nodes replace cross-target Placeholder inputs", manifest["notes"]
         )
+
+    def test_a_connected_plan_is_written_only_with_its_own_cut(self):
+        # The models are opaque bytes to the writer; the identity recorded on
+        # their own plan is what ties them to the cut handed in beside them.
+        model, plan, connected = self._connected(name="cut.pb")
+        other_pipeline = [dict(node) for node in ACYCLIC_PIPELINE]
+        other_pipeline[3] = {**other_pipeline[3], "name": "cpu/result"}
+        other = SavedModelReader().read(
+            write_inference_model(self.directory, other_pipeline, name="other.pb")
+        )
+        other_plan = GraphPartitioner().design(
+            other, heuristic=ScopeHeuristic("gpu", hardware=gpu_fixture_hardware())
+        )
+        output = self.directory / "mixed"
+        with self.assertRaisesRegex(OutputError, "another model or cut"):
+            write_partitioned_model(other, other_plan, output, connected=connected)
+        self.assertFalse(output.exists())
+
+    def test_a_connected_plan_is_written_only_with_the_plan_s_model(self):
+        # A plan may carry no bound model; the model handed in beside it is
+        # then what the export is published from, so it has to be the one cut.
+        model, plan, connected = self._connected(name="bound.pb")
+        unbound = replace(plan, model=None)
+        output = self.directory / "unbound"
+        write_partitioned_model(model, unbound, output, connected=connected)
+        manifest = json.loads((output / "output-manifest.json").read_text())
+        self.assertEqual(manifest["source"]["sha256"], model.sha256)
+
+        # Same node names, another graph: nothing else in the writer would notice.
+        foreign_pipeline = [dict(node) for node in ACYCLIC_PIPELINE]
+        foreign_pipeline[1]["device"] = "/device:GPU:1"
+        foreign = SavedModelReader().read(
+            write_inference_model(self.directory, foreign_pipeline, name="foreign.pb")
+        )
+        output = self.directory / "foreign"
+        with self.assertRaisesRegex(OutputError, "connected export model identity"):
+            write_partitioned_model(foreign, unbound, output, connected=connected)
+        self.assertFalse(output.exists())
+
+    def test_a_connected_plan_is_written_only_once_rechecked_clean(self):
+        model, plan, connected = self._connected(name="rechecked.pb")
+        for index, report in enumerate((None, SimpleNamespace(errors=(object(),)))):
+            with self.subTest(report=report):
+                output = self.directory / f"unrechecked-out-{index}"
+                with self.assertRaisesRegex(OutputError, "not rechecked clean"):
+                    write_partitioned_model(
+                        model, plan, output, connected=replace(connected, report=report)
+                    )
+                self.assertFalse(output.exists())
+
+    def test_a_side_whose_digest_does_not_describe_its_bytes_is_refused(self):
+        model, plan, connected = self._connected(name="digest.pb")
+        for index, side in enumerate(connected.models):
+            with self.subTest(target=side.target):
+                marked = replace(side, sha256="0" * 64)
+                models = tuple(
+                    marked if item.target == side.target else item
+                    for item in connected.models
+                )
+                output = self.directory / f"digest-out-{index}"
+                with self.assertRaisesRegex(
+                    OutputError, "saved_model_sha256 does not describe"
+                ):
+                    write_partitioned_model(
+                        model, plan, output, connected=replace(connected, models=models)
+                    )
+                self.assertFalse(output.exists())
+
+    def test_a_target_written_twice_is_refused(self):
+        model, plan, connected = self._connected(name="twice.pb")
+        doubled = replace(connected, models=connected.models + connected.models[:1])
+        output = self.directory / "twice-out"
+        with self.assertRaisesRegex(OutputError, "appears more than once"):
+            write_partitioned_model(model, plan, output, connected=doubled)
+        self.assertFalse(output.exists())
+
+    def test_the_published_directory_follows_the_umask(self):
+        model, plan, connected = self._connected(name="umask.pb")
+        previous = os.umask(0o027)
+        self.addCleanup(os.umask, previous)
+        output = self.directory / "umask-out"
+        write_partitioned_model(model, plan, output, connected=connected)
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE((output / "cpu").stat().st_mode), 0o750)
+
+    def test_a_graph_node_outside_every_side_is_an_output_fault(self):
+        model, plan, connected = self._connected(name="uncovered.pb")
+        cpu, gpu = plan.candidate.sides
+        starved = replace(
+            plan, candidate=replace(plan.candidate, sides=(replace(cpu, nodes=()), gpu))
+        )
+        output = self.directory / "uncovered-out"
+        with self.assertRaisesRegex(OutputError, "does not cover"):
+            write_partitioned_model(model, starved, output, connected=connected)
+        self.assertFalse(output.exists())
+        self.assertEqual(list(self.directory.glob(".uncovered-out.tmp-*")), [])

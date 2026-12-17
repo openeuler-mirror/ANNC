@@ -179,6 +179,22 @@ class TargetCallCallerValidatorTests(_ConnectedTestCase):
             "must not carry endpoints",
         )
 
+    def test_an_option_missing_or_mistyped_is_reported_not_raised(self):
+        # The validator returns its findings; an integer the caller left out or
+        # did not supply as an integer is one of them, on the call it belongs to.
+        for supplied in (None, {self.call.callee: {SIZE: True}}):
+            with self.subTest(options=supplied):
+                report = TargetCallConnectedValidator().validate(
+                    self.model, self.cut, self.connected, op_spec=SPEC, options=supplied
+                )
+                self.assertEqual(
+                    [(error.code, error.subject) for error in report.errors],
+                    [("communication_call_node_mismatch", self.call_id)],
+                )
+                self.assertIn(
+                    "must be supplied as a 64-bit integer", report.errors[0].message
+                )
+
     def test_connected_models_must_decode_and_cover_targets(self):
         caller = self.connected.model("cpu")
         self.assert_refused(
