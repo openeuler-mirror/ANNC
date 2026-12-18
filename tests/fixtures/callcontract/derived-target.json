@@ -1,0 +1,62 @@
+{
+  "schema_version": 5,
+  "kind": "target_call",
+  "call_op": {
+    "op_type": "UnitCallOp",
+    "node_name_prefix": "unit/call/",
+    "nodes": [
+      {
+        "name": "unit/dims", "op": "Shape", "inputs": [{"binding": "input:0"}],
+        "attributes": {"T": {"proto": "type", "const": "float32"}}
+      },
+      {
+        "name": "unit/lo", "op": "Const",
+        "attributes": {
+          "dtype": {"proto": "type", "const": "int32"},
+          "value": {"proto": "tensor", "const": {"dtype": "int32", "shape": [1], "values": [0]}}
+        }
+      },
+      {
+        "name": "unit/hi", "op": "Const",
+        "attributes": {
+          "dtype": {"proto": "type", "const": "int32"},
+          "value": {"proto": "tensor", "const": {"dtype": "int32", "shape": [1], "values": [1]}}
+        }
+      },
+      {
+        "name": "unit/select", "op": "StridedSlice", "device": "/device:CPU:0",
+        "inputs": ["unit/dims:0", "unit/lo:0", "unit/hi:0", "unit/hi:0"],
+        "attributes": {
+          "T": {"proto": "type", "const": "int32"},
+          "Index": {"proto": "type", "const": "int32"},
+          "shrink_axis_mask": {"proto": "int", "const": 1},
+          "_output_shapes": {"proto": "list(shape)", "const": [[]]}
+        }
+      }
+    ],
+    "extra_inputs": [{"position": 0, "tensor": "unit/select:0", "name": "extent"}],
+    "attributes": {
+      "InTypes": {"proto": "list(type)", "source": "call_input_dtypes"},
+      "OutTypes": {"proto": "list(type)", "source": "output_dtypes"},
+      "Refs": {"proto": "list(string)", "source": "call_input_tensors"},
+      "Fields": {"proto": "list(string)", "source": "call_input_names"}
+    }
+  },
+  "entry": {
+    "nodes": [
+      {"name": "unit/feed", "op": "Placeholder",
+       "attributes": {"dtype": {"proto": "type", "const": "int64"}}},
+      {
+        "name": "unit/read", "op": "UnitRead", "inputs": ["unit/feed"],
+        "outputs": {"per": "input"},
+        "attributes": {
+          "Fields": {"proto": "list(string)", "source": "entry_output_names",
+                     "suffix": "@plain", "suffix_overrides": {"input:0": "@other"}},
+          "Types": {"proto": "list(type)", "source": "entry_output_dtypes"},
+          "Shapes": {"proto": "list(shape)", "source": "entry_output_shapes"}
+        }
+      }
+    ]
+  },
+  "io_file": {"filename": "io.json", "document": {"feed": {"$": "inputs"}, "fetch": {"$": "outputs"}}}
+}

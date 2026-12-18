@@ -20,9 +20,9 @@ from annc_partition.common.errors import (
     CommunicationContractError,
     stable_json_bytes,
 )
+from annc_partition.communication.target.binding import InputLayout, bind_inputs
 from annc_partition.communication.target.op_spec import (
     CommunicationOpSpec,
-    attribute_value,
     decode_standard_json,
     io_file_document,
     is_node_name,
@@ -151,12 +151,17 @@ class TargetCallConnectedValidator:
         calls_by_callee: dict[str, list[TargetCall]] = {}
         for call in plan.calls:
             calls_by_callee.setdefault(call.callee, []).append(call)
+            try:
+                layout = bind_inputs(call, op_spec)
+            except CommunicationContractError as exc:
+                _error(entries, "communication_contract_mismatch", call.id, str(exc))
+                continue
             if call.caller in metas:
                 _check_caller_graph(
-                    plan, call, metas[call.caller], entries, op_spec, options
+                    plan, call, metas[call.caller], entries, op_spec, options, layout
                 )
             if call.callee in metas:
-                _check_callee_graph(validated, call, metas[call.callee], entries, op_spec)
+                _check_callee_graph(validated, call, metas[call.callee], entries, op_spec, layout)
         for callee, callee_calls in sorted(calls_by_callee.items()):
             if callee in metas:
                 _check_callee_interface(
@@ -170,7 +175,11 @@ class TargetCallConnectedValidator:
 
 
 def _check_references(graph_def: Any, target: str, entries: list[Any]) -> None:
-    names = {node.name for node in graph_def.node}
+    names = set()
+    for node in graph_def.node:
+        if node.name in names:
+            _error(entries, "communication_graph_reference", node.name, f"{target}: duplicate node")
+        names.add(node.name)
     for node in graph_def.node:
         for ref in node.input:
             base = canonical_tensor(ref[1:] if ref.startswith("^") else ref).rsplit(":", 1)[0]
@@ -291,6 +300,7 @@ def _check_caller_graph(
     entries: list[Any],
     op_spec: CommunicationOpSpec,
     options: Mapping[str, Mapping[str, int]] | None,
+    layout: InputLayout,
 ) -> None:
     nodes = {node.name: node for node in meta.graph_def.node}
     call_node = plan_call_node(op_spec, call)
@@ -301,6 +311,10 @@ def _check_caller_graph(
             call.id,
             f"generated node name {call_node!r} is not a valid TensorFlow node name",
         )
+    for expected in layout.helpers:
+        if nodes.get(expected.name) != expected:
+            _error(entries, "communication_caller_graph", expected.name,
+                   "caller helper missing or differs from the operator description")
     node = nodes.get(call_node)
     if node is None:
         _error(
@@ -319,7 +333,7 @@ def _check_caller_graph(
                 f"{op_spec.call_op.op_type!r}",
             )
         if [_normalise_ref(ref) for ref in node.input] != [
-            _normalise_ref(ref) for ref in plan_node_inputs(call)
+            _normalise_ref(ref) for ref in plan_node_inputs(call, layout)
         ]:
             _error(
                 entries,
@@ -327,7 +341,7 @@ def _check_caller_graph(
                 call.id,
                 "call node inputs differ from the plan order",
             )
-        _check_call_attrs(node, call, op_spec, options, entries)
+        _check_call_attrs(node, call, op_spec, options, entries, layout)
     retained = {parse_tensor(item.tensor)[0] for item in plan.interface.inputs}
     leaked = sorted((set(call.nodes) - retained) & set(nodes))
     if leaked:
@@ -401,6 +415,7 @@ def _check_call_attrs(
     op_spec: CommunicationOpSpec,
     options: Mapping[str, Mapping[str, int]] | None,
     entries: list[Any],
+    layout: InputLayout,
 ) -> None:
     """The call node carries exactly the described attributes, each with its derived value."""
 
@@ -424,7 +439,7 @@ def _check_call_attrs(
     for spec in op_spec.call_op.attributes:
         try:
             actual = read_attr(node.attr[spec.name], spec.proto, label=spec.name)
-            expected = attribute_value(call, spec, option_value.get(spec.name))
+            expected = layout.value(call, spec, option_value.get(spec.name))
         except CommunicationContractError as exc:
             fault(str(exc))
             continue
@@ -437,6 +452,7 @@ def _check_callee_entry(
     nodes: Any,
     op_spec: CommunicationOpSpec,
     entries: list[Any],
+    layout: InputLayout,
 ) -> None:
     """Verify every node of the described entry chain for one call."""
 
@@ -460,7 +476,7 @@ def _check_callee_entry(
                 f"callee entry node {spec.name!r} device is {node.device!r}, "
                 f"expected {spec.device or ''!r}",
             )
-        if [canonical_tensor(ref) for ref in node.input] != [
+        if [_normalise_ref(ref) for ref in node.input] != [
             canonical_tensor(ref) for ref in spec.inputs
         ]:
             fault(
@@ -484,7 +500,7 @@ def _check_callee_entry(
                 actual = read_attr(
                     node.attr[attribute.name], attribute.proto, label=attribute.name
                 )
-                expected = attribute_value(call, attribute, None)
+                expected = layout.value(call, attribute)
             except CommunicationContractError as exc:
                 fault(spec.name, str(exc))
                 continue
@@ -502,6 +518,7 @@ def _check_callee_graph(
     meta: Any,
     entries: list[Any],
     op_spec: CommunicationOpSpec,
+    layout: InputLayout,
 ) -> None:
     nodes = {node.name: node for node in meta.graph_def.node}
     missing = sorted(name for name in call.nodes if name not in nodes)
@@ -527,9 +544,9 @@ def _check_callee_graph(
             f"callee graph contains {len(leaked)} host compute node(s)",
         )
     if call.inputs:
-        _check_callee_entry(call, nodes, op_spec, entries)
+        _check_callee_entry(call, nodes, op_spec, entries, layout)
         fanout = op_spec.entry.fanout.name
-        for index, item in enumerate(call.inputs):
+        for index, item in enumerate(layout.boundary):
             expected_tensor = f"{fanout}:{index}"
             for consumer in item.consumers:
                 target = nodes.get(consumer.node)
@@ -551,7 +568,7 @@ def _check_callee_graph(
                         f"{item.name!r} does not exist",
                     )
                     continue
-                ref = canonical_tensor(target.input[consumer.index])
+                ref = _normalise_ref(target.input[consumer.index])
                 if ref != expected_tensor:
                     _error(
                         entries,

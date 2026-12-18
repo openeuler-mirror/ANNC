@@ -21,26 +21,25 @@ related:
 
 - 约定路径：`<SAVED_MODEL 目录>/callcontract/target.json`，与 `customop/` 并列。库调用方可显式传入文件路径或已加载的 `CommunicationOpSpec`，优先于约定路径。
 - 一份模型对应一份描述，其中的调用算子用于该模型的全部调用；当前只支持一个 host 加一个非 host 目标。
-- 描述只说“怎么写”，不含具体取值：属性值由本工具按计划里的调用边界逐个派生，所以描述与模型内容无关，换模型不必换描述。
+- 普通数据边、控制边和输出取自通信计划。引用具体张量的前置节点、顺序、别名与后缀覆盖依赖模型边界，换模型时需核对这些引用。
 - 描述文件的 schema 不描述 TensorFlow 算子 ABI，也不表示这些算子已注册；它只是本工具物化与复核调用节点所依据的约定。
 - 唯一读者是 `communication/target/op_spec.py`，它是本定义的执行者；上游产出后可直接用它自检（§7）。
 
 ## 2. 结构总览
 
-当前版本 `schema_version = 4`。下面是完整骨架，`<...>` 为占位符：
+当前版本 `schema_version = 5`。仅接受这一版本。下面是基本骨架，`<...>` 为占位符：
 
 ```json
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "kind": "target_call",
   "call_op": {
     "op_type": "<call-op-type>",
     "node_name_prefix": "<generated-node-prefix/>",
     "attributes": {
-      "<in-types-attr>":  {"proto": "list(type)",   "source": "input_dtypes"},
+      "<in-types-attr>":  {"proto": "list(type)",   "source": "call_input_dtypes"},
       "<out-types-attr>": {"proto": "list(type)",   "source": "output_dtypes"},
-      "<name-list-attr>": {"proto": "list(string)", "source": "input_tensors",
-                           "suffix": "<suffix>"},
+      "<name-list-attr>": {"proto": "list(string)", "source": "call_input_names"},
       "<route-key-attr>": {"proto": "string",       "template": "{callee}<suffix>"},
       "<option-attr>":    {"proto": "int",          "source": "option"},
       "<literal-attr>":   {"proto": "string",       "const": "<value>"}
@@ -56,10 +55,10 @@ related:
                       "_output_shapes": {"proto": "list(shape)", "const": [null]}}},
       {"name": "<fanout>", "op": "<merge-op-type>", "device": "<device>",
        "inputs": ["<pack>"], "outputs": {"per": "input"},
-       "attributes": {"<name-list-attr>": {"proto": "list(string)", "source": "input_tensors",
+       "attributes": {"<name-list-attr>": {"proto": "list(string)", "source": "entry_output_names",
                                           "suffix": "<suffix>"},
-                      "<types-attr>": {"proto": "list(type)", "source": "input_dtypes"},
-                      "<shapes-attr>": {"proto": "list(shape)", "source": "input_shapes"}}}
+                      "<types-attr>": {"proto": "list(type)", "source": "entry_output_dtypes"},
+                      "<shapes-attr>": {"proto": "list(shape)", "source": "entry_output_shapes"}}}
     ]
   },
   "io_file": {
@@ -79,8 +78,12 @@ related:
 
 | 位置 | 字段 | 必填 | 含义 |
 |---|---|---|---|
-| 根 | `schema_version` | 是 | 整数，必须等于 `4`。 |
+| 根 | `schema_version` | 是 | 整数，必须等于 `5`。 |
 | 根 | `kind` | 是 | 固定 `"target_call"`。 |
+| 根 | `input_order` | 否 | 全部计算输入的有序数组，元素为规范的 `node:port`。缺省沿用计划顺序。 |
+| 根 | `input_aliases` | 否 | 按计算输入引用指定部分或全部字段名，见 §3.5。 |
+| `call_op` | `nodes` | 否 | 在调用侧构造额外输入的前置节点，见 §4。 |
+| `call_op` | `extra_inputs` | 否 | 额外输入的最终位置、张量引用与可选字段名，见 §4。 |
 | `call_op` | `op_type` | 是 | 非空字符串，写入调用节点的 `op`。 |
 | `call_op` | `node_name_prefix` | 是 | 调用节点名 = `node_name_prefix + call.id`；它本身须是合法的 TensorFlow 节点名。 |
 | `call_op` | `attributes` | 是 | 对象，可为空；键是调用节点的属性名，值是 §3.1 的属性描述。 |
@@ -94,7 +97,7 @@ related:
 
 ### 3.1 属性描述
 
-每个属性对象恰含 `proto`，再加上 `const`、`source`、`template` 三者之一，以及可选的 `suffix`。
+每个属性对象恰含 `proto`，再加上 `const`、`source`、`template` 三者之一，以及适用于该来源的可选后缀字段。
 
 | 字段 | 含义 |
 |---|---|
@@ -102,7 +105,8 @@ related:
 | `const` | 字面量，按 `proto` 定型（§3.3）。 |
 | `source` | 从本次调用的边界或运行时选项取值（§3.4）。 |
 | `template` | 一个字符串，其中 `{caller}`、`{callee}` 被替换成本次调用的两个 target（§3.5）。 |
-| `suffix` | 可选，只能配 `source = "input_tensors"`：追加在每个张量名之后的非空字符串（§3.5）。 |
+| `suffix` | 可选，用于 `input_tensors` 或 `entry_output_names` 的非空默认后缀（§3.5）。 |
+| `suffix_overrides` | 仅用于 `entry_output_names`，按原张量引用指定非空后缀。 |
 
 ### 3.2 `proto`
 
@@ -115,8 +119,9 @@ related:
 | `list(type)` | `list.type` | dtype 名的数组 |
 | `list(string)` | `list.s` | 字符串数组 |
 | `list(shape)` | `list.shape` | shape 的数组；`null` 表示未知秩，维度 `null` 表示未知维度 |
+| `tensor` | `tensor` | 例如 `{"dtype":"int32","shape":[1],"values":[0]}` |
 
-`float`、`list(int)`、`tensor`、`func` 等其余 AttrValue 种类不支持（§7）。
+`float`、`list(int)`、`func` 等其余 AttrValue 种类不支持（§7）。
 
 ### 3.3 `const`
 
@@ -130,6 +135,7 @@ related:
 | `string` | 字符串。 |
 | `list(type)`、`list(string)` | 数组，元素须为 dtype 名、字符串。 |
 | `list(shape)` | 数组，元素为 `null` 或由非负整数与 `null` 组成的数组；`-1` 不合法，未知维度写 `null`。 |
+| `tensor` | 仅支持 `int32`、`int64`。形状为非负整数数组，`[]` 表示标量。扁平整数数组 `values` 长度等于形状各维的乘积，元素不得越界。 |
 
 ### 3.4 `source`
 
@@ -139,16 +145,40 @@ related:
 | `output_dtypes` | `list(type)` | `call.outputs` 各张量的 dtype 名 | 两处 |
 | `input_tensors` | `list(string)` | `call.inputs` 各张量的规范化 `node:port` | 两处 |
 | `input_shapes` | `list(shape)` | `call.inputs` 各张量的 shape | 两处 |
+| `call_input_tensors` | `list(string)` | 插入额外输入后的全部数据引用 | 仅调用节点 |
+| `call_input_names` | `list(string)` | 与调用节点数据输入一一对应的字段名 | 仅调用节点 |
+| `call_input_dtypes` | `list(type)` | 与调用节点数据输入一一对应的 dtype | 仅调用节点 |
+| `entry_output_names` | `list(string)` | 入口的计算输入字段名，按 §3.5 处理后缀 | 仅入口链 |
+| `entry_output_dtypes` | `list(type)` | 计算输入的 dtype | 仅入口链 |
+| `entry_output_shapes` | `list(shape)` | 计算输入的 shape | 仅入口链 |
 | `option` | `int` | 跑工具的人为该 callee 提供的一个整数（§6） | 仅调用节点 |
 
-同一个来源可以供给多个属性。`option` 只出现在调用节点上，因为选项是按调用提供的。
+所有计算输入来源（包括 `input_*`）都按 `input_order` 或计划顺序取值。只有 `call_input_*` 包含额外输入。控制边不进入以上列表。同一个来源可以供给多个属性。`option` 只出现在调用节点上，因为选项是按调用提供的。
 
 ### 3.5 `template` 与 `suffix`
 
 这两个字段都是“原样替换”，没有转义写法：
 
 - `template`：非空字符串，必须含 `{caller}` 或 `{callee}` 至少一个，固定值请写 `const`。除这两个占位符外不得出现任何大括号。本工具把 `{caller}` 换成 `call.caller`、`{callee}` 换成 `call.callee`，其余字符原样保留。
-- `suffix`：非空字符串。本工具在每个 `node:port` 之后原样追加它，所以 `a:1` 变成 `a:1<suffix>`，不会与 `a` 的端口混淆。
+- `input_tensors` 使用完整张量引用，直接追加可选的 `suffix`。
+- `call_input_names` 将最后的端口分隔符换成下划线，例如 `block/a:1` 生成 `block/a_1`。如需别名，可在根对象填写 `"input_aliases": {"block/a:1": {"call_name": "left"}}`。
+- `entry_output_names` 沿用对应调用字段名，追加 `suffix`。按原始引用查找 `suffix_overrides`，命中时替换默认后缀。两项均未配置时不追加字符。例如下列配置将 `block/a:1` 写为 `block/a_1:1`，配合上面的别名则写为 `left:1`。
+
+```json
+{
+  "proto": "list(string)",
+  "source": "entry_output_names",
+  "suffix": ":0",
+  "suffix_overrides": {
+    "block/a:1": ":1",
+    "block/b:0": {"suffix": ":1", "optional": true}
+  }
+}
+```
+
+字符串覆盖要求张量在计算输入中，缺失时报错。若某条支路仅在部分切分中保留，可以使用对象写法，必填非空字符串 `suffix` 和布尔值 `optional`。上例中 `block/b:0` 出现在边界时追加 `:1`，缺失时忽略该项，不新增数据边、名称或端口。`optional: false` 与字符串写法等价。此选项只影响该后缀规则，仍严格检查 `input_order`、`input_aliases` 和前置节点的引用。
+
+每条别名至少指定 `call_name`、`entry_name` 之一。`entry_name` 指定完整入口字段名，跳过默认后缀，与同一张量的后缀覆盖互斥。两侧各自的字段名必须唯一。后缀仅作为字符串写入属性，工具不推断其运行时含义。
 
 ### 3.6 `io_file`：导出模型旁的 JSON 文件
 
@@ -209,8 +239,16 @@ related:
 
 - **属性值**：`const` 原样取用；`source`、`template` 按 §3.4、§3.5 派生；`option` 取自调用方提供的 `options`（§6）。缺失或越界的选项是契约错误，没有默认值。
 - **I/O 文件**：每个导出模型按 `io_file` 的模板渲染一份（§3.6），以 `io_file.filename` 为名写在该侧模型旁边，manifest 记下它的文件名与内容哈希。喂给模板的张量按上面 caller、callee 两侧的约定。
-- **调用节点**：每个 call 在 caller 侧对应一个节点，名字 = `node_name_prefix + call.id`，`op` = `op_type`，输入是计划的有序输入张量，后接排序去重的控制源。
-- **入口链**：仅当调用有数据输入时插入，按 `nodes` 的声明顺序逐个物化；恰有一个无输入的链头，它的 `:0` 是 callee 的流输入；恰有一个 `outputs.per = "input"` 的扇出节点，其第 i 个输出端口对应 `call.inputs[i]`。
+- **调用节点**：每个 call 在 caller 侧对应一个节点，名字 = `node_name_prefix + call.id`，`op` = `op_type`，输入由排序后的计算输入和 `extra_inputs` 组成，最后追加排序去重的控制源。
+- **入口链**：仅当调用有数据输入时插入，按 `nodes` 的声明顺序逐个物化；恰有一个无输入的链头，它的 `:0` 是 callee 的流输入；恰有一个 `outputs.per = "input"` 的扇出节点，其第 i 个输出端口对应排序后的第 i 个计算输入。额外输入不占用入口端口。
+
+### 4.1 调用侧前置节点和额外输入
+
+[完整合成配置](../../../tests/fixtures/callcontract/derived-target.json) 通过 `Shape`、两个整数 `Const` 和 `StridedSlice` 提取首维长度。以该配置中的 `input:0` 为唯一计算输入时，调用侧数据边为 `[unit/select:0, input:0]`，字段名为 `[extent, input_0]`，入口端仍只有 `input_0@other` 一个字段。通信计划保留这一条计算输入。
+
+1. `call_op.nodes` 按声明顺序生成。每个节点必填 `name`、`op`，可选 `device`、`inputs`、`attributes`。属性只接受 `const`。输入写成 `{"binding":"input:0"}` 表示读取已有计算边界张量，字符串 `"unit/dims:0"` 表示读取更早的前置节点。引用均须写明端口。
+2. `call_op.extra_inputs` 的每项指定前置节点输出和从零开始的最终数据位置，例如 `{"position":0,"tensor":"unit/select:0","name":"extent"}`。`name` 可省略，默认使用 `node_port`。位置不得重复或越界。每个前置节点都必须直接或间接供给额外输入。
+3. 绑定计划时检查顺序是否完整、别名及必需的后缀规则是否引用了实际输入。前置节点限本地已注册的无状态算子，依据 OpDef 核对属性类型、输入类型和输出端口。生成节点不得与原图重名。该静态检查不执行计算，也不保证运行时形状满足算子要求。
 
 ## 5. 加载规则
 
@@ -218,9 +256,9 @@ related:
 
 1. 每个对象恰好包含 §3 声明的键：缺键、多键都拒绝，没有可以自由添加的字段。
 2. 文件须是标准 JSON：UTF-8、无 BOM；同一对象内不得重复键；不得出现 `NaN`、`Infinity`、`-Infinity`；嵌套深度不得超过解释器的递归上限。
-3. `schema_version` 必须是整数且等于 `4`；`kind` 必须是 `"target_call"`。
+3. `schema_version` 必须是整数且等于 `5`；`kind` 必须是 `"target_call"`。
 4. 名字合法：`node_name_prefix` 与入口链每个节点的 `name` 必须符合 TensorFlow 的节点名规则 `^[A-Za-z0-9.][A-Za-z0-9_.\\/>-]*$`（首字符不能是 `_` 或 `-`）。生成出的调用节点名按同一规则复核。
-5. 每个属性恰含 `const`、`source`、`template` 三者之一；`suffix` 只属于 `source = "input_tensors"`；`option` 只能用于调用节点。
+5. 每个属性恰含 `const`、`source`、`template` 三者之一；后缀字段遵循 §3.5；`option` 只能用于调用节点。
 6. 入口链：`inputs` 只能引用更早的入口节点，可带非负整数端口；链头与扇出节点各恰一个，扇出节点必须读取另一个入口节点。
 7. `io_file`：`filename` 须是普通文件名；`document` 须是对象，其槽位只能出现在 §3.6 允许的位置，且必须描述 `inputs` 与 `outputs`。
 

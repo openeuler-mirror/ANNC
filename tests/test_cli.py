@@ -472,6 +472,28 @@ class CliPipelineTests(CliRunnerMixin, unittest.TestCase):
             manifest["notes"],
         )
 
+    def test_target_writes_derived_inputs_on_the_caller_only(self):
+        spec = self._write_default_spec()
+        write_call_op_spec(self.directory, Path(__file__).parent / "fixtures/callcontract/derived-target.json")
+        output = self.directory / "out-derived"
+        result = self.run_cli(
+            self.model_path, "--config", str(spec), "--granularity", "target",
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("deployable=false", result.stdout)
+        call, = json.loads((output / "communication-plan.json").read_bytes())["calls"]
+        self.assertEqual(len(call["inputs"]), 1)
+        caller = _nodes(output / "cpu" / "saved_model.pb")
+        node = caller["unit/call/" + call["id"]]
+        self.assertEqual(list(node.input), ["unit/select:0", "input:0"])
+        self.assertEqual(list(node.attr["Fields"].list.s), [b"extent", b"input_0"])
+        self.assertEqual(list(node.attr["InTypes"].list.type), [3, 1])
+        callee = _nodes(output / "gpu" / "saved_model.pb")
+        self.assertNotIn("unit/select", callee)
+        self.assertEqual(list(callee["unit/read"].attr["Fields"].list.s), [b"input_0@other"])
+        self.assertEqual(callee["gpu/gemm"].input[0], "unit/read:0")
+
     def test_target_granularity_refuses_to_guess_the_call_operator(self):
         spec = self._write_default_spec()
         output = self.directory / "out-without-description"

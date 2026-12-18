@@ -33,6 +33,8 @@ from annc_partition.communication.target.op_spec import (
     SPEC_KIND,
     STRING,
     TYPE,
+    TENSOR,
+    TensorLiteral,
     AttributeSpec,
     CallOpSpec,
     CommunicationOpSpec,
@@ -136,6 +138,7 @@ class OpSpecCodecTests(unittest.TestCase):
             LIST_TYPE: ("float32", "int32", "string", "bfloat16"),
             LIST_STRING: ("x:0", "y:1"),
             LIST_SHAPE: (None, (None, 4), (), (2, 3)),
+            TENSOR: TensorLiteral("int32", (2,), (0, 1)),
         }
         self.assertEqual(set(samples), set(PROTOS))
         for index, (proto, value) in enumerate(samples.items()):
@@ -217,7 +220,7 @@ class OpSpecJsonTests(unittest.TestCase):
 
     def test_a_standard_document_decodes_as_written(self):
         document = {
-            "schema_version": 4,
+            "schema_version": 5,
             "names": ["a", "b"],
             "nested": {"ratio": 1.5, "none": None, "flag": False},
         }
@@ -392,14 +395,16 @@ class OpSpecLoadTests(unittest.TestCase):
         self.assertEqual(again, replace(spec, path=None))
         self.assertEqual(again.sha256, spec.sha256)
 
-    def test_synthetic_fixture_exercises_the_whole_vocabulary(self):
+    def test_synthetic_fixture_exercises_core_vocabulary(self):
         spec = load_call_op_spec(SYNTHETIC_TARGET)
-        protos = {item.proto for item in spec.call_op.attributes}
-        protos |= {item.proto for node in spec.entry.nodes for item in node.attributes}
-        self.assertEqual(protos, set(PROTOS))
-        self.assertEqual(
-            {item.source for item in spec.call_op.attributes} - {None}, set(SOURCES)
-        )
+        additional = load_call_op_spec(SYNTHETIC_TARGET.with_name("derived-target.json"))
+        attributes = []
+        for description in (spec, additional):
+            attributes.extend(description.call_op.attributes)
+            for node in description.call_op.nodes + description.entry.nodes:
+                attributes.extend(node.attributes)
+        self.assertEqual({item.proto for item in attributes}, set(PROTOS))
+        self.assertEqual({item.source for item in attributes} - {None}, set(SOURCES))
         ways = {
             "const" if item.is_literal else "template" if item.template else "source"
             for item in spec.call_op.attributes
@@ -458,14 +463,14 @@ class OpSpecStructureTests(unittest.TestCase):
         ):
             CommunicationOpSpec.from_payload(_synthetic(mutator))
 
-    def test_root_holds_exactly_its_five_fields(self):
+    def test_root_rejects_missing_and_unknown_fields(self):
         self._rejected(lambda p: p.__setitem__("comment", "x"), "unexpected ['comment']")
         self._rejected(lambda p: p.pop("entry"), "missing ['entry']")
         self._rejected(lambda p: p.pop("io_file"), "missing ['io_file']")
         self._rejected(
             lambda p: p.pop("call_op"),
             "operator description must hold exactly the fields schema_version, kind, "
-            "call_op, entry, io_file: missing ['call_op'], unexpected []",
+            "call_op, entry, io_file, input_aliases?, input_order?: missing ['call_op'], unexpected []",
         )
         with self.assertRaisesRegex(
             CommunicationContractError, "operator description must be a JSON object"
@@ -588,7 +593,7 @@ class OpSpecStructureTests(unittest.TestCase):
         self._rejected(
             lambda p: merge(p)["T"].pop("proto"),
             "entry.nodes[2].attributes.T must hold exactly the fields proto, const?, "
-            "source?, template?, suffix?: missing ['proto'], unexpected []",
+            "source?, template?, suffix?, suffix_overrides?: missing ['proto'], unexpected []",
         )
         # An entry-chain node may not take a run-time option.
         self._rejected(
@@ -617,13 +622,13 @@ class OpSpecStructureTests(unittest.TestCase):
         )
         self._rejected(
             lambda p: merge(p)["T"].__setitem__("suffix", ":0"),
-            "entry.nodes[2].attributes.T.suffix applies to source 'input_tensors' only",
+            "entry.nodes[2].attributes.T.suffix requires input_tensors or entry_output_names",
         )
         # The attribute name is the object key; it cannot be repeated inside.
         self._rejected(
             lambda p: head(p)["dtype"].__setitem__("name", "x"),
             "entry.nodes[0].attributes.dtype must hold exactly the fields proto, const?, "
-            "source?, template?, suffix?: missing [], unexpected ['name']",
+            "source?, template?, suffix?, suffix_overrides?: missing [], unexpected ['name']",
         )
         self._rejected(
             lambda p: head(p)["dtype"].pop("const"),
@@ -787,7 +792,7 @@ class OpSpecCallNodeTests(unittest.TestCase):
         attrs = lambda p: p[CALL]["attributes"]
         self._rejected(
             lambda p: call(p).__setitem__("id_prefix", "x_"),
-            "call_op must hold exactly the fields op_type, node_name_prefix, attributes: "
+            "call_op must hold exactly the fields op_type, node_name_prefix, attributes, nodes?, extra_inputs?: "
             "missing [], unexpected ['id_prefix']",
         )
         self._rejected(lambda p: call(p).pop("op_type"), "missing ['op_type']")
@@ -830,11 +835,11 @@ class OpSpecCallNodeTests(unittest.TestCase):
         self._rejected(
             lambda p: attrs(p)[DTYPES].__setitem__("default", 1),
             f"{where(DTYPES)} must hold exactly the fields proto, const?, source?, "
-            "template?, suffix?: missing [], unexpected ['default']",
+            "template?, suffix?, suffix_overrides?: missing [], unexpected ['default']",
         )
         self._rejected(
             lambda p: attrs(p)["Mode"].__setitem__("suffix", ":0"),
-            f"{where('Mode')}.suffix applies to source 'input_tensors' only",
+            f"{where('Mode')}.suffix requires input_tensors or entry_output_names",
         )
         self._rejected(
             lambda p: attrs(p)["Mode"].__setitem__("proto", "float"),
@@ -909,7 +914,7 @@ class OpSpecCallNodeTests(unittest.TestCase):
         where = lambda name: f"call_op.attributes.{name}"
         self._rejected(
             lambda p: attrs(p)[DTYPES].__setitem__("suffix", ":0"),
-            f"{where(DTYPES)}.suffix applies to source 'input_tensors' only",
+            f"{where(DTYPES)}.suffix requires input_tensors or entry_output_names",
         )
         for value in ("", 0):
             self._rejected(

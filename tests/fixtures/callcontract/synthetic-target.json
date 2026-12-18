@@ -1,5 +1,5 @@
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "kind": "target_call",
   "call_op": {
     "op_type": "UnitCallOp",
