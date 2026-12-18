@@ -282,7 +282,10 @@ def _caller_model(
     _reject_dangling(graph_def, "caller")
     meta.ClearField("signature_def")
     inputs, outputs = _caller_stream(plan, keep, mapping)
-    io = io_file_bytes(op_spec.io_file, tags=source.tags, inputs=inputs, outputs=outputs)
+    io = io_file_bytes(
+        op_spec.io_file, tags=source.tags, inputs=inputs, outputs=outputs,
+        caller_outputs=tuple(item.tensor for item in plan.interface.outputs),
+    )
     removed_collections = filter_collections(meta, keep)
     data = saved_model.SerializeToString(deterministic=True)
     return ConnectedModel(

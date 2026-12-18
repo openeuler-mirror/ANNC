@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 _FINERANK_ROOT = "model_2/main_2/finerank_out"
 _FINERANK_CACHE = "model_2/main_2/finerank_cache_out"
+FINERANK_SCORE_TENSOR = f"{_FINERANK_ROOT}:0"
+FINERANK_CACHE_TENSOR = f"{_FINERANK_CACHE}:0"
 
 
 def finerank_pruning_inputs(
@@ -40,9 +42,9 @@ def finerank_pruning_inputs(
     if _FINERANK_ROOT not in names:
         return model, fetches
 
-    selected = (f"rank_stage_4={_FINERANK_ROOT}:0",)
+    selected = (f"rank_stage_4={FINERANK_SCORE_TENSOR}",)
     if _FINERANK_CACHE in names:
-        selected += (f"rank_stage_4_cache={_FINERANK_CACHE}:0",)
+        selected += (f"rank_stage_4_cache={FINERANK_CACHE_TENSOR}",)
     signatures = model.meta_graph.signature_def
     ignored = list(fetches)
     for sig in signatures.values():

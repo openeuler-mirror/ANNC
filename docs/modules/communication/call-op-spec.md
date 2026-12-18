@@ -4,7 +4,7 @@ type: module
 status: implemented
 owner: "@li-yancheng"
 created: 2026-12-15
-updated: 2026-12-16
+updated: 2026-12-18
 tags: [module, communication, operator-description, contract]
 related:
   - README.md
@@ -73,7 +73,7 @@ related:
 }
 ```
 
-示例里的属性组合与三节点入口链只是一种常见形状，不是要求；加载器只执行 §3–§5 的规则。`io_file.document` 同理：除了几个槽位以外，写什么就导出什么。
+示例里的属性组合与三节点入口链只是一种常见形状，不是要求；加载器只执行 §3–§5 的规则。`io_file.document` 的槽位和精排输出规则见 §3.6。
 
 ## 3. 字段定义
 
@@ -174,6 +174,15 @@ related:
 - caller 侧：`inputs` 是模型的公开输入张量；`outputs` 是公开输出，其中由 callee 计算的已换成调用节点的输出端口。
 - callee 侧：`inputs` 是入口链头的 `:0`（调用没有数据输入时为空）；`outputs` 是该调用的全部输出张量。
 - 导出的文件是规范 JSON：键排序、两个空格缩进、末尾换行。
+
+当文件名为 `tensor_stream.conf` 时，ANNC 按映射前的公开输出张量识别精排用途，在 caller 的 `tensor_stream[].outputs[]` 中补充以下字段。`name` 始终使用实际导出张量名，包括远程调用的返回端口。
+
+| 原始张量 | 补充字段 |
+|---|---|
+| `model_2/main_2/finerank_out:0` | `"rank_stage": 4` |
+| `model_2/main_2/finerank_cache_out:0` | `"rank_stage": 4`、`"write_cache": true` |
+
+仅含 `name` 的输出对象即可使用此规则。其他输出、callee 和其他文件名仍按模板渲染。独立校验会复核字段，manifest 的哈希覆盖最终文件。只接受 `name` 字段的下游读取器需要兼容这些扩展字段。
 
 两种写法导出不同的文件。第一种把每个张量包成对象、外面再套一层列表：
 

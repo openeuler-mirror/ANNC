@@ -49,7 +49,8 @@ from annc_partition.common.errors import (
     CommunicationContractError,
     stable_json_bytes,
 )
-from annc_partition.communication.tensors import tensor_shape_proto
+from annc_partition.communication.tensors import canonical_tensor, tensor_shape_proto
+from annc_partition.partition.finerank import FINERANK_CACHE_TENSOR, FINERANK_SCORE_TENSOR
 
 logger = logging.getLogger(__name__)
 
@@ -242,19 +243,45 @@ def render_template(template: str, *, caller: str, callee: str) -> str:
 
 
 def io_file_document(
-    spec: IoFileSpec, *, tags: tuple[str, ...], inputs: tuple[str, ...], outputs: tuple[str, ...]
+    spec: IoFileSpec, *, tags: tuple[str, ...], inputs: tuple[str, ...], outputs: tuple[str, ...],
+    caller_outputs: tuple[str, ...] = (),
 ) -> Any:
     """The I/O file of one exported model, rendered from its description."""
     facts = {TAGS: list(tags), INPUTS: list(inputs), OUTPUTS: list(outputs)}
-    return _render(spec.template, facts, None)
+    document = _render(spec.template, facts, None)
+    if caller_outputs and spec.filename == "tensor_stream.conf":
+        _mark_finerank_outputs(document, dict(zip(outputs, caller_outputs, strict=True)))
+    return document
+
+
+def _mark_finerank_outputs(document: dict[str, Any], sources: dict[str, str]) -> None:
+    """Identify caller outputs by their source tensor, even after remote call rewiring."""
+    streams = document.get("tensor_stream")
+    if not isinstance(streams, list):
+        return
+    for stream in streams:
+        if not isinstance(stream, dict) or not isinstance(stream.get("outputs"), list):
+            continue
+        for output in stream["outputs"]:
+            if not isinstance(output, dict) or not isinstance(output.get("name"), str):
+                continue
+            source = sources.get(output["name"])
+            if source is None:
+                continue
+            tensor = canonical_tensor(source)
+            if tensor == FINERANK_SCORE_TENSOR:
+                output["rank_stage"] = 4
+            elif tensor == FINERANK_CACHE_TENSOR:
+                output.update(rank_stage=4, write_cache=True)
 
 
 def io_file_bytes(
-    spec: IoFileSpec, *, tags: tuple[str, ...], inputs: tuple[str, ...], outputs: tuple[str, ...]
+    spec: IoFileSpec, *, tags: tuple[str, ...], inputs: tuple[str, ...], outputs: tuple[str, ...],
+    caller_outputs: tuple[str, ...] = (),
 ) -> bytes:
     """``io_file_document`` as deterministic JSON."""
     return stable_json_bytes(
-        io_file_document(spec, tags=tags, inputs=inputs, outputs=outputs)
+        io_file_document(spec, tags=tags, inputs=inputs, outputs=outputs, caller_outputs=caller_outputs)
     )
 
 

@@ -1185,6 +1185,23 @@ class IoFileRenderingTests(unittest.TestCase):
             {"format": 1, "model_tags": [], "feed": ["b:1", "a:0"], "fetch": []},
         )
 
+    def test_finerank_fields_apply_only_to_exact_caller_stream_outputs(self):
+        def stream(section):
+            section["document"] = {"tensor_stream": [{
+                "inputs": {"$": "inputs"},
+                "outputs": {"$": "outputs", "each": {"name": {"$": "tensor"}}},
+            }]}
+
+        spec = CommunicationOpSpec.from_payload(_io(stream, "tensor_stream.conf")).io_file
+        score = "model_2/main_2/finerank_out"
+        plain = io_file_document(spec, **self.FACTS)
+        for source in ("other/finerank_out:0", score + ":1"):
+            self.assertEqual(io_file_document(spec, **self.FACTS, caller_outputs=(source,)), plain)
+        other = CommunicationOpSpec.from_payload(_io(stream, "other.json")).io_file
+        self.assertEqual(io_file_document(other, **self.FACTS, caller_outputs=(score,)), plain)
+        caller = io_file_document(spec, **self.FACTS, caller_outputs=(score,))
+        self.assertEqual(caller["tensor_stream"][0]["outputs"], [{"name": "c:0", "rank_stage": 4}])
+
     def test_each_wraps_every_tensor_and_may_repeat_a_slot(self):
         def wrapped(section):
             section["document"]["feed"] = {

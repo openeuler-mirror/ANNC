@@ -191,6 +191,7 @@ def _check_io_file(
     outputs: list[str],
     subject: str,
     entries: list[Any],
+    *, caller_outputs: tuple[str, ...] = (),
 ) -> None:
     """The I/O file is the one the description describes, in canonical JSON."""
     code = "communication_signature_mismatch"
@@ -212,7 +213,8 @@ def _check_io_file(
         _error(entries, code, subject, str(exc))
         return
     expected = io_file_document(
-        op_spec.io_file, tags=tags, inputs=tuple(inputs), outputs=tuple(outputs)
+        op_spec.io_file, tags=tags, inputs=tuple(inputs), outputs=tuple(outputs),
+        caller_outputs=caller_outputs,
     )
     if stable_json_bytes(actual) != stable_json_bytes(expected):
         _error(
@@ -278,7 +280,7 @@ def _check_caller_interface(
     ]
     _check_io_file(
         connected_model, op_spec, model.tags, expected_inputs, expected_outputs,
-        subject, entries,
+        subject, entries, caller_outputs=tuple(item.tensor for item in plan.interface.outputs),
     )
 
 
