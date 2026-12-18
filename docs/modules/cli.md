@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-15
+updated: 2026-12-18
 tags: [module, cli]
 related:
   - README.md
@@ -48,8 +48,8 @@ related:
 | `-c`、`--config PATH` | 二选一 | PartitionSpec v6 JSON 文件。 |
 | `-g`、`--heuristic ID` | 二选一 | `scope`、`sketch` 或 `sketch-v2`。 |
 | `--hardware PATH` | 否 | rich Hardware v1 JSON，仅与 `-g scope` 搭配；描述设备、物理机器、入口设备与有向链路。 |
-| `--fetch [NAME=]NODE[:PORT]` | 否 | 运行切分时为零签名模型声明输出，可重复使用。省略端口时取 0。可配合自动切分或未声明接口的手动 SPEC。 |
-| `--skip-finerank-filter` | 否 | 跳过[精排分支提取](partition/README.md#32-graphpartitioner)，保留全局剪枝。回放映射后的完整图 SPEC 时加此选项。 |
+| `--fetch [NAME=]NODE[:PORT]` | 否 | 为零签名模型声明输出，可重复使用。命中精排时忽略此参数及其别名。要使用指定输出，请同时传入 `--skip-finerank-filter`。省略端口时取 0。可配合自动切分或未声明接口的手动 SPEC。 |
+| `--skip-finerank-filter` | 否 | 关闭自动精排输出选择，跳过[精排分支提取](partition/README.md#32-graphpartitioner)，保留全局剪枝。回放映射后的完整图 SPEC 时加此选项。 |
 | `--op-affinity PATH` | 否 | 覆盖包内算子亲和策略的 JSON，仅与 `-g scope` 搭配。 |
 | `--custom-ops PATH` | 否 | TensorFlow 未注册算子的 customop 契约：`PATH` 为单个契约文件或契约目录；缺省读取被切分模型同目录的 `customop/`（未给 `--merge` 时即 `SAVED_MODEL` 同目录），两种来源都可缺省。 |
 | `--granularity {region,target}` | 否 | 默认 `region` 按区域调用改写并导出两侧模型；`target` 把每个非 host 目标整体作为一次调用，按模型旁的[通信算子描述文件](communication/call-op-spec.md)改写并导出两侧模型，见 [target 粒度调用导出](communication/target.md)。 |
@@ -59,9 +59,13 @@ related:
 | `-v`、`--verbose` | 否 | 可重复；`-v` 输出 INFO，`-vv` 输出 DEBUG。 |
 | `-V`、`--version` | 否 | 输出版本号并退出。 |
 
-默认情况下，CLI 在全局剪枝后查找完整节点名 `model_2/main_2/finerank_out`。仅后缀相同的节点不会触发过滤。找到该节点且模型不含 `object_graph_def` 时，CLI 在精排副本上运行启发式或解析手写 SPEC，并向 stderr 输出警告，列出出口、规划节点数和活跃节点总数。使用 `--skip-finerank-filter` 可在整个活跃图上规划。
+使用 `-g scope`、`-g sketch` 或 `-g sketch-v2` 时，CLI 先查找固定出口 `model_2/main_2/finerank_out:0`。如果命中且模型不含对象图，就从该出口回溯剪枝。若存在 `model_2/main_2/finerank_cache_out:0`，则同时保留该出口及其依赖。即使已有签名或传入了 `--fetch`，也会删除其他分支独占的计算节点。
 
-例如，`--fetch scores=head/scores:0 --fetch head/classes:1` 会导出名为 `scores` 和 `head/classes:1` 的输出。省略别名时，端口 0 使用节点名，其他端口使用完整张量名。工具沿所选输出向上查找依赖，遇到 `Placeholder` 或 `PlaceholderWithDefault` 即将其作为公开输入。输出类型和形状取自原图，未注册算子的输出类型也可由 customop 契约提供，未知维度保留为 unknown。生成的接口写入 `partition-spec.json` 和 caller 的 `serving_default`。已有签名或接口声明时会报告冲突。
+命中精排时，CLI 忽略所有 `--fetch` 声明，包括指向精排出口的别名，并提示忽略了哪些输出。零签名模型固定使用 `rank_stage_4` 和可用的 `rank_stage_4_cache`。有签名时，在副本上保留与精排接口匹配的签名信息。随后按分数出口提取规划副本。
+
+如需其他分支，使用 `--skip-finerank-filter` 同时关闭精排剪枝和规划副本提取。手写 SPEC、跳过过滤或未命中固定出口时，沿用原有的公开接口剪枝规则。
+
+未启用精排剪枝时，`--fetch scores=head/scores:0 --fetch head/classes:1` 会导出名为 `scores` 和 `head/classes:1` 的输出。省略别名时，端口 0 使用节点名，其他端口使用完整张量名。工具沿所选输出向上查找依赖，遇到 `Placeholder` 或 `PlaceholderWithDefault` 即将其作为公开输入。输出类型和形状取自原图，未注册算子的输出类型也可由 customop 契约提供，未知维度保留为 unknown。生成的接口写入 `partition-spec.json`。使用 `target` 模式时，请按 caller 导出的 `tensor_stream.conf` 取值，远端输出会映射到调用节点的返回端口。在常规剪枝路径上，`--fetch` 与已有签名或接口声明冲突时会报错。
 
 执行契约：
 
@@ -86,7 +90,7 @@ related:
 python -m annc_partition saved_model.pb -g sketch -o out
 ```
 
-`-g sketch` 使用 v1，`-g sketch-v2` 允许扩展格式变换节点。零签名模型用 `--fetch` 声明公开输出，ANNC 根据输出推导公开输入。
+`-g sketch` 使用 v1，`-g sketch-v2` 允许扩展格式变换节点。零签名模型可用 `--fetch` 指定公开输出，ANNC 根据输出推导公开输入。
 
 两种策略都支持下列种子选择参数。省略参数时沿用已安装 Sketch 的默认行为。
 

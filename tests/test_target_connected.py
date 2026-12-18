@@ -27,6 +27,7 @@ from annc_partition.communication.target.plan import (
 )
 from annc_partition.communication.target.transform import plan_call_node, plan_control_ref
 from annc_partition.reader import SavedModelReader
+from annc_partition.spec import PartitionUnitSpec
 
 try:
     import tensorflow  # noqa: F401
@@ -135,6 +136,51 @@ class TargetCallCallerValidatorTests(_ConnectedTestCase):
             self.model, self.cut, self.connected, op_spec=SPEC, options=self.options
         )
         self.assertEqual((report.errors, report.warnings, report.info), ((), (), ()))
+
+    def test_finerank_stream_marks_caller_outputs_before_port_mapping(self):
+        score = "model_2/main_2/finerank_out"
+        cache = "model_2/main_2/finerank_cache_out"
+        nodes = SINGLE_TARGET + [
+            {"name": score, "op": "Identity", "inputs": ["gpu/pub"], "attrs": {"T": 1}},
+            {"name": cache, "op": "Identity", "inputs": ["input"], "attrs": {"T": 1}},
+        ]
+        signature = dict(SINGLE_TARGET_SIGNATURE, outputs={
+            "a_cache": (cache + ":0", 1), "rank_stage_4": ("cpu/only:0", 1), "z_score": (score + ":0", 1),
+        })
+        model = SavedModelReader().read(write_model(self.directory, nodes, signature=signature))
+        validated = cut(model, (PartitionUnitSpec("scope", "gpu"), PartitionUnitSpec("node", score)))
+        plan = target_plan(model, validated)
+        payload = SPEC.to_json_dict()
+        payload["io_file"] = {
+            "filename": "tensor_stream.conf",
+            "document": {"tensor_stream": [{
+                "inputs": {"$": "inputs", "each": {"name": {"$": "tensor"}}},
+                "outputs": {"$": "outputs", "each": {"name": {"$": "tensor"}}},
+            }]},
+        }
+        spec = CommunicationOpSpec.from_payload(payload)
+        kwargs = dict(op_spec=spec, options=options(plan))
+        connected = TargetCallTransformer().connect(model, validated, plan, **kwargs)
+        caller = connected.model("cpu")
+        filename, raw = caller.io_file
+        doc = json.loads(raw)
+        outputs = doc["tensor_stream"][0]["outputs"]
+        call, = plan.calls
+        port = [o.tensor for o in call.outputs].index(score + ":0")
+        self.assertEqual(outputs, [
+            {"name": cache + ":0", "rank_stage": 4, "write_cache": True},
+            {"name": "cpu/only:0"},
+            {"name": f"{plan_call_node(spec, call)}:{port}", "rank_stage": 4},
+        ])
+        worker = json.loads(connected.model("gpu").io_file[1])
+        self.assertEqual(worker["tensor_stream"][0]["outputs"], [{"name": o.tensor} for o in call.outputs])
+        validator = TargetCallConnectedValidator()
+        self.assertFalse(validator.validate(model, validated, connected, **kwargs).errors)
+        del outputs[0]["write_cache"]
+        broken = replace(caller, io_file=(filename, stable_json_bytes(doc)))
+        report = validator.validate(model, validated, self.with_models(caller=broken, connected=connected), **kwargs)
+        self.assertTrue(any(e.code == "communication_signature_mismatch" and e.subject == "caller cpu"
+                            and "write_cache" in e.message for e in report.errors))
 
     def test_plan_errors_and_environment_keys_are_reported(self):
         self.assert_refused(

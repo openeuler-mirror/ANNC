@@ -60,10 +60,10 @@ class Cli(argparse.ArgumentParser):
             "(scope uses the supplied framework Hardware)",
         )
         self.add_argument("--fetch", action="append", metavar="[NAME=]NODE[:PORT]",
-                          help="public output for a signature-less model; repeat for multiple outputs")
+                          help="public output for a signature-less model; use --skip-finerank-filter for other branches")
         self.add_argument(
             "--skip-finerank-filter", action="store_true",
-            help="plan on all live public branches; keep inference pruning enabled",
+            help="disable automatic finerank outputs and branch selection; keep inference pruning enabled",
         )
         self.add_argument(
             "--hardware", metavar="PATH",

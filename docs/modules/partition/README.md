@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-11-30
-updated: 2026-12-15
+updated: 2026-12-18
 tags: [module, partition]
 related:
   - ../README.md
@@ -67,7 +67,9 @@ related:
 2. 在活跃图上只查找固定出口 `model_2/main_2/finerank_out:0`，沿上游依赖提取规划副本。出口不存在或模型含对象图时直接使用活跃图。签名和输出别名不参与分支选择。
 3. 在规划副本上运行启发式或展开分支 SPEC 的 scope，按节点名将归属映射回活跃图。只属于其他活跃分支的计算留在入口设备。边界重算、独立校验、通信和导出均使用活跃图，已剪掉的节点不会恢复。
 
-零签名模型可通过 `--fetch` 或 `model.interface` 声明公开接口。两者均未指定时，全局剪枝保留原图。
+Scope 和 Sketch 在 `prune_dead=True` 且未跳过精排过滤时，先在源图上查找固定分数出口。命中且无对象图时，分数出口和可用的 `model_2/main_2/finerank_cache_out:0` 共同决定全局剪枝范围，规划副本仍只从分数出口回溯。签名不参与出口选择，传入的 `fetches` 及其别名均被忽略。
+
+零签名模型通过显式接口保留选中的输出。有签名时只在副本上重建签名，丢弃无关输入、默认值和输出。手写 SPEC 仍按原公开接口剪枝。若原签名还包含其他分支，将自动生成的节点分配作为手写 SPEC 导入时，不能依靠它重建精排签名。需保留原签名范围时，自动切分和回放均使用 `skip_finerank_filter=True`。
 
 规划副本优先复用包含固定出口的 `serving_default`，其次复用唯一匹配的签名。无法确定唯一签名时，Scope 和 Sketch 使用从规划副本推导的临时接口。该接口不会替换活跃图的公开接口，也不会写入导出 SPEC。
 

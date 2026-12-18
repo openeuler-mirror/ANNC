@@ -27,7 +27,7 @@ from annc_partition.reader.interface import (
 )
 from annc_partition.reader.reader import SavedModelFile
 from annc_partition.reader.tensors import node_defs, observed_dtype, observed_shape, tensor_port
-from annc_partition.partition.finerank import PlanningGraphs, extract_finerank
+from annc_partition.partition.finerank import PlanningGraphs, extract_finerank, finerank_pruning_inputs
 from annc_partition.partition.prune import prune_dead_nodes
 from annc_partition.partition.placement import resolve_device_placement
 from annc_partition.partition.sketch import SketchHeuristic
@@ -625,6 +625,8 @@ class GraphPartitioner:
             raise PartitionSpecError(
                 "partition planning requires explicit rich Hardware v1"
             )
+        if prune_dead and not skip_finerank_filter and isinstance(strategy, (SketchHeuristic, ScopeHeuristic)):
+            model, fetches = finerank_pruning_inputs(model, fetches, custom_ops=custom_ops)
         declaration = manual
         if fetches:
             if manual is not None and manual.interface is not None:
@@ -735,21 +737,35 @@ class GraphPartitioner:
         """Run several sources through the same resolve+validate path."""
         validator = PartitionValidator()
         results: list[HeuristicResult] = []
-        planning = None
+        prepared = {}
         for heuristic in heuristics:
             try:
-                if planning is None:
-                    pruned_model, pruned_nodes = (
-                        prune_dead_nodes(model) if prune_dead else (model, ())
-                    )
+                builtin = isinstance(heuristic, (SketchHeuristic, ScopeHeuristic))
+                finerank = builtin and prune_dead and not skip_finerank_filter
+                if finerank not in prepared:
+                    source, fetches = model, ()
+                    if finerank:
+                        source, fetches = finerank_pruning_inputs(model, (), custom_ops=custom_ops)
+                    interface = resolved = None
+                    if fetches:
+                        interface = interface_from_fetches(source, fetches, custom_ops=custom_ops)
+                        resolved = resolve_explicit_interface(source, interface, custom_ops=custom_ops)
+                        pruned_model, pruned_nodes = prune_dead_nodes(
+                            source, PartitionSpec(source.sha256, interface=interface), resolved_interface=resolved
+                        )
+                    else:
+                        pruned_model, pruned_nodes = prune_dead_nodes(source) if prune_dead else (source, ())
                     if skip_finerank_filter:
                         planning = PlanningGraphs.unfiltered(pruned_model)
                     else:
-                        planning = extract_finerank(pruned_model, custom_ops=custom_ops)
+                        planning = extract_finerank(pruned_model, interface=interface, custom_ops=custom_ops)
+                    prepared[finerank] = planning, pruned_nodes, resolved
+                planning, pruned_nodes, resolved = prepared[finerank]
+                pruned_model = planning.active
                 strategy_hardware = self.hardware or _normalise_hardware(
                     getattr(heuristic, "hardware", None)
                 )
-                if isinstance(heuristic, (SketchHeuristic, ScopeHeuristic)):
+                if builtin:
                     spec = heuristic.propose(
                         planning.snapshot,
                         interface=planning.planning_interface,
@@ -773,7 +789,7 @@ class GraphPartitioner:
                 continue
             try:
                 resolved_interface = (
-                    resolve_explicit_interface(
+                    resolved or resolve_explicit_interface(
                         pruned_model, spec.interface, custom_ops=custom_ops
                     )
                     if spec.interface is not None

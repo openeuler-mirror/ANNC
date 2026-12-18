@@ -348,7 +348,36 @@ class ScopeCliTests(unittest.TestCase):
         self.assertEqual(signed.returncode, 2)
         self.assertIn('SignatureDef', signed.stderr)
 
-    def test_default_finerank_branch_preserves_public_outputs(self):
+    def test_unsigned_automatic_finerank_prunes_sibling_from_both_exports(self):
+        from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
+
+        cache = 'model_2/main_2/finerank_cache_out'
+        self.model = write_model(self.path, [
+            {'name': 'x', 'op': 'Placeholder', 'attrs': {'dtype': 1}},
+            {'name': 'entry/x', 'op': 'Relu', 'inputs': ['x'], 'attrs': {'T': 1}},
+            {'name': 'dense/mm', 'op': 'MatMul', 'inputs': ['entry/x', 'entry/x'], 'attrs': {'T': 1}},
+            {'name': FINERANK_ROOT, 'op': 'Identity', 'inputs': ['dense/mm'], 'attrs': {'T': 1}},
+            {'name': cache, 'op': 'Identity', 'inputs': ['entry/x'], 'attrs': {'T': 1}},
+            {'name': 'other/out', 'op': 'Relu', 'inputs': ['x'], 'attrs': {'T': 1}},
+        ])
+        out = self.path / 'pruned'
+        run = self.cli('-g', 'scope', '--hardware', self.two_machine_hw, '-o', out)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('automatic finerank pruning', run.stderr)
+        self.assertFalse(json.loads((out / 'output-manifest.json').read_bytes())['deployable'])
+        spec = json.loads((out / 'partition-spec.json').read_bytes())
+        outputs = {o['name']: o['tensor'] for o in spec['model']['interface']['outputs']}
+        self.assertEqual(outputs, {'rank_stage_4': FINERANK_ROOT + ':0', 'rank_stage_4_cache': cache + ':0'})
+        call, = json.loads((out / 'communication-plan.json').read_bytes())['calls']
+        for side in ('caller', 'callee'):
+            graph = SavedModel.FromString((out / call[side] / 'saved_model.pb').read_bytes()).meta_graphs[0]
+            ops = {n.name: n.op for n in graph.graph_def.node}
+            self.assertNotIn('other/out', ops)
+            if side == 'caller':
+                self.assertEqual(ops[call['call_node']], 'AnncRemoteCall')
+                self.assertEqual(set(graph.signature_def['serving_default'].outputs), set(outputs))
+
+    def test_default_finerank_branch_removes_other_public_outputs(self):
         from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
 
         self.model = write_inference_model(self.path, [
@@ -365,7 +394,8 @@ class ScopeCliTests(unittest.TestCase):
         result = self.cli('-g', 'scope', '--hardware', self.two_machine_hw, '-o', out)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('[annc] warning: partition.finerank:', result.stderr)
-        self.assertIn('4 of 7 active nodes', result.stderr)
+        self.assertIn('4 of 4 active nodes', result.stderr)
+        self.assertIn('a/finerank_out:0', result.stderr)
         self.assertIn(FINERANK_ROOT, result.stderr)
         self.assertIn('--skip-finerank-filter', result.stderr)
         self.assertNotIn('--skip-finerank-filter', result.stdout)
@@ -379,7 +409,7 @@ class ScopeCliTests(unittest.TestCase):
         caller = SavedModel.FromString((out / call['caller'] / 'saved_model.pb').read_bytes()).meta_graphs[0]
         self.assertEqual({n.name: n.op for n in caller.graph_def.node}[call['call_node']], 'AnncRemoteCall')
         self.assertEqual({o.name for o in caller.signature_def['serving_default'].outputs.values()},
-                         {'a/finerank_out:0', call['call_node'] + ':0'})
+                         {call['call_node'] + ':0'})
 
     def test_rejects_removed_branch_option(self):
         result = self.cli('-g', 'scope', '--hardware', self.two_machine_hw,
@@ -388,7 +418,7 @@ class ScopeCliTests(unittest.TestCase):
         self.assertIn('unrecognized arguments: --finerank-output', result.stderr)
         self.assertFalse((self.path / 'bad').exists())
 
-    def test_signed_planning_prunes_dead_head_and_replays_all_live_assignments(self):
+    def test_signed_automatic_pruning_overrides_fetch_but_manual_keeps_signature(self):
         from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
 
         self.model = write_model(self.path, [
@@ -408,16 +438,17 @@ class ScopeCliTests(unittest.TestCase):
         original = saved.SerializeToString(deterministic=True)
         path.write_bytes(original)
         out = self.path / 'signed'
-        result = self.cli('-g', 'scope', '--hardware', self.two_machine_hw, '-o', out)
+        result = self.cli('-g', 'scope', '--fetch', 'other=model_2/main_2/other_out',
+                          '--hardware', self.two_machine_hw, '-o', out)
         self.assertEqual(result.returncode, 0, result.stderr)
         spec = json.loads((out / 'partition-spec.json').read_bytes())
         self.assertNotIn('interface', spec['model'])
         self.assertEqual(spec['model']['graph_sha256'], hashlib.sha256(original).hexdigest())
         graph = json.loads((out / 'partition-graph.json').read_bytes())
         self.assertEqual({n['name'] for n in graph['nodes']},
-                         {'x', 'entry/x', 'model_2/main_2/mm', FINERANK_ROOT, 'model_2/main_2/other_out'})
+                         {'x', 'entry/x', 'model_2/main_2/mm', FINERANK_ROOT})
         manifest = json.loads((out / 'output-manifest.json').read_bytes())
-        self.assertEqual(manifest['pruning']['dead_node_count'], 1)
+        self.assertEqual(manifest['pruning']['dead_node_count'], 2)
         self.assertFalse(manifest['deployable'])
         call, = json.loads((out / 'communication-plan.json').read_bytes())['calls']
         caller = SavedModel.FromString((out / call['caller'] / 'saved_model.pb').read_bytes())
@@ -425,24 +456,28 @@ class ScopeCliTests(unittest.TestCase):
         self.assertEqual(local[call['call_node']].op, 'AnncRemoteCall')
         outputs = caller.meta_graphs[0].signature_def['serving_default'].outputs
         self.assertEqual({key: info.name for key, info in outputs.items()},
-                         {'score': call['call_node'] + ':0', 'other': 'model_2/main_2/other_out:0'})
-        self.assertIn('model_2/main_2/other_out', local)
+                         {'score': call['call_node'] + ':0'})
+        self.assertNotIn('model_2/main_2/other_out', local)
         self.assertNotIn('old/finerank_out', local)
+        self.assertIn('other=model_2/main_2/other_out', result.stderr)
+
+        # Hand-written branch units still map onto all original signature outputs.
+        manual = self.path / 'manual'
+        result = self.cli('-c', out / 'partition-spec.json', '--hardware', self.two_machine_hw, '-o', manual)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        graph = json.loads((manual / 'partition-graph.json').read_bytes())
+        self.assertIn('model_2/main_2/other_out', {node['name'] for node in graph['nodes']})
         replay = self.path / 'replay'
-        result = self.cli('-c', out / 'partition-spec.json', '--hardware', self.two_machine_hw, '-o', replay)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("unknown node 'model_2/main_2/other_out'", result.stderr)
-        self.assertFalse(replay.exists())
-        result = self.cli('-c', out / 'partition-spec.json', '--skip-finerank-filter',
+        result = self.cli('-c', manual / 'partition-spec.json', '--skip-finerank-filter',
                           '--hardware', self.two_machine_hw, '-o', replay)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('warning: partition.finerank:', result.stderr)
-        for file in out.rglob('*'):
+        for file in manual.rglob('*'):
             if file.is_file():
-                self.assertEqual((replay / file.relative_to(out)).read_bytes(), file.read_bytes())
+                self.assertEqual((replay / file.relative_to(manual)).read_bytes(), file.read_bytes())
         self.assertEqual(path.read_bytes(), original)
 
-    def test_finerank_keeps_other_heads_on_caller_and_replays_full_graph(self):
+    def test_finerank_drops_conflicting_fetches_and_replays_pruned_graph(self):
         from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
 
         # One head shares a scope with the chosen output, another consumes a namesake.
@@ -467,13 +502,15 @@ class ScopeCliTests(unittest.TestCase):
         self.assertEqual(set(spec['partition']), {'host', 'targets'})
         self.assertEqual(spec['model']['graph_sha256'], hashlib.sha256(original).hexdigest())
         interface = spec['model']['interface']
-        inputs = {'x': 'x:0', 'aux': 'aux:0'}
-        outputs = {'finerank': FINERANK_ROOT + ':0', 'class': 'model_2/main_2/class_out:0', 'other': 'alt/other_out:0'}
+        inputs = {'x': 'x:0'}
+        outputs = {'rank_stage_4': FINERANK_ROOT + ':0'}
+        self.assertIn('other=alt/other_out', result.stderr)
         self.assertEqual({item['name']: item['tensor'] for item in interface['inputs']}, inputs)
         self.assertEqual({item['name']: item['tensor'] for item in interface['outputs']}, outputs)
         graph = json.loads((out / 'partition-graph.json').read_bytes())
         names = {n['name'] for n in nodes}
-        self.assertEqual({n['name'] for n in graph['nodes']}, names)
+        kept = {'x', 'entry/x', 'model_2/main_2/mm', FINERANK_ROOT}
+        self.assertEqual({n['name'] for n in graph['nodes']}, kept)
         self.assertFalse(json.loads((out / 'output-manifest.json').read_bytes())['deployable'])
         call, = json.loads((out / 'communication-plan.json').read_bytes())['calls']
         caller = SavedModel.FromString((out / call['caller'] / 'saved_model.pb').read_bytes())
@@ -481,12 +518,14 @@ class ScopeCliTests(unittest.TestCase):
         signature = meta.signature_def['serving_default']
         self.assertEqual({k: v.name for k, v in signature.inputs.items()}, inputs)
         self.assertEqual({k: v.name for k, v in signature.outputs.items()},
-                         {**outputs, 'finerank': call['call_node'] + ':0'})
+                         {'rank_stage_4': call['call_node'] + ':0'})
         local = {n.name: n for n in meta.graph_def.node}
         self.assertEqual(local[call['call_node']].op, 'AnncRemoteCall')
         remote = {'model_2/main_2/mm', FINERANK_ROOT}
         for node in nodes:
-            if node['name'] not in remote:
+            if node['name'] not in kept:
+                self.assertNotIn(node['name'], local)
+            elif node['name'] not in remote:
                 self.assertEqual(list(local[node['name']].input), node.get('inputs', []))
         callee = SavedModel.FromString((out / call['callee'] / 'saved_model.pb').read_bytes())
         self.assertEqual({n.name for n in callee.meta_graphs[0].graph_def.node} & names, remote)

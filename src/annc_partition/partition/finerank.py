@@ -27,6 +27,72 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _FINERANK_ROOT = "model_2/main_2/finerank_out"
+_FINERANK_CACHE = "model_2/main_2/finerank_cache_out"
+FINERANK_SCORE_TENSOR = f"{_FINERANK_ROOT}:0"
+FINERANK_CACHE_TENSOR = f"{_FINERANK_CACHE}:0"
+
+
+def finerank_pruning_inputs(
+    model: SavedModelFile, fetches: tuple[str, ...], *, custom_ops: Any = None,
+) -> tuple[SavedModelFile, tuple[str, ...]]:
+    """Select the fixed outputs before any signature or fetch can prune them away."""
+    if model.meta_graph.HasField("object_graph_def"):
+        return model, fetches
+    names = {node.name for node in model.graph_def.node}
+    if _FINERANK_ROOT not in names:
+        return model, fetches
+
+    selected = (f"rank_stage_4={FINERANK_SCORE_TENSOR}",)
+    if _FINERANK_CACHE in names:
+        selected += (f"rank_stage_4_cache={FINERANK_CACHE_TENSOR}",)
+    signatures = model.meta_graph.signature_def
+    ignored = list(fetches)
+    for sig in signatures.values():
+        ignored.extend(info.name for info in sig.outputs.values()
+                       if info.name.removesuffix(":0") not in (_FINERANK_ROOT, _FINERANK_CACHE))
+    logger.warning(
+        "automatic finerank pruning selected %s. %sUse --skip-finerank-filter to disable it.",
+        ", ".join(selected), f"Ignored outputs: {', '.join(sorted(ignored))}. " if ignored else "",
+    )
+    if not signatures:
+        return model, selected
+    return _finerank_signature(model, selected, custom_ops), ()
+
+
+def _finerank_signature(
+    model: SavedModelFile, selected: tuple[str, ...], custom_ops: Any,
+) -> SavedModelFile:
+    """Keep the signature on the copy consistent with the retained tensors."""
+    from tensorflow.python.framework import dtypes, tensor_shape
+
+    saved = model.copy_saved_model()
+    meta = saved.meta_graphs[model.meta_graph_index]
+    meta.ClearField("signature_def")
+    interface = interface_from_fetches(replace(model, meta_graph=meta), selected, custom_ops=custom_ops)
+    signatures = model.meta_graph.signature_def
+    name = next(iter(signatures)) if len(signatures) == 1 else "serving_default"
+    original = signatures.get(name)
+    signature = meta.signature_def[name]
+    signature.method_name = original.method_name if original else "tensorflow/serving/predict"
+    for field in ("inputs", "outputs"):
+        items = getattr(interface, field)
+        required = {item.tensor.removesuffix(":0") for item in items}
+        previous = getattr(original, field, {})
+        target = getattr(signature, field)
+        if required <= {info.name.removesuffix(":0") for info in previous.values()}:
+            for key, info in previous.items():
+                if info.name.removesuffix(":0") in required:
+                    target[key].CopyFrom(info)
+                    if field == "inputs" and key in original.defaults:
+                        signature.defaults[key].CopyFrom(original.defaults[key])
+            continue
+        for item in items:
+            info = target[item.name]
+            info.name = item.tensor
+            info.dtype = dtypes.as_dtype(item.dtype).as_datatype_enum
+            info.tensor_shape.CopyFrom(tensor_shape.TensorShape(item.shape).as_proto())
+    return replace(model, graph_def=meta.graph_def, meta_graph=meta, signature_count=1,
+                   _data=saved.SerializeToString(deterministic=True))
 
 
 def _branch_nodes(

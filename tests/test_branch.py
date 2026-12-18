@@ -89,10 +89,10 @@ class BranchTests(unittest.TestCase):
         pruned = self.part.plan(model, heuristic=strategy, prune_dead=True)
         self.assertEqual(pruned.pruned_nodes, ("unused",))
 
-    def test_zero_signature_without_interface_keeps_the_whole_graph(self):
-        for skip in (False, True):
-            with self.subTest(skip=skip):
-                plan = self.part.plan(self.model, heuristic=ScopeHeuristic("model_2"), prune_dead=True,
+    def test_zero_signature_without_pruning_or_filter_keeps_the_whole_graph(self):
+        for prune, skip in ((False, False), (True, True)):
+            with self.subTest(prune=prune, skip=skip):
+                plan = self.part.plan(self.model, heuristic=ScopeHeuristic("model_2"), prune_dead=prune,
                                       skip_finerank_filter=skip)
                 self.assertEqual(plan.pruned_nodes, ())
                 self.assertEqual(plan.model.serialized_bytes, self.model.serialized_bytes)
@@ -101,7 +101,68 @@ class BranchTests(unittest.TestCase):
                 self.assertIn("unused", plan.candidate.side_nodes("cpu"))
                 self.assertEqual("model_2/other_out" in plan.candidate.side_nodes("gpu"), skip)
 
-    def test_finerank_preserves_global_pruning_and_keeps_placement_dependencies(self):
+    def test_automatic_pruning_uses_only_the_score_when_cache_is_absent(self):
+        plan = self.part.plan(self.model, heuristic=ScopeHeuristic("model_2"), prune_dead=True)
+        self.assertEqual({n.name for n in plan.model.graph_def.node}, {"x", "model_2/ready", ROOT})
+        self.assertEqual([(o.name, o.tensor) for o in plan.candidate.spec.interface.outputs],
+                         [("rank_stage_4", ROOT + ":0")])
+        self.assertIn("route/Merge", plan.pruned_nodes)
+
+    def test_automatic_pruning_keeps_cache_and_matches_explicit_fetches(self):
+        cache = "model_2/main_2/finerank_cache_out"
+        model = SavedModelReader().read(write_model(Path(self.model.path).parent, [
+            {"name": "x", "op": "Placeholder", "attrs": {"dtype": 1}},
+            identity("model_2/score", "x"), identity(ROOT, "model_2/score"),
+            identity("cache/input", "x"), identity(cache, "cache/input"),
+            identity("other/score", "x"), merge("result", ROOT, "other/score"),
+        ], name="cache.pb"))
+        original = model.serialized_bytes
+        strategy = ScopeHeuristic("model_2")
+        plan = self.part.design(model, heuristic=strategy, prune_dead=True)
+        explicit = self.part.plan(model, heuristic=strategy, prune_dead=True, fetches=(
+            f"rank_stage_4={ROOT}:0", f"rank_stage_4_cache={cache}:0",
+        ))
+        self.assertEqual(plan.candidate, explicit.candidate)
+        self.assertEqual(plan.pruned_nodes, ("other/score", "result"))
+        self.assertEqual(plan.resolved_interface.output("rank_stage_4_cache").tensor, cache + ":0")
+        self.assertIn(cache, plan.candidate.side_nodes("cpu"))
+        result, = self.part.evaluate(model, heuristics=[strategy], prune_dead=True)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.candidate, plan.candidate)
+        self.assertEqual(result.plan.pruned_nodes, plan.pruned_nodes)
+        for fetches in ((f"score={ROOT}",), (f"same={ROOT}", f"same={cache}"), ("result:0",)):
+            with self.subTest(fetches=fetches):
+                actual = self.part.plan(model, heuristic=strategy, prune_dead=True, fetches=fetches)
+                self.assertEqual(actual.pruned_nodes, plan.pruned_nodes)
+                self.assertEqual(actual.candidate, plan.candidate)
+        self.assertEqual(model.serialized_bytes, original)
+
+    def test_signed_finerank_rebuilds_missing_outputs_and_retains_input_defaults(self):
+        cache = "model_2/main_2/finerank_cache_out"
+        saved = SavedModel.FromString(build_model([
+            {"name": "x", "op": "Placeholder", "attrs": {"dtype": 1}},
+            {"name": "y", "op": "Placeholder", "attrs": {"dtype": 1}},
+            identity(ROOT, "x"), identity(cache, "x"), identity("other/out", "y"),
+        ], signature={"inputs": {"query": ("x:0", 1), "unused": ("y:0", 1)},
+                      "outputs": {"other": ("other/out:0", 1)}}))
+        saved.meta_graphs[0].signature_def["serving_default"].defaults["query"].dtype = 1
+        path = Path(self.model.path).with_name("signed-cache.pb")
+        path.write_bytes(saved.SerializeToString(deterministic=True))
+        model = SavedModelReader().read(path)
+        strategy = ScopeHeuristic("model_2")
+        for fetches in ((), ("other=other/out:0",)):
+            plan = self.part.plan(model, heuristic=strategy, prune_dead=True, fetches=fetches)
+            self.assertEqual(plan.pruned_nodes, ("other/out", "y"))
+            signature = plan.model.meta_graph.signature_def["serving_default"]
+            self.assertEqual(set(signature.inputs), {"query"})
+            self.assertEqual(set(signature.defaults), {"query"})
+            self.assertEqual({k: v.name for k, v in signature.outputs.items()},
+                             {"rank_stage_4": ROOT + ":0", "rank_stage_4_cache": cache + ":0"})
+            self.assertIsNone(plan.candidate.spec.interface)
+            self.assertEqual(plan.model.copy_meta_graph(), plan.model.meta_graph)
+        self.assertEqual(model.meta_graph, saved.meta_graphs[0])
+
+    def test_finerank_prunes_other_signature_outputs_and_keeps_placement_dependencies(self):
         saved = SavedModel.FromString(build_model([
             {"name": "x", "op": "Placeholder", "attrs": {"dtype": 1}},
             identity("anchor/input", "x"), identity("anchor/out", "anchor/input"),
@@ -118,11 +179,13 @@ class BranchTests(unittest.TestCase):
         expected, dropped = prune_dead_nodes(model)
         plan = self.part.plan(model, heuristic=ScopeHeuristic("model_2"), prune_dead=True)
         self.assertEqual(dropped, ("unused",))
-        self.assertEqual(plan.pruned_nodes, dropped)
-        self.assertEqual(plan.model.serialized_bytes, expected.serialized_bytes)
-        self.assertEqual(plan.model.meta_graph, expected.meta_graph)
+        self.assertEqual(plan.pruned_nodes, ("other_out", "unused"))
+        self.assertEqual(set(plan.model.meta_graph.signature_def["serving_default"].outputs), {"scores"})
+        skipped = self.part.plan(model, heuristic=ScopeHeuristic("model_2"), prune_dead=True,
+                                 skip_finerank_filter=True)
+        self.assertEqual(skipped.model.serialized_bytes, expected.serialized_bytes)
         graphs = extract_finerank(plan.model)
-        self.assertEqual(graphs.excluded, {"other_out"})
+        self.assertFalse(graphs.excluded)
         branch = graphs.snapshot.meta_graph
         self.assertEqual({n.name for n in branch.graph_def.node},
                          {"x", "anchor/input", "anchor/out", ROOT})
@@ -171,17 +234,18 @@ class BranchTests(unittest.TestCase):
         plan = self.part.plan(model, heuristic=ScopeHeuristic("other"))
         self.assertEqual(set(plan.candidate.side_nodes("gpu")), {"other/finerank_out", "other/sibling"})
 
-    def test_pruned_fixed_root_does_not_select_a_replacement(self):
-        plan = self.part.plan(
-            self.model, heuristic=ScopeHeuristic("alt"), prune_dead=True,
-            fetches=("alt/finerank_out:0", "model_2/other_out:0"),
-        )
-        self.assertIn(ROOT, plan.pruned_nodes)
-        self.assertEqual({n.name for n in plan.model.graph_def.node}, {"x", "alt/finerank_out", "model_2/other_out"})
-        self.assertEqual(plan.candidate.spec, self.part.plan(
-            self.model, heuristic=ScopeHeuristic("alt"), prune_dead=True,
-            fetches=("alt/finerank_out:0", "model_2/other_out:0"), skip_finerank_filter=True,
-        ).candidate.spec)
+    def test_conflicting_fetch_cannot_prune_the_fixed_root_unless_skipped(self):
+        fetches = ("alt/finerank_out:0", "model_2/other_out:0")
+        with self.assertLogs("annc_partition.partition.finerank", level="WARNING") as logs:
+            plan = self.part.plan(self.model, heuristic=ScopeHeuristic("model_2"), prune_dead=True,
+                                  fetches=fetches)
+        self.assertIn("alt/finerank_out:0", logs.output[0])
+        self.assertEqual({n.name for n in plan.model.graph_def.node}, {"x", "model_2/ready", ROOT})
+        skipped = self.part.plan(self.model, heuristic=ScopeHeuristic("alt"), prune_dead=True,
+                                 fetches=fetches, skip_finerank_filter=True)
+        self.assertIn(ROOT, skipped.pruned_nodes)
+        self.assertEqual({n.name for n in skipped.model.graph_def.node},
+                         {"x", "alt/finerank_out", "model_2/other_out"})
 
     def test_fixed_root_with_downstream_consumer_keeps_upstream_merge(self):
         model = SavedModelReader().read(write_model(Path(self.model.path).parent, [
@@ -223,7 +287,7 @@ class BranchTests(unittest.TestCase):
         self.assertEqual(set(plan.candidate.side_nodes("gpu")), {"model_2/hidden", ROOT})
         self.assertTrue({"a/finerank_out", "b/finerank_out"} <= set(plan.candidate.side_nodes("cpu")))
 
-    def test_one_branch_maps_back_and_replays_with_full_public_outputs(self):
+    def test_one_branch_replays_without_merged_outputs(self):
         with TemporaryDirectory() as tmp:
             model = SavedModelReader().read(write_model(tmp, [
                 {"name": "x", "op": "Placeholder", "attrs": {"dtype": 1}},
@@ -236,10 +300,11 @@ class BranchTests(unittest.TestCase):
                                    fetches=("other=model_2/other_out:0", "route/Merge:0"))
             plan = self.part.validate(model, draft)
             self.assertEqual(plan.candidate.side_nodes("gpu"), (ROOT,))
-            self.assertTrue({"route/Merge", "model_2/alt/finerank_out", "model_2/other_out"}
-                            <= set(plan.candidate.side_nodes("cpu")))
-            self.assertEqual({o.name for o in plan.resolved_interface.outputs}, {"other", "route/Merge"})
-            replay = self.part.design(model, config_path=plan.candidate.spec, skip_finerank_filter=True)
+            self.assertEqual(set(plan.pruned_nodes), {"route/Merge", "model_2/alt/finerank_out",
+                                                     "model_2/other_out", "y"})
+            self.assertEqual({o.tensor for o in plan.resolved_interface.outputs}, {ROOT + ":0"})
+            replay = self.part.design(model, config_path=plan.candidate.spec, prune_dead=True,
+                                      skip_finerank_filter=True)
             self.assertEqual(replay.candidate, plan.candidate)
 
     def test_automatic_scope_uses_the_two_input_branch_interface_only_for_planning(self):
@@ -299,12 +364,10 @@ class BranchTests(unittest.TestCase):
 
                 def record(argv):
                     snap = SavedModelReader().read(argv[0])
-                    if skip:
-                        self.assertNotIn("--interface", argv)
-                    else:
-                        interface = json.loads(Path(argv[argv.index("--interface") + 1]).read_text())
-                        self.assertEqual({o["tensor"] for o in interface["outputs"]},
-                                         {ROOT + ":0"})
+                    self.assertNotIn("--interface", argv)
+                    if not skip:
+                        outputs = snap.meta_graph.signature_def["serving_default"].outputs
+                        self.assertEqual({o.name for o in outputs.values()}, {ROOT + ":0"})
                     seen.append((set(snap.meta_graph.signature_def), {n.name for n in snap.graph_def.node}))
                     raise ValueError("snapshot checked")
 
@@ -314,7 +377,7 @@ class BranchTests(unittest.TestCase):
                         self.part.plan(model, heuristic="sketch", prune_dead=True, skip_finerank_filter=skip)
                     self.assertEqual(len(seen), 1)
                     signatures, nodes = seen[0]
-                    self.assertEqual(signatures, {"serving_default", "other"} if skip else set())
+                    self.assertEqual(signatures, {"serving_default", "other"} if skip else {"serving_default"})
                     self.assertNotIn("old/finerank_out", nodes)
                     self.assertEqual("net/other_out" in nodes, skip and not same)
                     self.assertEqual("net/result" in nodes, skip)
@@ -430,11 +493,11 @@ class BranchTests(unittest.TestCase):
         self.assertEqual(result.candidate, plan.candidate)
         self.assertIsNone(plan.candidate.spec.interface)
         self.assertIsNone(plan.resolved_interface)
-        self.assertEqual(plan.model.meta_graph.signature_def, model.meta_graph.signature_def)
+        self.assertEqual(set(plan.model.meta_graph.signature_def), {"serving_default"})
+        self.assertEqual(plan.model.meta_graph.signature_def["serving_default"],
+                         model.meta_graph.signature_def["serving_default"])
         self.assertIn(ROOT, plan.candidate.side_nodes("gpu"))
-        self.assertIn("route/Merge", plan.candidate.side_nodes("cpu"))
-        self.assertIn("route/inner", plan.candidate.side_nodes("cpu"))
-        self.assertIn("model_2/other_out", plan.candidate.side_nodes("cpu"))
+        self.assertTrue({"route/Merge", "route/inner", "model_2/other_out"} <= set(plan.pruned_nodes))
 
     def test_signature_name_and_output_alias_do_not_select_a_branch(self):
         saved = SavedModel.FromString(build_model([
@@ -509,6 +572,19 @@ class BranchTests(unittest.TestCase):
         self.assertEqual(result.plan.pruned_nodes, ())
         self.assertEqual(result.plan.model.serialized_bytes, self.model.serialized_bytes)
 
+    def test_batch_keeps_automatic_pruning_separate_from_custom_heuristics(self):
+        builtin = ScopeHeuristic("model_2", hardware=gpu_fixture_hardware())
+        custom = SimpleNamespace(id="custom", propose=builtin.propose)
+        for strategies in ((builtin, custom, builtin), (custom, builtin, custom)):
+            results = self.part.evaluate(self.model, heuristics=list(strategies), prune_dead=True)
+            for strategy, result in zip(strategies, results, strict=True):
+                self.assertIsNone(result.error)
+                expected = self.part.plan(self.model, heuristic=strategy, prune_dead=True)
+                self.assertEqual(result.candidate, expected.candidate)
+                self.assertEqual(result.plan.pruned_nodes, expected.pruned_nodes)
+                self.assertEqual(result.plan.resolved_interface, expected.resolved_interface)
+                self.assertEqual("unused" in result.plan.pruned_nodes, strategy is builtin)
+
     def test_batch_returns_replayable_spec_after_a_failed_heuristic(self):
         for skip in (False, True):
             with self.subTest(skip=skip):
@@ -535,9 +611,8 @@ class BranchTests(unittest.TestCase):
             ]))
             plan = self.part.plan(model, heuristic=ScopeHeuristic("loop"), prune_dead=True,
                                   fetches=("result:0", "other=loop/other_out"))
-            self.assertEqual(plan.pruned_nodes, ("loop/unused",))
+            self.assertEqual(plan.pruned_nodes, ("b/finerank_out", "loop/other_out", "loop/unused", "result"))
             self.assertEqual(set(plan.candidate.side_nodes("gpu")), {"loop/enter", "loop/value"})
-            self.assertIn("loop/other_out", plan.candidate.side_nodes("cpu"))
             replay = self.part.plan(model, config_path=plan.candidate.spec, prune_dead=True,
                                     skip_finerank_filter=True)
             self.assertEqual(replay.pruned_nodes, plan.pruned_nodes)
