@@ -4,7 +4,7 @@ type: module
 status: active
 owner: "@li-yancheng"
 created: 2026-12-15
-updated: 2026-12-16
+updated: 2026-12-18
 tags: [module, communication, target, operator-description]
 related:
   - README.md
@@ -32,6 +32,7 @@ related:
 | 文件 | 角色 |
 |---|---|
 | `target/op_spec.py` | 通信算子描述的唯一读者。当前提供描述文件的词表、描述模型、属性取值、严格加载与 I/O 文件渲染。 |
+| `target/binding.py` | 按原张量引用绑定计算输入，生成调用侧前置节点，分别计算调用输入和入口输出的顺序与属性。 |
 | `target/transform.py` | `TargetCallTransformer`：按描述把算子无关的计划物化成改写后的模型副本。 |
 | `target/validate_connected.py` | `TargetCallConnectedValidator`：先跑计划校验器，再按同一份描述独立复核改写后的模型。 |
 
@@ -50,10 +51,11 @@ related:
 | `list(type)` | `list.type` | dtype 名的可迭代对象 | dtype 名元组 |
 | `list(string)` | `list.s` | 字符串的可迭代对象 | 字符串元组 |
 | `list(shape)` | `list.shape` | shape 的可迭代对象；`None` 表示未知秩，维度 `None` 表示未知维度 | 同形的元组 |
+| `tensor` | `tensor` | `TensorLiteral`，存储 int32 或 int64 的形状和扁平值 | 同形的 `TensorLiteral` |
 
 - 空列表也写入 `list` 字段，属性在序列化后保持存在；有无由键是否存在决定，不由内容决定。
 - 读回时字段与声明不符即抛 `CommunicationContractError`，消息以 `label` 指明是哪个属性；属性没有任何值时报告 `None`。
-- `float`、`list(int)`、`tensor`、`func` 等其余 AttrValue 种类不支持，写入时抛 `CommunicationContractError`。
+- `float`、`list(int)`、`func` 等其余 AttrValue 种类不支持，写入时抛 `CommunicationContractError`。
 
 ### 3.2 名字与模板
 
@@ -68,9 +70,13 @@ related:
 
 | 结构 | 字段 | 含义 |
 |---|---|---|
-| `CommunicationOpSpec` | `kind`、`call_op`、`entry`、`io_file`、`path`、`sha256` | 一份描述。`sha256` 是 `to_json_dict()` 规范字节的哈希，与文件路径无关。 |
-| `CallOpSpec` | `op_type`、`node_name_prefix`、`attributes` | caller 侧的调用算子与生成节点名的约定。 |
-| `AttributeSpec` | `name`、`proto`、`const`、`source`、`template`、`suffix` | 一个属性：占哪种 AttrValue 字段，以及唯一的取值方式（§3.4）。 |
+| `CommunicationOpSpec` | `kind`、`call_op`、`entry`、`io_file`、`input_aliases`、`input_order`、`path`、`sha256` | 一份描述。`sha256` 是 `to_json_dict()` 规范字节的哈希，与文件路径无关。 |
+| `CallOpSpec` | `op_type`、`node_name_prefix`、`attributes`、`nodes`、`extra_inputs` | caller 侧的调用算子与生成节点名的约定。 |
+| `CallerNodeSpec` | `name`、`op`、`device`、`inputs`、`attributes` | 调用前置节点。输入为 `BindingRef` 或更早节点的输出引用。 |
+| `ExtraInput` | `position`、`tensor`、`name` | 调用侧额外数据输入。 |
+| `InputAlias` | `tensor`、`call_name`、`entry_name` | 按原张量引用指定两侧字段名。 |
+| `SuffixOverride` | `tensor`、`suffix`、`optional` | 按张量引用覆盖后缀。仅标记为可选时允许该张量缺席，缺席时跳过该条规则。 |
+| `AttributeSpec` | `name`、`proto`、`const`、`source`、`template`、`suffix`、`suffix_overrides` | 一个属性：占哪种 AttrValue 字段，以及唯一的取值方式（§3.4）。 |
 | `EntrySpec` | `nodes` | callee 侧入口链。`head` 是无输入的链头，`fanout` 是逐输入扇出的节点。 |
 | `EntryNodeSpec` | `name`、`op`、`device`、`inputs`、`outputs_per_input`、`attributes` | 入口链上的一个节点。 |
 | `IoFileSpec` | `filename`、`document` | 导出模型旁的 JSON 文件：文件名与作为规范文本保存的内容模板。 |
@@ -80,7 +86,7 @@ related:
 
 ### 3.4 属性取值
 
-`attribute_value(call, spec, option_value)` 给出一个属性在一次调用上的值。`call` 只需提供 `caller`、`callee`、`inputs` 与 `outputs`，其元素带 `dtype`、`tensor`、`shape`。
+`bind_inputs(call, op_spec)` 按描述生成 `InputLayout`，其 `value` 方法计算两侧的输入属性，其余属性委托给 `attribute_value(call, spec, option_value)`。表中计算输入按 `input_order` 或默认计划顺序取值。`call` 只需提供 `caller`、`callee`、`inputs` 与 `outputs`，其元素带 `dtype`、`tensor`、`shape`。
 
 | 写法 | 取值 |
 |---|---|
@@ -88,6 +94,8 @@ related:
 | `source = input_dtypes` / `output_dtypes` | `call.inputs` / `call.outputs` 各张量的 dtype 名。 |
 | `source = input_tensors` | `call.inputs` 各张量的规范化 `node:port`；带 `suffix` 时逐个追加。 |
 | `source = input_shapes` | `call.inputs` 各张量的 shape，未知秩为 `None`。 |
+| `source = call_input_tensors` / `call_input_names` / `call_input_dtypes` | 仅调用侧，所有数据输入的引用、字段名、类型，包含额外输入。 |
+| `source = entry_output_names` / `entry_output_dtypes` / `entry_output_shapes` | 仅入口链，计算输入的字段名、类型、形状。字段名默认将端口改写为 `_序号`，再追加可选后缀。 |
 | `template` | `{caller}`、`{callee}` 换成本次调用的两个 target。 |
 | `source = option` | 调用方为该 callee 提供的一个 64 位整数（§3.5）；没有默认值。 |
 
@@ -110,14 +118,14 @@ related:
 
 | 位置 | 规则 |
 |---|---|
-| `call_op` | 恰含 `op_type`、`node_name_prefix`、`attributes`。`op_type` 非空；`node_name_prefix` 须是合法的 TensorFlow 节点名；`attributes` 是以属性名为键的对象，可为空。 |
-| 属性 | 恰含 `proto`，再加上 `const`、`source`、`template` 三者之一，以及可选的 `suffix`。 |
+| `call_op` | 必填 `op_type`、`node_name_prefix`、`attributes`，可选 `nodes` 和 `extra_inputs`。`op_type` 非空；`node_name_prefix` 须是合法的 TensorFlow 节点名；`attributes` 是以属性名为键的对象，可为空。 |
+| 属性 | 恰含 `proto`，再加上 `const`、`source`、`template` 三者之一，以及适用于该来源的可选后缀字段。 |
 | `const` | 按 `proto` 定型：`type` 是非引用型的 dtype 名；`int` 是 64 位整数，`true`、`1.0`、`"1"` 都不算；`bool` 是布尔；`string` 是字符串；三种列表的元素逐个同型。空字符串、空列表都是合法值。 |
-| `source` | 取自 §3.4 的五种来源，`proto` 必须是该来源的固定字段；同一来源可以供给多个属性。 |
+| `source` | 取自 §3.4 的来源，`proto` 必须是该来源的固定字段；同一来源可以供给多个属性。 |
 | `template` | 非空字符串，至少引用 `{caller}` 或 `{callee}` 之一，固定值写 `const`；除这两个占位符外不得出现任何大括号。 |
-| `suffix` | 非空字符串，只能配 `source = input_tensors`。 |
+| `suffix` | 非空字符串，用于 `input_tensors` 或 `entry_output_names`。仅后者允许 `suffix_overrides`，可逐项标记 `optional`。 |
 
-- 入口链节点上的属性写法相同，只是不得使用 `option`（`AttributeSpec.from_payload(..., call_node=False)`）。
+- 入口链节点上的属性写法相同，不得使用 `option` 或 `call_input_*`（`AttributeSpec.from_payload(..., call_node=False)`）。
 - 不满足任一规则即抛 `CommunicationContractError`，消息带 JSON 路径，例如 `call_op.attributes.<name>.template`。
 
 ### 3.8 读取入口链、I/O 节与整份描述
@@ -134,9 +142,9 @@ related:
 
 | 位置 | 规则 |
 |---|---|
-| 根 | 恰含 `schema_version`、`kind`、`call_op`、`entry`、`io_file`。`schema_version` 必须是整数且等于 `4`；`kind` 固定为 `"target_call"`。 |
+| 根 | 必填 `schema_version`、`kind`、`call_op`、`entry`、`io_file`，可选 `input_order`、`input_aliases`。`schema_version` 必须是整数且等于 `5`；`kind` 固定为 `"target_call"`。 |
 | `entry.nodes` | 非空列表。每个节点恰含 `name`、`op`，可选 `device`、`inputs`、`outputs`、`attributes`。节点名须合法且链内不重复；`inputs` 只能引用更早的入口节点，可带非负整数端口；`outputs` 只能是 `{"per": "input"}`。链头与扇出节点各恰一个，扇出节点必须读取另一个入口节点。 |
-| `entry.nodes[].attributes` | 写法与调用节点相同，只是不得使用 `option`。 |
+| `entry.nodes[].attributes` | 写法与调用节点相同，不得使用 `option` 或 `call_input_*`。 |
 | `io_file` | 恰含 `filename`、`document`。`filename` 是一个普通文件名：只含字母、数字、`.`、`_`、`-`，以字母或数字开头。`document` 是对象，其中只能出现标准 JSON 值。 |
 | `document` 里的槽位 | 以 `$` 为唯一键的对象。`{"$": "tags"}` 不得带别的键；`{"$": "inputs"}` 与 `{"$": "outputs"}` 可带 `each`，其模板必须且只能用 `{"$": "tensor"}`。`inputs` 与 `outputs` 至少各描述一次。 |
 
@@ -167,7 +175,8 @@ related:
 caller 侧的规则：
 
 - 保留 host 的计算节点与共享基础设施，调用涉及的节点全部移除。
-- 每个调用生成一个节点：名字是 `node_name_prefix + call.id`，算子是描述里的 `op_type`，输入是计划的有序边界张量，后接排序去重的控制源；属性逐个按描述取值（§3.4）。
+- 按声明顺序生成前置节点，将其输出按 `extra_inputs[].position` 插入计算输入。检查输入和输出端口类型，复核时逐一比对前置节点。完整配置见 [算子描述 §4.1](call-op-spec.md#41-调用侧前置节点和额外输入)。
+- 每个调用生成一个调用节点。名字是 `node_name_prefix + call.id`，算子是描述里的 `op_type`，输入是排列后的全部数据张量，后接排序去重的控制源；属性逐个按描述取值（§3.4）。
 - 原先消费调用输出的 host 节点改读 `<调用节点>:<序号>`；`control_outputs` 记录的控制边在原输入位置改成 `^<调用节点>`，同一节点上重复的控制输入合并为一条。
 - 公开输入的生产者属于 callee 时，在 host 上重建同名的 Placeholder。
 - 清空全部 `SignatureDef`，并按 `io_file` 模板渲染 I/O 文件（§3.9）：`inputs` 是公开输入张量，`outputs` 是公开输出，其中由 callee 计算的已换成调用节点的输出端口。
@@ -176,7 +185,7 @@ caller 侧的规则：
 callee 侧的规则：
 
 - 保留该目标的计算节点与共享基础设施。调用没有数据输入时不插入入口链。
-- 有数据输入时，按描述的 `entry.nodes` 顺序插入入口链，每个节点的输入、设备与属性都来自描述；callee 中原本消费 `call.inputs[i]` 的节点改读扇出节点的第 i 个输出端口。
+- 有数据输入时，按描述的 `entry.nodes` 顺序插入入口链，每个节点的输入、设备与属性都来自描述；callee 中原本消费排列后第 i 个计算输入的节点改读扇出节点的第 i 个输出端口。
 - 来自其它目标的控制边在数据改接之后去掉；输出张量保持原名，不加别名节点。
 - 清空全部 `SignatureDef`，并渲染 I/O 文件：`inputs` 是入口链头的 `:0`（没有数据输入时为空），`outputs` 是该调用的全部输出张量。
 
@@ -188,13 +197,13 @@ callee 侧的规则：
 
 | 诊断码 | 判定内容 |
 |---|---|
-| `communication_contract_mismatch` | 计划校验器拒绝了这份计划，错误记在 `plan` 上。 |
+| `communication_contract_mismatch` | 计划校验失败，或描述与调用输入边界不匹配。 |
 | `communication_plan_environment` | 计划里出现 endpoint、凭证、超时或传输名。 |
 | `communication_callee_mismatch` | 改写出的目标集合与计划不一致。 |
 | `communication_saved_model` | 某一侧的模型字节解码不出来。 |
 | `communication_graph_reference` | 图里有引用指向不存在的节点。 |
-| `communication_call_node_mismatch` | 调用节点缺失；算子与描述不符；输入与计划的顺序不符；属性集合与描述不符，或某个属性的值、字段与按计划重算的结果不符；调用方没有提供描述要求的选项，或提供的不是 64 位整数，同样记在这里。 |
-| `communication_caller_graph` | caller 残留调用涉及的节点；消费者没有改读调用节点的输出；控制边的目标缺失、仍指向原节点，或对调用节点的控制依赖不是恰好一条。 |
+| `communication_call_node_mismatch` | 调用节点缺失；算子与描述不符；输入与按描述推导的顺序不符；属性集合与描述不符，或某个属性的值、字段与按计划重算的结果不符；调用方没有提供描述要求的选项，或提供的不是 64 位整数，同样记在这里。 |
+| `communication_caller_graph` | 前置节点缺失或内容不符；caller 残留调用涉及的节点；消费者没有改读调用节点的输出；控制边的目标缺失、仍指向原节点，或对调用节点的控制依赖不是恰好一条。 |
 | `communication_callee_graph` | callee 缺少调用涉及的节点或某个输出的生产者；残留 host 的计算节点；入口链节点缺失，或算子、设备、输入、属性集合与取值与描述不符；消费调用输入的节点缺失、输入位置不存在或没有改读扇出节点；仍带着来自外部的控制输入。 |
 | `communication_signature_mismatch` | caller 或 callee 仍带 `SignatureDef`；I/O 文件缺失、改名、不是标准 JSON、不是规范形式，或内容与按描述重新渲染的结果不符，消息给出第一处不一致的 JSON 路径。 |
 
@@ -252,7 +261,8 @@ annc-partition SAVED_MODEL -g scope --hardware hardware.json --granularity targe
 | `tests/test_target_connected.py` | caller 复核：改写结果零错误；计划被校验器拒绝、调用 id 无法命名节点、换了别的描述、选项整数不同、选项缺失或不是整数时报出诊断而不抛异常、计划携带 endpoint；目标集合不符与模型解码失败；调用节点的算子、输入、属性集合与取值；残留节点、消费者改接与悬空引用；控制边；`SignatureDef` 与 I/O 文件的名字、形式与逐值内容。callee 复核：换了别的描述；缺少调用节点与输出生产者、残留 host 节点、消费者没有改读扇出节点、入口链每个节点的算子/设备/输入/属性、外部控制输入；`SignatureDef` 与 I/O 文件。 |
 | `tests/test_target_communication.py`、`tests/test_cli.py` | 门面 `insert()` 在 target 粒度下规划、改写、复核与检查选项；命令行端到端：按描述导出两侧模型与 I/O 文件且可复现，`--plan-only` 只导出计划，缺描述或缺选项时退出码 `2` 且不留输出目录。 |
 | `tests/test_target_transform.py` | caller 改写：调用节点的输入与属性、消费者改接、控制边合并、公开输入重建、I/O 文件内容、与区域粒度 caller 的对照、确定性与输入不变、显式描述优先、缺描述与缺选项时拒绝、无法物化的计划被拒绝。callee 改写：入口链的节点与属性、输入改接到扇出端口、I/O 文件内容、多端口张量的后缀标注、无数据输入时省略入口链，以及不属于该目标的节点、错位或指向未保留节点的控制边、不在 callee 上的输出与入口节点重名被拒绝。 |
-| `tests/test_op_spec.py` | 七种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝（含过深嵌套）；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝；根、入口链与 I/O 节的字段与槽位规则，整份描述从内存与文件加载，路径诊断，模型旁描述的发现与显式覆盖；I/O 文件按描述的模板渲染（列表槽位、`each`、重复槽位、字面量原样、规范字节）。 |
+| `tests/test_target_binding.py` | 两侧数据顺序、可选别名、前置节点、额外输入及复核失败场景。 |
+| `tests/test_op_spec.py` | 八种 `proto` 的往返、空列表、字段不符与缺值、节点名正反例、调用节点命名、模板占位符、后缀、严格 JSON 的接受与拒绝（含过深嵌套）；描述模型的 JSON 形状、可选字段与内容哈希；每种取值方式与选项的严格解析、按 target 换算；调用节点的字段集合、属性三选一、字面量定型、来源与固定字段、模板与后缀的接受与拒绝；根、入口链与 I/O 节的字段与槽位规则，整份描述从内存与文件加载，路径诊断，模型旁描述的发现与显式覆盖；I/O 文件按描述的模板渲染（列表槽位、`each`、重复槽位、字面量原样、规范字节）。 |
 
 ```bash
 python -m unittest tests.test_op_spec tests.test_target_transform tests.test_target_connected -v

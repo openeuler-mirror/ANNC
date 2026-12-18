@@ -34,7 +34,7 @@ related:
 | `communication/cc/` | [communication/cc.md](communication/cc.md) | `AnncRemoteCall` C++ 算子与 gRPC 传输构建 |
 | `communication/proto/` | [communication/protocol.md](communication/protocol.md) | 版本化线协议消息与服务 |
 | `communication/target/` | [communication/target.md](communication/target.md) | target 粒度的描述驱动调用导出：通信算子描述的词表、模型与加载 |
-| `communication/target/op_spec.py` | [communication/call-op-spec.md](communication/call-op-spec.md) | 通信算子描述文件（schema v4）：target 粒度调用节点的上游接口定义 |
+| `communication/target/op_spec.py` | [communication/call-op-spec.md](communication/call-op-spec.md) | 通信算子描述文件（schema v5）：target 粒度调用节点的上游接口定义 |
 | `output/` | [output.md](output.md) | 原子写出双目标模型、审计产物与查看器 JSON |
 
 ## 依赖方向
