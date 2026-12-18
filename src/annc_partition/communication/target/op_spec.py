@@ -19,7 +19,8 @@ its value.
     of the ordered call inputs / outputs, ``input_tensors`` their canonical
     ``node:port`` (optionally with a ``suffix`` appended to every entry) and
     ``input_shapes`` their shapes with ``null`` for an unknown rank. On the
-    call node only, ``option`` is one 64-bit integer the caller supplies per
+    bound layout, ``call_input_*`` includes auxiliary tensors and ``entry_output_*``
+    describes the ordered computation inputs. On the call node only, ``option`` is one 64-bit integer the caller supplies per
     target; never a default.
 ``template``
     A string whose ``{caller}`` and ``{callee}`` are replaced by the call's
@@ -53,7 +54,7 @@ from annc_partition.communication.tensors import tensor_shape_proto
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 SPEC_KIND = "target_call"
 #: Conventional location of the description the planner leaves next to a model.
 CALL_OP_SPEC_DIRNAME = "callcontract"
@@ -67,9 +68,11 @@ LIST_TYPE = "list(type)"
 LIST_STRING = "list(string)"
 LIST_SHAPE = "list(shape)"
 #: AttrValue fields a described attribute may occupy.
-PROTOS = (TYPE, INT, BOOL, STRING, LIST_TYPE, LIST_STRING, LIST_SHAPE)
+TENSOR = "tensor"
+PROTOS = (TYPE, INT, BOOL, STRING, LIST_TYPE, LIST_STRING, LIST_SHAPE, TENSOR)
 #: The AttrValue field each ``proto`` names.
 _PROTO_FIELDS = {
+    TENSOR: "tensor",
     TYPE: "type",
     INT: "i",
     BOOL: "b",
@@ -84,10 +87,14 @@ OUTPUT_DTYPES = "output_dtypes"
 INPUT_TENSORS = "input_tensors"
 INPUT_SHAPES = "input_shapes"
 OPTION = "option"
-#: Where a sourced attribute takes its value from.
-SOURCES = (INPUT_DTYPES, OUTPUT_DTYPES, INPUT_TENSORS, INPUT_SHAPES, OPTION)
-#: The sources an entry-chain attribute may not use.
-CALL_ONLY_SOURCES = (OPTION,)
+CALL_INPUT_NAMES = "call_input_names"
+CALL_INPUT_TENSORS = "call_input_tensors"
+CALL_INPUT_DTYPES = "call_input_dtypes"
+ENTRY_OUTPUT_NAMES = "entry_output_names"
+ENTRY_OUTPUT_DTYPES = "entry_output_dtypes"
+ENTRY_OUTPUT_SHAPES = "entry_output_shapes"
+CALL_ONLY_SOURCES = (OPTION, CALL_INPUT_NAMES, CALL_INPUT_TENSORS, CALL_INPUT_DTYPES)
+ENTRY_ONLY_SOURCES = (ENTRY_OUTPUT_NAMES, ENTRY_OUTPUT_DTYPES, ENTRY_OUTPUT_SHAPES)
 #: The AttrValue field each source must occupy.
 SOURCE_PROTOS = {
     INPUT_DTYPES: LIST_TYPE,
@@ -95,9 +102,15 @@ SOURCE_PROTOS = {
     INPUT_TENSORS: LIST_STRING,
     INPUT_SHAPES: LIST_SHAPE,
     OPTION: INT,
+    CALL_INPUT_NAMES: LIST_STRING,
+    CALL_INPUT_TENSORS: LIST_STRING,
+    CALL_INPUT_DTYPES: LIST_TYPE,
+    ENTRY_OUTPUT_NAMES: LIST_STRING,
+    ENTRY_OUTPUT_DTYPES: LIST_TYPE,
+    ENTRY_OUTPUT_SHAPES: LIST_SHAPE,
 }
-#: The one source a suffix may follow.
-SUFFIXED_SOURCE = INPUT_TENSORS
+SOURCES = tuple(SOURCE_PROTOS)
+SUFFIXED_SOURCES = (INPUT_TENSORS, ENTRY_OUTPUT_NAMES)
 #: The three ways an attribute gets its value; exactly one is given.
 VALUE_KINDS = ("const", "source", "template")
 #: Every ``int`` attribute occupies a protobuf int64.
@@ -119,7 +132,6 @@ SLOT = "$"
 TAGS = "tags"
 INPUTS = "inputs"
 OUTPUTS = "outputs"
-TENSOR = "tensor"
 #: The slots a template reads outside an ``each`` template.
 MODEL_SLOTS = (TAGS, INPUTS, OUTPUTS)
 #: Marks a list slot rendered once per element.
@@ -276,6 +288,29 @@ def _render(template: Any, facts: dict[str, list[str]], tensor: str | None) -> A
 
 
 @dataclass(frozen=True)
+class SuffixOverride:
+    """A field suffix keyed by a boundary reference, optionally absent after pruning."""
+
+    tensor: str
+    suffix: str
+    optional: bool = False
+
+    @classmethod
+    def from_payload(cls, tensor: str, value: Any, where: str) -> "SuffixOverride":
+        label = f"{where}.suffix_overrides[{tensor!r}]"
+        _tensor_key(tensor, label)
+        if isinstance(value, dict):
+            _keys(value, label, ("suffix", "optional"))
+            if not isinstance(value["optional"], bool):
+                raise CommunicationContractError(f"{label}.optional must be a boolean")
+            return cls(tensor, _suffix(value["suffix"], label), value["optional"])
+        return cls(tensor, _name(value, label))
+
+    def to_json_value(self) -> str | dict[str, Any]:
+        return {"suffix": self.suffix, "optional": True} if self.optional else self.suffix
+
+
+@dataclass(frozen=True)
 class AttributeSpec:
     """One described attribute: a literal, a boundary role or a template."""
 
@@ -285,6 +320,7 @@ class AttributeSpec:
     source: str | None = None
     template: str | None = None
     suffix: str | None = None
+    suffix_overrides: tuple[SuffixOverride, ...] = ()
 
     @property
     def is_literal(self) -> bool:
@@ -300,6 +336,10 @@ class AttributeSpec:
             payload["template"] = self.template
         if self.suffix is not None:
             payload["suffix"] = self.suffix
+        if self.suffix_overrides:
+            payload["suffix_overrides"] = {
+                rule.tensor: rule.to_json_value() for rule in self.suffix_overrides
+            }
         return payload
 
     @classmethod
@@ -311,14 +351,21 @@ class AttributeSpec:
         An entry-chain node may not take a run-time option, which is why
         ``call_node`` is asked.
         """
-        _keys(payload, where, ("proto",), VALUE_KINDS + ("suffix",))
+        _keys(payload, where, ("proto",), VALUE_KINDS + ("suffix", "suffix_overrides"))
         if sum(kind in payload for kind in VALUE_KINDS) != 1:
             raise CommunicationContractError(
                 f"{where} takes exactly one of const, source and template"
             )
-        if "suffix" in payload and payload.get("source") != SUFFIXED_SOURCE:
+        if "suffix" in payload and payload.get("source") not in SUFFIXED_SOURCES:
             raise CommunicationContractError(
-                f"{where}.suffix applies to source {SUFFIXED_SOURCE!r} only"
+                f"{where}.suffix requires input_tensors or entry_output_names"
+            )
+        overrides = payload.get("suffix_overrides", {})
+        if "suffix_overrides" in payload and (
+            payload.get("source") != ENTRY_OUTPUT_NAMES or not isinstance(overrides, dict)
+        ):
+            raise CommunicationContractError(
+                f"{where}.suffix_overrides requires an object with source entry_output_names"
             )
         proto = payload["proto"]
         if "const" in payload:
@@ -344,14 +391,166 @@ class AttributeSpec:
             raise CommunicationContractError(
                 f"{where}.source {source!r} applies to the call node only"
             )
+        if source in ENTRY_ONLY_SOURCES and call_node:
+            raise CommunicationContractError(f"{where}.source {source!r} applies to entry only")
         expected = SOURCE_PROTOS[source]
         if proto != expected:
             raise CommunicationContractError(
                 f"{where}.proto must be {expected!r} for source {source!r}, got {proto!r}"
             )
         return cls(
-            name=name, proto=proto, source=source, suffix=_suffix(payload.get("suffix"), where)
+            name=name, proto=proto, source=source,
+            suffix=_suffix(payload["suffix"], where) if "suffix" in payload else None,
+            suffix_overrides=tuple(sorted(
+                (SuffixOverride.from_payload(key, value, where) for key, value in overrides.items()),
+                key=lambda rule: rule.tensor,
+            )),
         )
+
+
+@dataclass(frozen=True)
+class TensorLiteral:
+    dtype: str
+    shape: tuple[int, ...]
+    values: tuple[int, ...]
+
+    @property
+    def storage(self) -> str:
+        return "int_val" if self.dtype == "int32" else "int64_val"
+
+
+@dataclass(frozen=True)
+class InputAlias:
+    tensor: str
+    call_name: str | None
+    entry_name: str | None
+
+    def to_json_dict(self) -> dict[str, str]:
+        return {k: v for k, v in (("call_name", self.call_name), ("entry_name", self.entry_name))
+                if v is not None}
+
+
+@dataclass(frozen=True)
+class ExtraInput:
+    position: int
+    tensor: str
+    name: str | None
+
+    def to_json_dict(self) -> dict[str, Any]:
+        result = {"position": self.position, "tensor": self.tensor}
+        if self.name is not None:
+            result["name"] = self.name
+        return result
+
+
+@dataclass(frozen=True)
+class BindingRef:
+    tensor: str
+
+
+@dataclass(frozen=True)
+class CallerNodeSpec:
+    """A local node reading earlier nodes or explicitly identified boundary ports."""
+
+    name: str
+    op: str
+    device: str | None
+    inputs: tuple[str | BindingRef, ...]
+    attributes: tuple[AttributeSpec, ...]
+
+    def to_json_dict(self) -> dict[str, Any]:
+        payload = {"name": self.name, "op": self.op,
+                   "attributes": {a.name: a.to_json_dict() for a in self.attributes}}
+        if self.device:
+            payload["device"] = self.device
+        if self.inputs:
+            payload["inputs"] = [
+                {"binding": ref.tensor} if isinstance(ref, BindingRef) else ref
+                for ref in self.inputs
+            ]
+        return payload
+
+
+def _tensor_key(ref: Any, where: str) -> str:
+    node, _, port = _name(ref, where).partition(":")
+    if not is_node_name(node) or not re.fullmatch(r"0|[1-9][0-9]{0,9}", port):
+        raise CommunicationContractError(f"{where} requires a canonical node:port, got {ref!r}")
+    return ref
+
+
+def _array(payload: dict, key: str) -> list:
+    items = payload.get(key, [])
+    if not isinstance(items, list):
+        raise CommunicationContractError(f"{key} must be a list")
+    return items
+
+
+def _aliases(payload: Any) -> tuple[InputAlias, ...]:
+    if not isinstance(payload, dict):
+        raise CommunicationContractError("input_aliases must be an object")
+    result = []
+    for tensor, data in payload.items():
+        label = f"input_aliases[{tensor!r}]"
+        _tensor_key(tensor, label)
+        _keys(data, label, (), ("call_name", "entry_name"))
+        if not data:
+            raise CommunicationContractError(f"{label} needs call_name or entry_name")
+        result.append(InputAlias(tensor, **{
+            key: _name(data[key], label) if key in data else None
+            for key in ("call_name", "entry_name")
+        }))
+    return tuple(sorted(result, key=lambda a: a.tensor))
+
+
+def _caller_inputs(payload: dict, where: str) -> tuple[tuple[CallerNodeSpec, ...], tuple[ExtraInput, ...]]:
+    nodes = {}
+    extras = []
+    positions = set()
+
+    def local(ref: Any, label: str) -> str:
+        _tensor_key(ref, label)
+        if ref.partition(":")[0] not in nodes:
+            raise CommunicationContractError(f"{label}: {ref!r} must reference an earlier caller node")
+        return ref
+
+    for i, item in enumerate(_array(payload, "nodes")):
+        label = f"{where}.nodes[{i}]"
+        _keys(item, label, ("name", "op"), ("device", "attributes", "inputs"))
+        name = _node_name(item["name"], label)
+        if name in nodes:
+            raise CommunicationContractError(f"{label} duplicate caller node {name!r}")
+        inputs = []
+        for ref in _array(item, "inputs"):
+            if isinstance(ref, dict):
+                _keys(ref, label, ("binding",))
+                inputs.append(BindingRef(_tensor_key(ref["binding"], label)))
+            else:
+                inputs.append(local(ref, label))
+        attrs = _attributes(item.get("attributes", {}), label + ".attributes", call_node=True)
+        if any(not attr.is_literal for attr in attrs):
+            raise CommunicationContractError(f"{label} helper attributes must be literals")
+        nodes[name] = CallerNodeSpec(
+            name, _name(item["op"], label + ".op"),
+            _name(item["device"], label + ".device") if "device" in item else None,
+            tuple(inputs), attrs,
+        )
+    for i, item in enumerate(_array(payload, "extra_inputs")):
+        label = f"{where}.extra_inputs[{i}]"
+        _keys(item, label, ("position", "tensor"), ("name",))
+        position = item["position"]
+        if not _is_int(position) or position < 0 or position in positions:
+            raise CommunicationContractError(f"{label}.position must be unique and non-negative")
+        positions.add(position)
+        extras.append(ExtraInput(
+            position, local(item["tensor"], label),
+            _name(item["name"], label + ".name") if "name" in item else None,
+        ))
+    used = {item.tensor.partition(":")[0] for item in extras}
+    for node in reversed(nodes.values()):
+        if node.name not in used:
+            raise CommunicationContractError(f"caller node {node.name!r} feeds no extra input")
+        used.update(ref.partition(":")[0] for ref in node.inputs if isinstance(ref, str))
+    return tuple(nodes.values()), tuple(extras)
 
 
 @dataclass(frozen=True)
@@ -361,9 +560,14 @@ class CallOpSpec:
     op_type: str
     node_name_prefix: str
     attributes: tuple[AttributeSpec, ...]
+    nodes: tuple[CallerNodeSpec, ...] = ()
+    extra_inputs: tuple[ExtraInput, ...] = ()
 
     def to_json_dict(self) -> dict[str, Any]:
         return {
+            **({"nodes": [node.to_json_dict() for node in self.nodes]} if self.nodes else {}),
+            **({"extra_inputs": [item.to_json_dict() for item in self.extra_inputs]}
+               if self.extra_inputs else {}),
             "op_type": self.op_type,
             "node_name_prefix": self.node_name_prefix,
             "attributes": {item.name: item.to_json_dict() for item in self.attributes},
@@ -372,8 +576,11 @@ class CallOpSpec:
     @classmethod
     def from_payload(cls, payload: Any, where: str) -> "CallOpSpec":
         """Read the call node; ``where`` is its JSON path."""
-        _keys(payload, where, ("op_type", "node_name_prefix", "attributes"))
+        _keys(payload, where, ("op_type", "node_name_prefix", "attributes"),
+              ("nodes", "extra_inputs"))
+        nodes, extras = _caller_inputs(payload, where)
         return cls(
+            nodes=nodes, extra_inputs=extras,
             op_type=_name(payload["op_type"], f"{where}.op_type"),
             node_name_prefix=_node_name(
                 payload["node_name_prefix"], f"{where}.node_name_prefix"
@@ -555,6 +762,8 @@ class CommunicationOpSpec:
     entry: EntrySpec
     io_file: IoFileSpec
     path: str | None = None
+    input_aliases: tuple[InputAlias, ...] = ()
+    input_order: tuple[str, ...] | None = None
     sha256: str = field(init=False, default="")
 
     def __post_init__(self) -> None:
@@ -566,6 +775,9 @@ class CommunicationOpSpec:
 
     def to_json_dict(self) -> dict[str, Any]:
         return {
+            **({"input_order": list(self.input_order)} if self.input_order is not None else {}),
+            **({"input_aliases": {a.tensor: a.to_json_dict() for a in self.input_aliases}}
+               if self.input_aliases else {}),
             "schema_version": SCHEMA_VERSION,
             "kind": self.kind,
             "call_op": self.call_op.to_json_dict(),
@@ -579,7 +791,8 @@ class CommunicationOpSpec:
     ) -> "CommunicationOpSpec":
         """Validate one decoded description where this stage reads it."""
         where = f"{source}operator description"
-        _keys(payload, where, ("schema_version", "kind", "call_op", "entry", "io_file"))
+        _keys(payload, where, ("schema_version", "kind", "call_op", "entry", "io_file"),
+              ("input_aliases", "input_order"))
         version = payload["schema_version"]
         if type(version) is not int or version != SCHEMA_VERSION:
             raise CommunicationContractError(
@@ -589,10 +802,26 @@ class CommunicationOpSpec:
             raise CommunicationContractError(
                 f"{where}.kind must be {SPEC_KIND!r}, got {payload['kind']!r}"
             )
+        order = None
+        if "input_order" in payload:
+            order = tuple(_tensor_key(t, "input_order") for t in _array(payload, "input_order"))
+            if len(set(order)) != len(order):
+                raise CommunicationContractError("input_order contains duplicate tensors")
+        aliases = _aliases(payload.get("input_aliases", {}))
+        entry = EntrySpec.from_payload(payload["entry"], f"{source}entry")
+        explicit = {a.tensor for a in aliases if a.entry_name is not None}
+        for node in entry.nodes:
+            for attr in node.attributes:
+                conflict = explicit.intersection(r.tensor for r in attr.suffix_overrides)
+                if conflict:
+                    raise CommunicationContractError(
+                        f"entry_name conflicts with suffix_overrides for {sorted(conflict)}"
+                    )
         return cls(
+            input_order=order, input_aliases=aliases,
             kind=payload["kind"],
             call_op=CallOpSpec.from_payload(payload["call_op"], f"{source}call_op"),
-            entry=EntrySpec.from_payload(payload["entry"], f"{source}entry"),
+            entry=entry,
             io_file=IoFileSpec.from_payload(payload["io_file"], f"{source}io_file"),
             path=path,
         )
@@ -657,7 +886,12 @@ class CommunicationOpSpec:
 
 def set_attr(attr_value: Any, proto: str, value: Any) -> None:
     """Write ``value`` into a NodeDef ``AttrValue`` following ``proto``."""
-    if proto == TYPE:
+    if proto == TENSOR:
+        tensor = attr_value.tensor
+        tensor.dtype = _enum_of(value.dtype)
+        tensor.tensor_shape.CopyFrom(tensor_shape_proto(value.shape))
+        getattr(tensor, value.storage).extend(value.values)
+    elif proto == TYPE:
         attr_value.type = _enum_of(value)
     elif proto == INT:
         attr_value.i = value
@@ -689,6 +923,19 @@ def read_attr(attr_value: Any, proto: str, *, label: str) -> Any:
             f"{label} occupies AttrValue field {field!r}; the description "
             f"declares {expected!r}"
         )
+    if proto == TENSOR:
+        tensor = attr_value.tensor
+        shape = _shape_from_proto(tensor.tensor_shape)
+        value = _normalise_const({
+            "dtype": _name_of(tensor.dtype),
+            "shape": list(shape) if shape is not None else None,
+            "values": list(tensor.int_val or tensor.int64_val),
+        }, TENSOR, label)
+        canonical = type(attr_value)()
+        set_attr(canonical, TENSOR, value)
+        if canonical != attr_value:
+            raise CommunicationContractError(f"{label} non-canonical tensor literal")
+        return value
     if proto == TYPE:
         return _name_of(attr_value.type)
     if proto == INT:
@@ -721,7 +968,10 @@ def _name_of(enum: int) -> str:
     """The dtype name of one DataType enum."""
     from tensorflow.python.framework import dtypes
 
-    return dtypes.as_dtype(enum).name
+    try:
+        return dtypes.as_dtype(enum).name
+    except (TypeError, ValueError) as exc:
+        raise CommunicationContractError(f"invalid dtype enum {enum}") from exc
 
 
 def decode_standard_json(raw: bytes, label: str) -> Any:
@@ -761,6 +1011,8 @@ def _is_int64(value: Any) -> bool:
 
 
 def _const_to_json(value: Any, proto: str) -> Any:
+    if proto == TENSOR:
+        return {"dtype": value.dtype, "shape": list(value.shape), "values": list(value.values)}
     if proto == LIST_SHAPE:
         return [None if shape is None else list(shape) for shape in value]
     if isinstance(value, tuple):
@@ -813,9 +1065,7 @@ def _attributes(payload: Any, where: str, *, call_node: bool) -> tuple[Attribute
     )
 
 
-def _suffix(value: Any, where: str) -> str | None:
-    if value is None:
-        return None
+def _suffix(value: Any, where: str) -> str:
     if not isinstance(value, str) or not value:
         raise CommunicationContractError(f"{where}.suffix must be a non-empty string")
     return value
@@ -862,6 +1112,19 @@ def _dtype_name(value: Any, label: str) -> str:
 
 def _normalise_const(value: Any, proto: str, where: str) -> Any:
     label = f"{where}.const"
+    if proto == TENSOR:
+        _keys(value, label, ("dtype", "shape", "values"))
+        dtype, shape, values = value["dtype"], value["shape"], value["values"]
+        if dtype not in ("int32", "int64"):
+            raise CommunicationContractError(f"{label}.dtype must be int32 or int64")
+        if not isinstance(shape, list) or not all(_is_int64(d) and d >= 0 for d in shape):
+            raise CommunicationContractError(f"{label}.shape must contain non-negative integers")
+        if not isinstance(values, list) or len(values) != math.prod(shape):
+            raise CommunicationContractError(f"{label}.values length must match shape")
+        limit = 2**31 if dtype == "int32" else 2**63
+        if any(not _is_int(v) or not -limit <= v < limit for v in values):
+            raise CommunicationContractError(f"{label}.values must contain {dtype} integers")
+        return TensorLiteral(dtype, tuple(shape), tuple(values))
     if proto == TYPE:
         return _dtype_name(value, label)
     if proto == INT:

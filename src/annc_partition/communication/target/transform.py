@@ -44,9 +44,9 @@ from typing import Any, Mapping
 
 from annc_partition.common.errors import CommunicationTransformError
 from annc_partition.common.graph_metadata import filter_collections
+from annc_partition.communication.target.binding import InputLayout, bind_inputs
 from annc_partition.communication.target.op_spec import (
     CommunicationOpSpec,
-    attribute_value,
     call_node_name,
     io_file_bytes,
     is_node_name,
@@ -98,12 +98,13 @@ class TargetCallTransformer:
                 f"every call must come from the host target {plan.host!r}; "
                 f"callers are {sorted(callers)}"
             )
+        layouts = {call.id: bind_inputs(call, op_spec) for call in plan.calls}
         models: list[ConnectedModel] = [
-            _caller_model(model, validated, plan, plan.host, op_spec, options)
+            _caller_model(model, validated, plan, plan.host, op_spec, options, layouts)
         ]
         for callee in sorted({call.callee for call in plan.calls}):
             models.append(
-                _callee_model(model, validated, plan, callee, op_spec, options)
+                _callee_model(model, validated, plan, callee, op_spec, layouts)
             )
         logger.debug(
             "connected target call plan: callers=%s targets=%s",
@@ -118,12 +119,13 @@ def plan_call_node(op_spec: CommunicationOpSpec, call: TargetCall) -> str:
     return call_node_name(op_spec.call_op.node_name_prefix, call.id)
 
 
-def plan_node_inputs(call: TargetCall) -> tuple[str, ...]:
+def plan_node_inputs(call: TargetCall, layout: InputLayout | None = None) -> tuple[str, ...]:
     """Data inputs followed by deduplicated control input references."""
     controls = tuple(
         f"^{node}" for node in sorted({edge.source for edge in call.control_inputs})
     )
-    return tuple(item.tensor for item in call.inputs) + controls
+    data = layout.caller if layout is not None else call.inputs
+    return tuple(item.tensor for item in data) + controls
 
 
 def plan_output_tensor(call_node: str, port: int) -> str:
@@ -172,7 +174,7 @@ def _caller_stream(
 
 
 def _call_node(
-    call: TargetCall, op_spec: CommunicationOpSpec, option_value: Any
+    call: TargetCall, op_spec: CommunicationOpSpec, option_value: Any, layout: InputLayout
 ) -> Any:
     """The caller-side node: the described op, plan wiring and derived attributes."""
     from tensorflow.core.framework import node_def_pb2
@@ -180,12 +182,12 @@ def _call_node(
     node = node_def_pb2.NodeDef()
     node.name = plan_call_node(op_spec, call)
     node.op = op_spec.call_op.op_type
-    node.input.extend(plan_node_inputs(call))
+    node.input.extend(plan_node_inputs(call, layout))
     for spec in op_spec.call_op.attributes:
         set_attr(
             node.attr[spec.name],
             spec.proto,
-            attribute_value(call, spec, option_value.get(spec.name)),
+            layout.value(call, spec, option_value.get(spec.name)),
         )
     return node
 
@@ -212,6 +214,7 @@ def _caller_model(
     caller: str,
     op_spec: CommunicationOpSpec,
     options: Mapping[str, Mapping[str, int]] | None,
+    layouts: Mapping[str, InputLayout],
 ) -> ConnectedModel:
     saved_model = source.copy_saved_model()
     meta = saved_model.meta_graphs[source.meta_graph_index]
@@ -223,6 +226,7 @@ def _caller_model(
     calls = tuple(call for call in plan.calls if call.caller == caller)
     original_signatures = tuple(sorted(meta.signature_def))
     original_nodes = {node.name for node in graph_def.node}
+    reserved = set(original_nodes)
 
     additions: list[Any] = []
     call_nodes: list[str] = []
@@ -241,14 +245,23 @@ def _caller_model(
                 f"generated node name {call_node!r} for call {call.id!r} is not "
                 "a valid TensorFlow node name"
             )
-        if call_node in original_nodes:
+        if call_node in reserved:
             raise CommunicationTransformError(
                 f"generated node {call_node!r} collides with a source graph node"
             )
         control_ref = plan_control_ref(call_node)
         for index, output in enumerate(call.outputs):
             mapping[canonical_tensor(output.tensor)] = plan_output_tensor(call_node, index)
-        additions.append(_call_node(call, op_spec, option_value))
+        layout = layouts[call.id]
+        for helper in layout.helpers:
+            if helper.name in reserved:
+                raise CommunicationTransformError(
+                    f"generated node {helper.name!r} collides with a source graph node"
+                )
+            reserved.add(helper.name)
+            additions.append(helper)
+        additions.append(_call_node(call, op_spec, option_value, layout))
+        reserved.add(call_node)
         call_nodes.append(call_node)
         _rewrite_control_outputs(call, graph_def, keep, control_ref)
 
@@ -325,7 +338,9 @@ def _rewrite_control_outputs(
         _deduplicate_control_inputs(kept_by_name[name])
 
 
-def _entry_nodes(call: TargetCall, op_spec: CommunicationOpSpec) -> tuple[Any, ...]:
+def _entry_nodes(
+    call: TargetCall, op_spec: CommunicationOpSpec, layout: InputLayout
+) -> tuple[Any, ...]:
     """Materialise the described entry chain for one call, in declared order."""
     from tensorflow.core.framework import node_def_pb2
 
@@ -341,7 +356,7 @@ def _entry_nodes(call: TargetCall, op_spec: CommunicationOpSpec) -> tuple[Any, .
             set_attr(
                 node.attr[attribute.name],
                 attribute.proto,
-                attribute_value(call, attribute, None),
+                layout.value(call, attribute),
             )
         built.append(node)
     return tuple(built)
@@ -353,7 +368,7 @@ def _callee_model(
     plan: TargetCommunicationPlan,
     target: str,
     op_spec: CommunicationOpSpec,
-    options: Mapping[str, Mapping[str, int]] | None,
+    layouts: Mapping[str, InputLayout],
 ) -> ConnectedModel:
     calls = tuple(call for call in plan.calls if call.callee == target)
     if len(calls) != 1:
@@ -362,10 +377,6 @@ def _callee_model(
             f"got {len(calls)}"
         )
     call = calls[0]
-    # Resolve caller attributes even on the callee side: every described value
-    # must be checkable wherever it is materialised.
-    resolve_options(op_spec, call, options)
-
     saved_model = source.copy_saved_model()
     meta = saved_model.meta_graphs[source.meta_graph_index]
     graph_def = meta.graph_def
@@ -389,7 +400,8 @@ def _callee_model(
     entry_inputs: tuple[str, ...] = ()
     boundary_inputs: list[str] = []
     if call.inputs:
-        for entry_node in _entry_nodes(call, op_spec):
+        layout = layouts[call.id]
+        for entry_node in _entry_nodes(call, op_spec, layout):
             if entry_node.name in by_name or entry_node.name in added:
                 raise CommunicationTransformError(
                     f"callee entry node {entry_node.name!r} already exists"
@@ -399,7 +411,7 @@ def _callee_model(
         entry_inputs = (f"{head}:0",)
         boundary_inputs.append(head)
         fanout = op_spec.entry.fanout.name
-        for index, item in enumerate(call.inputs):
+        for index, item in enumerate(layout.boundary):
             rewrite[canonical_tensor(item.tensor)] = f"{fanout}:{index}"
 
     for name, node in by_name.items():
